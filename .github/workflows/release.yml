@@ -1,0 +1,310 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version label (e.g. v1.0.0). Defaults to pubspec.yaml version.'
+        required: false
+        type: string
+      publish_release:
+        description: 'Publish a GitHub Release with the built artifacts'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.47.7'
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version string
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            RAW_VERSION=$(grep '^version:' pubspec.yaml | head -n1 | sed -E 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/')
+            VERSION="v${RAW_VERSION}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VERSION}"
+
+  android:
+    name: Build Android (APK & AAB)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37
+        shell: bash
+        run: |
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build universal APK
+        run: flutter build apk --release
+
+      - name: Build split-per-ABI APKs
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build Android App Bundle (AAB)
+        run: flutter build appbundle --release
+
+      - name: Package Android artifacts
+        shell: bash
+        run: |
+          mkdir -p out
+          VER="${{ needs.prepare.outputs.version }}"
+          cp build/app/outputs/flutter-apk/app-release.apk "out/ferrogram-${VER}-android-universal.apk"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "out/ferrogram-${VER}-android-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "out/ferrogram-${VER}-android-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "out/ferrogram-${VER}-android-x86_64.apk"
+          cp build/app/outputs/bundle/release/app-release.aab "out/ferrogram-${VER}-android.aab"
+          ls -lh out/
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: out/*
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux (x64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libgtk-3-dev \
+            liblzma-dev \
+            libsecret-1-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Linux release
+        run: flutter build linux --release
+
+      - name: Package Linux tarball
+        shell: bash
+        run: |
+          mkdir -p out staging/ferrogram
+          VER="${{ needs.prepare.outputs.version }}"
+          cp -a build/linux/x64/release/bundle/. staging/ferrogram/
+          tar -C staging -czf "out/ferrogram-${VER}-linux-x64.tar.gz" ferrogram
+          ls -lh out/
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: out/*
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $zipPath = "out/ferrogram-$ver-windows-x64.zip"
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath $zipPath -Force
+          Get-ChildItem out/
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: out/*
+          if-no-files-found: error
+
+  macos:
+    name: Build macOS (DMG)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build macOS release
+        run: flutter build macos --release
+
+      - name: Package macOS DMG
+        shell: bash
+        run: |
+          mkdir -p out dmg_stage
+          VER="${{ needs.prepare.outputs.version }}"
+          cp -R build/macos/Build/Products/Release/ferrogram.app dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "FerroGram" -srcfolder dmg_stage -ov -format UDZO "out/ferrogram-${VER}-macos.dmg"
+          ls -lh out/
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: out/*
+          if-no-files-found: error
+
+  ios:
+    name: Build iOS (unsigned IPA)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS release (unsigned)
+        run: flutter build ios --release --no-codesign
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          mkdir -p out Payload
+          VER="${{ needs.prepare.outputs.version }}"
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qr "out/ferrogram-${VER}-ios-unsigned.ipa" Payload
+          rm -rf Payload
+          ls -lh out/
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, android, linux, windows, macos, ios]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          sha256sum * > /tmp/SHA256SUMS.txt
+          mv /tmp/SHA256SUMS.txt SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.version }}
+          name: FerroGram ${{ needs.prepare.outputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## Downloads
+
+            | Platform | File | Notes |
+            | --- | --- | --- |
+            | **Android** | `ferrogram-${{ needs.prepare.outputs.version }}-android-universal.apk` | Works on all Android devices (debug-signed for direct sideloading) |
+            | **Android (arm64)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-arm64-v8a.apk` | Smaller APK for modern 64-bit phones |
+            | **Android (armv7)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-armeabi-v7a.apk` | Older 32-bit Android devices |
+            | **Android (x86_64)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-x86_64.apk` | Emulators / x86 devices |
+            | **Android Bundle** | `ferrogram-${{ needs.prepare.outputs.version }}-android.aab` | Play Store bundle format |
+            | **Linux (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-x64.tar.gz` | Extract and run `./ferrogram/ferrogram` |
+            | **Windows (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.zip` | Extract all files and run `ferrogram.exe` |
+            | **macOS** | `ferrogram-${{ needs.prepare.outputs.version }}-macos.dmg` | Ad-hoc signed; right-click → Open or remove quarantine if Gatekeeper warns |
+            | **iOS (unsigned)** | `ferrogram-${{ needs.prepare.outputs.version }}-ios-unsigned.ipa` | Unsigned IPA for sideloading (AltStore / Sideloadly / TrollStore) |
+            | **Checksums** | `SHA256SUMS.txt` | Verify integrity of downloaded files |
+          files: dist/*

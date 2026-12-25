@@ -74,3 +74,6 @@ android/key.properties
 # Linux / desktop build outputs
 linux/flutter/ephemeral/
 windows/flutter/ephemeral/
+
+# Local release packaging directory
+/dist/
