@@ -1,0 +1,990 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:pdfrx/pdfrx.dart';
+import 'package:provider/provider.dart';
+import 'package:video_player/video_player.dart';
+
+import '../models/drive_item.dart';
+import '../models/storage_breakdown.dart';
+import '../models/transfer_task.dart';
+import '../services/format_utils.dart';
+import '../services/spreadsheet_parser.dart';
+import '../state/drive_controller.dart';
+import '../widgets/spreadsheet_preview.dart';
+
+class MediaViewerScreen extends StatefulWidget {
+  const MediaViewerScreen({
+    super.key,
+    required this.items,
+    required this.initialIndex,
+    required this.onDownload,
+    required this.onShowDetails,
+  });
+
+  final List<DriveItem> items;
+  final int initialIndex;
+  final void Function(DriveItem item) onDownload;
+  final void Function(DriveItem item) onShowDetails;
+
+  static bool isPdf(DriveItem item) {
+    if (!item.isFile) return false;
+    final mime = (item.mimeType ?? '').toLowerCase();
+    final name = item.name.toLowerCase();
+    return mime == 'application/pdf' || name.endsWith('.pdf');
+  }
+
+  static bool isSpreadsheet(DriveItem item) {
+    if (!item.isFile) return false;
+    final mime = (item.mimeType ?? '').toLowerCase();
+    final name = item.name.toLowerCase();
+    return name.endsWith('.xlsx') ||
+        name.endsWith('.xlsm') ||
+        name.endsWith('.csv') ||
+        name.endsWith('.tsv') ||
+        mime == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+        mime == 'text/csv' ||
+        mime == 'text/tab-separated-values';
+  }
+
+  static bool canPreview(DriveItem item) {
+    if (!item.isFile) return false;
+    if (isPdf(item) || isSpreadsheet(item)) return true;
+    final cat = StorageCategory.classify(
+      mimeType: item.mimeType,
+      fileName: item.name,
+    );
+    return cat == StorageCategory.images || cat == StorageCategory.videos;
+  }
+
+  static bool isVideo(DriveItem item) {
+    return StorageCategory.classify(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        ) ==
+        StorageCategory.videos;
+  }
+
+  @override
+  State<MediaViewerScreen> createState() => _MediaViewerScreenState();
+}
+
+class _MediaViewerScreenState extends State<MediaViewerScreen> {
+  final TransformationController _zoomCtrl = TransformationController();
+  final PdfViewerController _pdfCtrl = PdfViewerController();
+  final FocusNode _focusNode = FocusNode();
+
+  late int _currentIndex;
+  int _slideDirection = 1; // 1 = forward (next), -1 = backward (prev)
+  double _dragOffsetX = 0;
+  bool _isDragging = false;
+  bool _isZoomed = false;
+  TransferControl _control = TransferControl();
+  int _loadToken = 0;
+
+  File? _cachedFile;
+  File? _previewThumb;
+  Uri? _streamUri;
+  SpreadsheetWorkbook? _workbook;
+  VideoPlayerController? _videoCtrl;
+  bool _loading = true;
+  bool _isStreaming = false;
+  bool _showControls = true;
+  int? _pdfPage;
+  int? _pdfPageCount;
+  String _stage = 'Preparing…';
+  int _received = 0;
+  int _total = 0;
+  String? _error;
+  bool _tooLargeSpreadsheet = false;
+
+  DriveItem get _item => widget.items[_currentIndex];
+  bool get _isVideo => MediaViewerScreen.isVideo(_item);
+  bool get _isPdf => MediaViewerScreen.isPdf(_item);
+  bool get _isSpreadsheet => MediaViewerScreen.isSpreadsheet(_item);
+  bool get _isStandaloneDoc => _isPdf || _isSpreadsheet;
+  bool get _supportsInlineVideo =>
+      Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+  bool get _canStreamDirectly =>
+      _isVideo && !_item.encrypted && _item.chunks.isNotEmpty;
+  bool get _hasPrev => !_isStandaloneDoc && _currentIndex > 0;
+  bool get _hasNext =>
+      !_isStandaloneDoc && _currentIndex < widget.items.length - 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentIndex = widget.initialIndex.clamp(0, widget.items.length - 1);
+    _zoomCtrl.addListener(_onZoomChanged);
+    _loadCurrentItem();
+  }
+
+  void _onZoomChanged() {
+    final zoomed = _zoomCtrl.value.getMaxScaleOnAxis() > 1.05;
+    if (zoomed != _isZoomed && mounted) {
+      setState(() => _isZoomed = zoomed);
+    }
+  }
+
+  void _goToIndex(int index) {
+    if (index < 0 || index >= widget.items.length || index == _currentIndex) {
+      return;
+    }
+    _control.cancel();
+    _control = TransferControl();
+    _videoCtrl?.removeListener(_onVideoTick);
+    _videoCtrl?.dispose();
+    _videoCtrl = null;
+    _zoomCtrl.value = Matrix4.identity();
+
+    setState(() {
+      _slideDirection = index > _currentIndex ? 1 : -1;
+      _dragOffsetX = 0;
+      _isDragging = false;
+      _currentIndex = index;
+      _cachedFile = null;
+      _streamUri = null;
+      _workbook = null;
+      _isStreaming = false;
+      _pdfPage = null;
+      _pdfPageCount = null;
+      _received = 0;
+      _total = _item.size;
+      _error = null;
+      _tooLargeSpreadsheet = false;
+      _showControls = true;
+    });
+    _loadCurrentItem();
+  }
+
+  Future<void> _loadCurrentItem() async {
+    final token = ++_loadToken;
+    final currentItem = _item;
+    final currentControl = _control;
+    final controller = context.read<DriveController>();
+
+    setState(() {
+      _loading = true;
+      _error = null;
+      _tooLargeSpreadsheet = false;
+      _previewThumb = controller.getCachedThumbnail(currentItem);
+      _total = currentItem.size;
+      _stage = _canStreamDirectly ? 'Starting stream…' : 'Connecting…';
+    });
+
+    try {
+      // Fail fast for oversized spreadsheets before downloading or parsing.
+      if (_isSpreadsheet) {
+        SpreadsheetParser.checkSizeLimit(currentItem.name, currentItem.size);
+      }
+
+      // Instant streaming for unencrypted videos (even multi-GB files).
+      if (_canStreamDirectly) {
+        final uri = await controller.getVideoStreamUri(currentItem);
+        if (!mounted || token != _loadToken) return;
+        _streamUri = uri;
+        _isStreaming = true;
+
+        if (_supportsInlineVideo) {
+          final vp = VideoPlayerController.networkUrl(uri);
+          await vp.initialize();
+          if (!mounted || token != _loadToken) {
+            await vp.dispose();
+            return;
+          }
+          vp.addListener(_onVideoTick);
+          await vp.play();
+          setState(() {
+            _videoCtrl = vp;
+            _loading = false;
+          });
+        } else {
+          setState(() => _loading = false);
+        }
+        return;
+      }
+
+      // Images & encrypted videos use cached full download (with progressive
+      // thumbnail placeholder shown instantly for images).
+      final file = await controller.downloadItemToCache(
+        currentItem,
+        control: currentControl,
+        onProgress: (received, total, stage) {
+          if (!mounted || token != _loadToken) return;
+          setState(() {
+            _received = received;
+            _total = total > 0 ? total : currentItem.size;
+            _stage = stage;
+          });
+        },
+      );
+
+      if (!mounted || token != _loadToken) return;
+      _cachedFile = file;
+
+      if (_isSpreadsheet) {
+        setState(() => _stage = 'Parsing spreadsheet…');
+        final parsed = await SpreadsheetParser.parseFile(file);
+        if (!mounted || token != _loadToken) return;
+        setState(() {
+          _workbook = parsed;
+          _loading = false;
+        });
+      } else if (_isVideo && _supportsInlineVideo) {
+        setState(() => _stage = 'Opening video…');
+        final vp = VideoPlayerController.file(file);
+        await vp.initialize();
+        if (!mounted || token != _loadToken) {
+          await vp.dispose();
+          return;
+        }
+        vp.addListener(_onVideoTick);
+        await vp.play();
+        setState(() {
+          _videoCtrl = vp;
+          _loading = false;
+        });
+      } else {
+        setState(() => _loading = false);
+      }
+    } on TransferCancelledException {
+      // User switched items or exited viewer while downloading.
+    } on SpreadsheetTooLargeException catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _tooLargeSpreadsheet = true;
+        _error = e.message;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  void _onVideoTick() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _openInSystemPlayer() async {
+    final target = _streamUri?.toString() ?? _cachedFile?.path;
+    if (target == null) return;
+    try {
+      if (Platform.isLinux) {
+        await Process.run('xdg-open', [target]);
+      } else if (Platform.isWindows) {
+        await Process.run('cmd', ['/c', 'start', '', target]);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open external player: $e')),
+      );
+    }
+  }
+
+  void _toggleZoom() {
+    final isZoomed = _zoomCtrl.value.getMaxScaleOnAxis() > 1.05;
+    _zoomCtrl.value = isZoomed
+        ? Matrix4.identity()
+        : Matrix4.diagonal3Values(2.5, 2.5, 1.0);
+  }
+
+  String _formatDuration(Duration d) {
+    final totalSeconds = d.inSeconds;
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    final seconds = totalSeconds % 60;
+    final mm = minutes.toString().padLeft(hours > 0 ? 2 : 1, '0');
+    final ss = seconds.toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$mm:$ss' : '$mm:$ss';
+  }
+
+  @override
+  void dispose() {
+    _control.cancel();
+    _videoCtrl?.removeListener(_onVideoTick);
+    _videoCtrl?.dispose();
+    _zoomCtrl.removeListener(_onZoomChanged);
+    _zoomCtrl.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = _item;
+    final countText = widget.items.length > 1
+        ? '${_currentIndex + 1} / ${widget.items.length} · '
+        : '';
+
+    return KeyboardListener(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: (event) {
+        if (event is! KeyDownEvent) return;
+        if (event.logicalKey == LogicalKeyboardKey.arrowRight && _hasNext) {
+          _goToIndex(_currentIndex + 1);
+        } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+            _hasPrev) {
+          _goToIndex(_currentIndex - 1);
+        } else if (event.logicalKey == LogicalKeyboardKey.escape) {
+          Navigator.pop(context);
+        }
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFF090C10),
+        extendBodyBehindAppBar: !_loading && _error == null && !_isStandaloneDoc,
+        appBar: AppBar(
+          backgroundColor: const Color(0xB8090C10),
+          foregroundColor: Colors.white,
+          iconTheme: const IconThemeData(color: Colors.white),
+          title: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                item.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w600,
+                  color: Colors.white,
+                ),
+              ),
+              Text(
+                '$countText${FormatUtils.formatBytes(item.size)}'
+                '${_isStreaming ? ' · Streaming' : ''}'
+                '${item.encrypted ? ' · AES-256-GCM' : ''}',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Colors.white.withValues(alpha: 0.68),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            IconButton(
+              tooltip: 'Save to device',
+              onPressed: () => widget.onDownload(item),
+              icon: const Icon(Icons.download_rounded),
+            ),
+            IconButton(
+              tooltip: 'Details',
+              onPressed: () => widget.onShowDetails(item),
+              icon: const Icon(Icons.info_outline_rounded),
+            ),
+            const SizedBox(width: 4),
+          ],
+        ),
+        body: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onHorizontalDragStart: (_) {
+            if (_isStandaloneDoc ||
+                widget.items.length <= 1 ||
+                _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
+              return;
+            }
+            setState(() => _isDragging = true);
+          },
+          onHorizontalDragUpdate: (details) {
+            if (!_isDragging || _isStandaloneDoc) return;
+            final delta = details.primaryDelta ?? 0;
+            final atStartEdge = _currentIndex == 0 && _dragOffsetX + delta > 0;
+            final atEndEdge = _currentIndex == widget.items.length - 1 &&
+                _dragOffsetX + delta < 0;
+            final factor = (atStartEdge || atEndEdge) ? 0.25 : 1.0;
+            final maxDrag = MediaQuery.of(context).size.width * 0.45;
+            setState(() {
+              _dragOffsetX =
+                  (_dragOffsetX + delta * factor).clamp(-maxDrag, maxDrag);
+            });
+          },
+          onHorizontalDragCancel: () {
+            if (_isDragging || _dragOffsetX != 0) {
+              setState(() {
+                _isDragging = false;
+                _dragOffsetX = 0;
+              });
+            }
+          },
+          onHorizontalDragEnd: (details) {
+            if (_isStandaloneDoc || _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
+              return;
+            }
+            final velocity = details.primaryVelocity ?? 0;
+            final threshold = MediaQuery.of(context).size.width * 0.2;
+            if ((velocity < -300 || _dragOffsetX < -threshold) && _hasNext) {
+              _goToIndex(_currentIndex + 1);
+            } else if ((velocity > 300 || _dragOffsetX > threshold) &&
+                _hasPrev) {
+              _goToIndex(_currentIndex - 1);
+            } else {
+              setState(() {
+                _isDragging = false;
+                _dragOffsetX = 0;
+              });
+            }
+          },
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween<double>(end: _dragOffsetX),
+                  duration: _isDragging
+                      ? Duration.zero
+                      : const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  builder: (context, dx, child) {
+                    final width = MediaQuery.of(context).size.width;
+                    final progress =
+                        width > 0 ? (dx.abs() / width).clamp(0.0, 1.0) : 0.0;
+                    return Opacity(
+                      opacity: (1.0 - progress * 0.3).clamp(0.7, 1.0),
+                      child: Transform.translate(
+                        offset: Offset(dx, 0),
+                        child: Transform.scale(
+                          scale: 1.0 - progress * 0.07,
+                          child: child,
+                        ),
+                      ),
+                    );
+                  },
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 300),
+                    reverseDuration: const Duration(milliseconds: 240),
+                    switchInCurve: Curves.easeOutCubic,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, animation) {
+                      if (_isStandaloneDoc) {
+                        return FadeTransition(opacity: animation, child: child);
+                      }
+                      final isIncoming = child.key == ValueKey(_item.id);
+                      final offsetTween = isIncoming
+                          ? Tween<Offset>(
+                              begin: Offset(0.32 * _slideDirection, 0),
+                              end: Offset.zero,
+                            )
+                          : Tween<Offset>(
+                              begin: Offset(-0.32 * _slideDirection, 0),
+                              end: Offset.zero,
+                            );
+                      final scaleTween = Tween<double>(begin: 0.96, end: 1.0);
+                      return SlideTransition(
+                        position: offsetTween.animate(animation),
+                        child: FadeTransition(
+                          opacity: animation,
+                          child: ScaleTransition(
+                            scale: scaleTween.animate(animation),
+                            child: child,
+                          ),
+                        ),
+                      );
+                    },
+                    child: KeyedSubtree(
+                      key: ValueKey(_item.id),
+                      child: Center(child: _buildBody()),
+                    ),
+                  ),
+                ),
+              ),
+              if (_hasPrev)
+                Positioned(
+                  left: 12,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: AnimatedOpacity(
+                      opacity: _showControls ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: _navButton(
+                        icon: Icons.chevron_left_rounded,
+                        tooltip: 'Previous',
+                        onPressed: () => _goToIndex(_currentIndex - 1),
+                      ),
+                    ),
+                  ),
+                ),
+              if (_hasNext)
+                Positioned(
+                  right: 12,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: AnimatedOpacity(
+                      opacity: _showControls ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 180),
+                      child: _navButton(
+                        icon: Icons.chevron_right_rounded,
+                        tooltip: 'Next',
+                        onPressed: () => _goToIndex(_currentIndex + 1),
+                      ),
+                    ),
+                  ),
+                ),
+              if (!_isStandaloneDoc &&
+                  !_isVideo &&
+                  widget.items.length > 1 &&
+                  _showControls &&
+                  !_loading &&
+                  _error == null)
+                Positioned(
+                  bottom: 24,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 7,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.62),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.16),
+                          ),
+                        ),
+                        child: Text(
+                          '${_currentIndex + 1} / ${widget.items.length}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _navButton({
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback onPressed,
+  }) {
+    return Material(
+      color: Colors.black.withValues(alpha: 0.55),
+      shape: const CircleBorder(
+        side: BorderSide(color: Colors.white24, width: 1),
+      ),
+      child: IconButton(
+        tooltip: tooltip,
+        iconSize: 32,
+        color: Colors.white,
+        padding: const EdgeInsets.all(8),
+        icon: Icon(icon),
+        onPressed: onPressed,
+      ),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_loading) {
+      final progress = !_canStreamDirectly && _total > 0
+          ? (_received / _total).clamp(0.0, 1.0)
+          : null;
+
+      // Show cached thumbnail immediately while the full image loads!
+      if (!_isVideo && _previewThumb != null) {
+        return Stack(
+          alignment: Alignment.center,
+          children: [
+            Positioned.fill(
+              child: Image.file(
+                _previewThumb!,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+              ),
+            ),
+            Positioned(
+              bottom: 32,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      _total > 0
+                          ? '$_stage ${(_received / _total * 100).toStringAsFixed(0)}%'
+                          : _stage,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+
+      return Padding(
+        padding: const EdgeInsets.all(32),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(height: 20),
+              Text(
+                _stage,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: LinearProgressIndicator(
+                  value: progress,
+                  minHeight: 6,
+                ),
+              ),
+              if (!_canStreamDirectly) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _total > 0
+                      ? '${FormatUtils.formatBytes(_received)} / ${FormatUtils.formatBytes(_total)}'
+                      : FormatUtils.formatBytes(_received),
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.65),
+                    fontSize: 13.5,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_error != null) {
+      return Padding(
+        padding: const EdgeInsets.all(32),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                _tooLargeSpreadsheet
+                    ? Icons.table_chart_outlined
+                    : Icons.error_outline_rounded,
+                color: _tooLargeSpreadsheet
+                    ? Colors.amberAccent
+                    : Colors.redAccent,
+                size: 56,
+              ),
+              const SizedBox(height: 14),
+              Text(
+                _tooLargeSpreadsheet
+                    ? 'Spreadsheet is too large to open'
+                    : 'Could not preview media',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.72),
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 22),
+              if (_tooLargeSpreadsheet)
+                FilledButton.icon(
+                  onPressed: () => widget.onDownload(_item),
+                  icon: const Icon(Icons.download_rounded),
+                  label: const Text('Save to device'),
+                )
+              else
+                FilledButton.icon(
+                  onPressed: _loadCurrentItem,
+                  icon: const Icon(Icons.refresh_rounded),
+                  label: const Text('Retry'),
+                ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (_isSpreadsheet) {
+      return SpreadsheetPreview(workbook: _workbook!);
+    }
+
+    if (_isPdf) {
+      final file = _cachedFile!;
+      return Stack(
+        children: [
+          PdfViewer.file(
+            file.path,
+            key: ValueKey(file.path),
+            controller: _pdfCtrl,
+            params: PdfViewerParams(
+              backgroundColor: const Color(0xFF141923),
+              onViewerReady: (doc, _) {
+                if (mounted) {
+                  setState(() {
+                    _pdfPageCount = doc.pages.length;
+                    _pdfPage = 1;
+                  });
+                }
+              },
+              onPageChanged: (pageNumber) {
+                if (mounted && pageNumber != null) {
+                  setState(() => _pdfPage = pageNumber);
+                }
+              },
+            ),
+          ),
+          if (_pdfPage != null && _pdfPageCount != null)
+            Positioned(
+              bottom: 20,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: IgnorePointer(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: Text(
+                      'Page $_pdfPage / $_pdfPageCount',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
+
+    if (!_isVideo) {
+      final file = _cachedFile!;
+      return GestureDetector(
+        onTap: () => setState(() => _showControls = !_showControls),
+        onDoubleTap: _toggleZoom,
+        child: InteractiveViewer(
+          transformationController: _zoomCtrl,
+          panEnabled: _isZoomed,
+          minScale: 0.6,
+          maxScale: 5.0,
+          child: Center(
+            child: Image.file(
+              file,
+              fit: BoxFit.contain,
+              gaplessPlayback: true,
+              errorBuilder: (_, error, _) => Text(
+                'Failed to render image: $error',
+                style: const TextStyle(color: Colors.redAccent),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final vp = _videoCtrl;
+    if (vp == null || !vp.value.isInitialized) {
+      // Desktop Linux/Windows fallback (video_player has no built-in Linux backend).
+      return Padding(
+        padding: const EdgeInsets.all(32),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 84,
+                height: 84,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFA371F7).withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                child: const Icon(
+                  Icons.movie_rounded,
+                  color: Color(0xFFA371F7),
+                  size: 44,
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                _item.name,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _isStreaming
+                    ? 'Ready to stream directly from Telegram without downloading the whole file first. Open it in your system video player (e.g., VLC / mpv).'
+                    : 'Video is ready in cache. Open it in your system video player.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white.withValues(alpha: 0.7)),
+              ),
+              const SizedBox(height: 22),
+              FilledButton.icon(
+                onPressed: _openInSystemPlayer,
+                icon: const Icon(Icons.play_arrow_rounded),
+                label: Text(
+                  _isStreaming
+                      ? 'Stream in system player'
+                      : 'Open in system player',
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final value = vp.value;
+    final isPlaying = value.isPlaying;
+    final isMuted = value.volume == 0;
+    final duration = value.duration;
+    final position = value.position;
+
+    return GestureDetector(
+      onTap: () => setState(() => _showControls = !_showControls),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Center(
+            child: AspectRatio(
+              aspectRatio: value.aspectRatio > 0 ? value.aspectRatio : 16 / 9,
+              child: VideoPlayer(vp),
+            ),
+          ),
+          if (value.isBuffering)
+            const CircularProgressIndicator(strokeWidth: 3),
+          if (_showControls) ...[
+            Material(
+              color: Colors.black.withValues(alpha: 0.45),
+              shape: const CircleBorder(),
+              child: IconButton(
+                iconSize: 48,
+                color: Colors.white,
+                icon: Icon(
+                  isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                ),
+                onPressed: () {
+                  if (isPlaying) {
+                    vp.pause();
+                  } else {
+                    if (position >= duration && duration > Duration.zero) {
+                      vp.seekTo(Duration.zero);
+                    }
+                    vp.play();
+                  }
+                },
+              ),
+            ),
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 24,
+              child: SafeArea(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      VideoProgressIndicator(
+                        vp,
+                        allowScrubbing: true,
+                        colors: VideoProgressColors(
+                          playedColor: Theme.of(context).colorScheme.primary,
+                          bufferedColor: Colors.white.withValues(alpha: 0.3),
+                          backgroundColor: Colors.white.withValues(alpha: 0.16),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Text(
+                            '${_formatDuration(position)} / ${_formatDuration(duration)}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                            ),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            color: Colors.white,
+                            icon: Icon(
+                              isMuted
+                                  ? Icons.volume_off_rounded
+                                  : Icons.volume_up_rounded,
+                            ),
+                            onPressed: () => vp.setVolume(isMuted ? 1.0 : 0.0),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

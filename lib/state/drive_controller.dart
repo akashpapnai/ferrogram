@@ -1,0 +1,2059 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:mime/mime.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:pdfrx/pdfrx.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/drive_item.dart';
+import '../models/storage_breakdown.dart';
+import '../models/telegram_session.dart';
+import '../models/transfer_task.dart';
+import '../services/background_transfer_service.dart';
+import '../services/crypto_service.dart';
+import '../services/database_service.dart';
+import '../services/format_utils.dart';
+import '../services/media_stream_server.dart';
+import '../services/secure_prefs_service.dart';
+import '../services/telegram_service.dart';
+
+enum AuthStep { credentials, phone, code, password, channelSelect, ready }
+
+enum DuplicateResolution { overwrite, rename, skip }
+
+typedef DuplicateConflictResolver = Future<DuplicateResolution> Function(
+  DriveItem existing,
+  String suggestedName,
+  String targetFolderName,
+);
+
+class BreadcrumbEntry {
+  const BreadcrumbEntry({required this.id, required this.name});
+  final String? id;
+  final String name;
+}
+
+class DriveController extends ChangeNotifier {
+  DriveController({
+    TelegramService? telegramService,
+    DatabaseService? databaseService,
+    SecurePrefsService? prefsService,
+    CryptoService? cryptoService,
+    BackgroundTransferService? backgroundService,
+  })  : _telegram = telegramService ?? TelegramService(),
+        _db = databaseService ?? DatabaseService(),
+        _prefs = prefsService ?? SecurePrefsService(),
+        _crypto = cryptoService ?? CryptoService(),
+        _background = backgroundService ?? BackgroundTransferService() {
+    _telegram.onRemoteIndexUpdated = (hintMessageId) {
+      _handleRealtimeIndexUpdate(hintMessageId);
+    };
+  }
+
+  final TelegramService _telegram;
+  final DatabaseService _db;
+  final SecurePrefsService _prefs;
+  final CryptoService _crypto;
+  final BackgroundTransferService _background;
+  late final MediaStreamServer _streamServer = MediaStreamServer(
+    telegram: _telegram,
+    ensureConnected: _ensureConnected,
+    getChannel: () => _session?.channel,
+  );
+  final Uuid _uuid = const Uuid();
+
+  bool _initializing = true;
+  bool _busy = false;
+  bool _syncing = false;
+  bool _pendingAutoPush = false;
+  int _localMutationVersion = 0;
+  int _autoPushRetries = 0;
+  Timer? _autoPushTimer;
+  Timer? _periodicSyncTimer;
+  ThemeMode _themeMode = ThemeMode.dark;
+  bool _gridView = false;
+  bool _encryptByDefault = false;
+  String? _passphrase;
+  String? _error;
+  String? _statusMessage;
+
+  AuthStep _authStep = AuthStep.credentials;
+  int? _pendingApiId;
+  String? _pendingApiHash;
+  String? _twoFactorHint;
+  TelegramSessionData? _session;
+
+  String? _currentFolderId;
+  bool _viewingTrash = false;
+  int _trashCount = 0;
+  List<BreadcrumbEntry> _breadcrumbs = const [
+    BreadcrumbEntry(id: null, name: 'My Drive'),
+  ];
+  List<DriveItem> _items = const [];
+  String _searchQuery = '';
+  int _totalBytes = 0;
+  StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
+
+  final List<TransferTask> _transfers = [];
+
+  // Thumbnail cache (in-memory lookup + disk cache + max 2 concurrent fetches).
+  final Map<String, File?> _thumbnailCache = {};
+  final Set<String> _thumbnailChecked = {};
+  final List<DriveItem> _thumbnailQueue = [];
+  int _activeThumbFetches = 0;
+  static const int _maxConcurrentThumbs = 2;
+  static const int _maxAutoImageThumbBytes = 15 * 1024 * 1024;
+  static const int _maxAutoPdfThumbBytes = 20 * 1024 * 1024;
+
+  static bool _isPdfItem(DriveItem item) {
+    final mime = (item.mimeType ?? '').toLowerCase();
+    return mime == 'application/pdf' || item.name.toLowerCase().endsWith('.pdf');
+  }
+
+  // Getters
+  bool get initializing => _initializing;
+  bool get busy => _busy;
+  bool get syncing => _syncing;
+  ThemeMode get themeMode => _themeMode;
+  bool get gridView => _gridView;
+  bool get encryptByDefault => _encryptByDefault;
+  bool get hasPassphrase => _passphrase != null && _passphrase!.isNotEmpty;
+  String? get error => _error;
+  String? get statusMessage => _statusMessage;
+
+  AuthStep get authStep => _authStep;
+  String? get twoFactorHint => _twoFactorHint;
+  TelegramSessionData? get session => _session;
+  bool get isReady => _authStep == AuthStep.ready;
+  bool get isConnected => _telegram.isConnected;
+
+  String? get currentFolderId => _currentFolderId;
+  bool get viewingTrash => _viewingTrash;
+  int get trashCount => _trashCount;
+  List<BreadcrumbEntry> get breadcrumbs => _breadcrumbs;
+  List<DriveItem> get items => _items;
+  String get searchQuery => _searchQuery;
+  int get totalBytes => _totalBytes;
+  StorageBreakdown get storageBreakdown => _storageBreakdown;
+
+  List<TransferTask> get transfers => List.unmodifiable(_transfers);
+  int get activeTransferCount => _transfers.where((t) => t.isActive).length;
+
+  Future<void> initialize() async {
+    _initializing = true;
+    notifyListeners();
+    try {
+      _themeMode = await _prefs.loadThemeMode();
+      _gridView = await _prefs.loadGridView();
+      _encryptByDefault = await _prefs.loadEncryptByDefault();
+      _passphrase = await _prefs.loadPassphrase();
+      _session = await _prefs.loadSession();
+
+      if (_session != null && _session!.isAuthorized) {
+        if (_session!.hasChannel) {
+          _authStep = AuthStep.ready;
+          await _reloadItems();
+          _startPeriodicSync();
+          // Connect silently in background; user stays able to browse local index immediately.
+          _connectSilently();
+        } else {
+          await _ensureDefaultChannelAndOpenDrive(alreadyConnected: false);
+        }
+      } else {
+        _authStep = AuthStep.credentials;
+      }
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _initializing = false;
+      notifyListeners();
+    }
+  }
+
+  void _startPeriodicSync() {
+    _periodicSyncTimer?.cancel();
+    // Lightweight fallback poll every 15s (and retries any stuck pending push).
+    _periodicSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
+      if (_authStep != AuthStep.ready || activeTransferCount > 0 || _syncing) {
+        return;
+      }
+      if (_pendingAutoPush) {
+        _pushIndexSilently();
+      } else {
+        syncFromTelegramIfNewer();
+      }
+    });
+  }
+
+  void _handleRealtimeIndexUpdate(int? hintMessageId) {
+    if (_authStep != AuthStep.ready || _pendingAutoPush) return;
+    final currentId = _session?.indexMessageId;
+    if (hintMessageId != null &&
+        currentId != null &&
+        hintMessageId <= currentId) {
+      return;
+    }
+    // Pull immediately when another device pins a newer index snapshot!
+    syncFromTelegramIfNewer();
+  }
+
+  Future<void> _connectSilently() async {
+    final s = _session;
+    if (s == null || !s.isAuthorized) return;
+    try {
+      final updated = await _telegram.connect(s);
+      _session = updated;
+      await _prefs.saveSession(updated);
+      notifyListeners();
+      // Auto-pull newer changes made on another device when opening the app.
+      await syncFromTelegramIfNewer();
+    } catch (e) {
+      _statusMessage = 'Offline mode (tap sync to reconnect): $e';
+      notifyListeners();
+    }
+  }
+
+  /// Schedules a debounced background snapshot push so local edits
+  /// automatically appear on your other devices without spamming Telegram.
+  void _scheduleAutoPush({
+    Duration delay = const Duration(seconds: 2),
+    bool isRetry = false,
+  }) {
+    if (_session?.channel == null) return;
+    if (!isRetry) {
+      _localMutationVersion++;
+      _autoPushRetries = 0;
+    }
+    _pendingAutoPush = true;
+    _autoPushTimer?.cancel();
+    _autoPushTimer = Timer(delay, () {
+      _pushIndexSilently();
+    });
+  }
+
+  Future<void> _pushIndexSilently({bool manual = false}) async {
+    if (_syncing) {
+      // Wait for the current sync operation to finish instead of dropping the push.
+      _scheduleAutoPush(delay: const Duration(seconds: 2), isRetry: true);
+      return;
+    }
+    if (activeTransferCount > 0) {
+      // Never collide with active uploads/downloads on the shared MTProto socket.
+      _scheduleAutoPush(delay: const Duration(seconds: 3), isRetry: true);
+      if (manual) {
+        _statusMessage = 'Sync queued — waiting for active transfer to finish.';
+        notifyListeners();
+      }
+      return;
+    }
+
+    final session = _session;
+    final channel = session?.channel;
+    if (session == null || channel == null) return;
+
+    final targetVersion = _localMutationVersion;
+    _syncing = true;
+    _autoPushTimer?.cancel();
+    if (manual) _error = null;
+    notifyListeners();
+
+    try {
+      await (() async {
+        await _ensureConnected();
+        final items = await _db.listAll();
+        final msgId = await _telegram.pushIndexSnapshot(
+          channel: channel,
+          items: items,
+          passphrase: _encryptByDefault ? _passphrase : null,
+          previousIndexMessageId: session.indexMessageId,
+        );
+        final updated = _session!.copyWith(indexMessageId: msgId);
+        _session = updated;
+        await _prefs.saveSession(updated);
+      })()
+          .timeout(const Duration(seconds: 30));
+
+      _autoPushRetries = 0;
+      if (_localMutationVersion == targetVersion) {
+        _pendingAutoPush = false;
+        if (manual) {
+          _statusMessage = 'Synced latest changes to Telegram.';
+        }
+      } else {
+        // Another local change happened while this snapshot was uploading.
+        _pendingAutoPush = true;
+        _scheduleAutoPush(
+          delay: const Duration(seconds: 1),
+          isRetry: true,
+        );
+      }
+    } catch (e) {
+      debugPrint('[FerroGram] Auto-push failed: $e');
+      _pendingAutoPush = true;
+      if (activeTransferCount == 0) {
+        unawaited(_telegram.disconnect());
+      }
+      _autoPushRetries++;
+      final backoffSeconds = switch (_autoPushRetries) {
+        1 => 4,
+        2 => 8,
+        3 => 15,
+        _ => 30,
+      };
+      if (manual || _autoPushRetries == 4) {
+        _error = 'Sync failed (retrying automatically): $e';
+      }
+      if (_autoPushRetries < 8) {
+        _scheduleAutoPush(
+          delay: Duration(seconds: backoffSeconds),
+          isRetry: true,
+        );
+      }
+    } finally {
+      _syncing = false;
+      notifyListeners();
+    }
+  }
+
+  /// Checks if another device pinned a newer index snapshot in Telegram and
+  /// pulls it automatically when newer than the local snapshot ID.
+  Future<void> syncFromTelegramIfNewer({bool manual = false}) async {
+    if (_syncing) return;
+    if (activeTransferCount > 0) {
+      if (manual) {
+        _statusMessage = 'Sync queued — waiting for active transfer to finish.';
+        notifyListeners();
+      }
+      return;
+    }
+
+    // If local changes are waiting to be uploaded, flush them instead of
+    // overwriting them with an older remote snapshot (or silently ignoring Sync).
+    if (_pendingAutoPush) {
+      if (manual) {
+        await _pushIndexSilently(manual: true);
+      }
+      return;
+    }
+
+    final session = _session;
+    final channel = session?.channel;
+    if (session == null || channel == null) return;
+
+    _syncing = true;
+    if (manual) _error = null;
+    notifyListeners();
+
+    try {
+      await (() async {
+        await _ensureConnected();
+        final latestId = await _telegram.findLatestIndexMessageId(
+          channel: channel,
+        );
+
+        if (latestId == null) {
+          // If the remote index vanished (e.g., cleared manually in Telegram)
+          // while we still have local items, self-heal by pushing our snapshot.
+          final localItems = await _db.listAll();
+          if (localItems.isNotEmpty) {
+            final msgId = await _telegram.pushIndexSnapshot(
+              channel: channel,
+              items: localItems,
+              passphrase: _encryptByDefault ? _passphrase : null,
+            );
+            final updated = _session!.copyWith(indexMessageId: msgId);
+            _session = updated;
+            await _prefs.saveSession(updated);
+            if (manual) {
+              _statusMessage = 'Re-synced ${localItems.length} items to Telegram.';
+            }
+          } else if (manual) {
+            _statusMessage = 'Already up to date.';
+          }
+          return;
+        }
+
+        if (!manual &&
+            session.indexMessageId != null &&
+            latestId <= session.indexMessageId!) {
+          return;
+        }
+
+        if (manual &&
+            session.indexMessageId != null &&
+            latestId == session.indexMessageId) {
+          _statusMessage = 'Already up to date.';
+          return;
+        }
+
+        final snapshot = await _telegram.pullLatestIndexSnapshot(
+          channel: channel,
+          passphrase: _passphrase,
+          knownMessageId: latestId,
+        );
+        if (snapshot != null) {
+          // Guard against pulling an older snapshot if user edited locally mid-fetch.
+          if (_pendingAutoPush) return;
+          await _db.replaceAll(snapshot.items);
+          final updated = _session!.copyWith(indexMessageId: snapshot.messageId);
+          _session = updated;
+          await _prefs.saveSession(updated);
+          // Reset folder selection if the current folder no longer exists remotely.
+          if (_currentFolderId != null &&
+              await _db.getById(_currentFolderId!) == null) {
+            _currentFolderId = null;
+            _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+          }
+          await _reloadItems();
+          _statusMessage = 'Synced latest changes from Telegram.';
+        }
+      })()
+          .timeout(const Duration(seconds: 30));
+    } on TimeoutException {
+      debugPrint('[FerroGram] Sync timed out — resetting connection.');
+      if (activeTransferCount == 0) {
+        unawaited(_telegram.disconnect());
+      }
+      if (manual) {
+        _error = 'Sync timed out. Tap Sync to retry.';
+      }
+    } catch (e) {
+      debugPrint('[FerroGram] Sync error: $e');
+      if (manual) {
+        _error = 'Sync failed: $e';
+      }
+    } finally {
+      _syncing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _ensureConnected() async {
+    if (_telegram.isConnected) return;
+    final s = _session;
+    if (s == null || !s.isAuthorized) {
+      throw TelegramAuthException('Not signed in to Telegram.');
+    }
+    final updated = await _telegram.connect(s);
+    _session = updated;
+    await _prefs.saveSession(updated);
+  }
+
+  void clearError() {
+    _error = null;
+    notifyListeners();
+  }
+
+  void clearStatus() {
+    _statusMessage = null;
+    notifyListeners();
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    if (_themeMode == mode) return;
+    _themeMode = mode;
+    await _prefs.saveThemeMode(mode);
+    notifyListeners();
+  }
+
+  Future<void> toggleViewMode() async {
+    _gridView = !_gridView;
+    await _prefs.saveGridView(_gridView);
+    notifyListeners();
+  }
+
+  Future<void> setEncryptionSettings({
+    required bool encryptByDefault,
+    String? passphrase,
+  }) async {
+    _encryptByDefault = encryptByDefault;
+    await _prefs.saveEncryptByDefault(encryptByDefault);
+    if (passphrase != null) {
+      _passphrase = passphrase.isEmpty ? null : passphrase;
+      await _prefs.savePassphrase(_passphrase);
+    }
+    notifyListeners();
+  }
+
+  // -------------------- AUTH & ONBOARDING --------------------
+
+  void submitApiCredentials({
+    required int apiId,
+    required String apiHash,
+  }) {
+    _pendingApiId = apiId;
+    _pendingApiHash = apiHash.trim();
+    _error = null;
+    _authStep = AuthStep.phone;
+    notifyListeners();
+  }
+
+  void backToCredentials() {
+    _error = null;
+    _authStep = AuthStep.credentials;
+    notifyListeners();
+  }
+
+  Future<void> startPhoneLogin({
+    required String phoneNumber,
+  }) async {
+    final apiId = _pendingApiId;
+    final apiHash = _pendingApiHash;
+    if (apiId == null || apiHash == null || apiHash.isEmpty) {
+      _error = 'Please enter your API ID and API Hash first.';
+      _authStep = AuthStep.credentials;
+      notifyListeners();
+      return;
+    }
+
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final baseSession = TelegramSessionData(
+        apiId: apiId,
+        apiHash: apiHash,
+        dcId: 2,
+        dcIp: TelegramService.defaultDcIps[2]!,
+        dcPort: 443,
+      );
+      _session = await _telegram.sendLoginCode(
+        session: baseSession,
+        phoneNumber: phoneNumber,
+      );
+      _authStep = AuthStep.code;
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> submitLoginCode(String code) async {
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final updated = await _telegram.verifyLoginCode(code);
+      _session = updated;
+      await _prefs.saveSession(updated);
+      await _ensureDefaultChannelAndOpenDrive(alreadyConnected: true);
+    } on TelegramTwoFactorRequiredException catch (e) {
+      _twoFactorHint = e.hint;
+      _authStep = AuthStep.password;
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> submitTwoFactorPassword(String password) async {
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final updated = await _telegram.verifyTwoFactorPassword(password);
+      _session = updated;
+      await _prefs.saveSession(updated);
+      await _ensureDefaultChannelAndOpenDrive(alreadyConnected: true);
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _ensureDefaultChannelAndOpenDrive({
+    required bool alreadyConnected,
+  }) async {
+    _authStep = AuthStep.channelSelect;
+    notifyListeners();
+
+    if (!alreadyConnected) {
+      await _ensureConnected();
+    }
+    final channel = await _telegram.ensureDefaultStorageChannel();
+    await _bindStorageChannel(channel);
+  }
+
+  Future<void> _bindStorageChannel(StorageChannel channel) async {
+    final current = _session;
+    if (current == null) {
+      throw TelegramAuthException('Session missing.');
+    }
+    final updated = current.copyWith(
+      channel: channel,
+      clearIndexMessageId: true,
+    );
+    _session = updated;
+    await _prefs.saveSession(updated);
+    _authStep = AuthStep.ready;
+    _currentFolderId = null;
+    _viewingTrash = false;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+    await _reloadItems();
+
+    // Auto-restore the latest pinned index if this FerroGramDrive channel already has one.
+    try {
+      final snapshot = await _telegram.pullLatestIndexSnapshot(
+        channel: channel,
+        passphrase: _passphrase,
+      );
+      if (snapshot != null) {
+        await _db.replaceAll(snapshot.items);
+        final withIdx = updated.copyWith(indexMessageId: snapshot.messageId);
+        _session = withIdx;
+        await _prefs.saveSession(withIdx);
+      await _reloadItems();
+        _statusMessage =
+            'Restored ${snapshot.items.length} items from "${channel.title}".';
+      }
+    } catch (e) {
+      _statusMessage = 'Connected to "${channel.title}" ($e)';
+    }
+  }
+
+  Future<void> retryDefaultChannelSetup() async {
+    _busy = true;
+    _error = null;
+    notifyListeners();
+    try {
+      await _ensureDefaultChannelAndOpenDrive(alreadyConnected: false);
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  void restartAuth() {
+    _pendingReset();
+    _pendingApiId = null;
+    _pendingApiHash = null;
+    _authStep = AuthStep.credentials;
+    _twoFactorHint = null;
+    _error = null;
+    notifyListeners();
+  }
+
+  Future<void> _pendingReset() async {
+    await _telegram.disconnect();
+  }
+
+  Future<void> logOut() async {
+    _busy = true;
+    _autoPushTimer?.cancel();
+    _periodicSyncTimer?.cancel();
+    _pendingAutoPush = false;
+    _autoPushRetries = 0;
+    notifyListeners();
+    try {
+      await _telegram.logOut();
+      await _prefs.clearSession();
+      await _db.clearAll();
+      _thumbnailCache.clear();
+      _thumbnailChecked.clear();
+      _thumbnailQueue.clear();
+      _session = null;
+      _pendingApiId = null;
+      _pendingApiHash = null;
+      _items = const [];
+      _totalBytes = 0;
+      _currentFolderId = null;
+      _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+      _transfers.clear();
+      _authStep = AuthStep.credentials;
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  // -------------------- NAVIGATION & INDEX --------------------
+
+  Future<void> _reloadItems() async {
+    if (_viewingTrash) {
+      _items = await _db.listTrashedTopLevel(query: _searchQuery);
+    } else if (_searchQuery.trim().isNotEmpty) {
+      _items = await _db.search(_searchQuery);
+    } else {
+      _items = await _db.listChildren(_currentFolderId);
+    }
+    final activeFiles = await _db.listActiveFiles();
+    _storageBreakdown = StorageBreakdown.fromFiles(activeFiles);
+    _totalBytes = _storageBreakdown.totalBytes;
+    _trashCount = await _db.trashCount();
+    notifyListeners();
+  }
+
+  Future<void> openMyDrive() async {
+    _viewingTrash = false;
+    _searchQuery = '';
+    _currentFolderId = null;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+    await _reloadItems();
+  }
+
+  Future<void> openTrash() async {
+    _viewingTrash = true;
+    _searchQuery = '';
+    _currentFolderId = null;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'Trash')];
+    await _reloadItems();
+  }
+
+  Future<void> openFolder(DriveItem folder) async {
+    if (!folder.isFolder || _viewingTrash) return;
+    _searchQuery = '';
+    _currentFolderId = folder.id;
+    _breadcrumbs = [
+      ..._breadcrumbs,
+      BreadcrumbEntry(id: folder.id, name: folder.name),
+    ];
+    await _reloadItems();
+  }
+
+  Future<void> navigateToBreadcrumb(int index) async {
+    if (_viewingTrash) {
+      await openTrash();
+      return;
+    }
+    _searchQuery = '';
+    _breadcrumbs = _breadcrumbs.sublist(0, index + 1);
+    _currentFolderId = _breadcrumbs.last.id;
+    await _reloadItems();
+  }
+
+  Future<void> setSearchQuery(String query) async {
+    _searchQuery = query;
+    await _reloadItems();
+  }
+
+  Future<List<DriveItem>> listAllFolders() => _db.listFolders();
+
+  Future<DriveItem?> createFolder(
+    String name, {
+    String? parentId,
+    bool useCurrentFolder = true,
+  }) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return null;
+    final now = DateTime.now().toUtc();
+    final folder = DriveItem(
+      id: _uuid.v4(),
+      parentId: useCurrentFolder ? _currentFolderId : parentId,
+      name: trimmed,
+      type: DriveItemType.folder,
+      createdAt: now,
+      updatedAt: now,
+    );
+    await _db.upsert(folder);
+    await _reloadItems();
+    _statusMessage = 'Created folder "$trimmed"';
+    _scheduleAutoPush();
+    notifyListeners();
+    return folder;
+  }
+
+  Future<void> renameItem(DriveItem item, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty || trimmed == item.name) return;
+    final updated = item.copyWith(
+      name: trimmed,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await _db.upsert(updated);
+    await _reloadItems();
+    _scheduleAutoPush();
+  }
+
+  Future<void> moveItem(DriveItem item, String? newParentId) async {
+    await moveItems([item], newParentId);
+  }
+
+  /// Returns all item IDs contained in [items] and any nested subfolders.
+  Future<Set<String>> collectSubtreeIds(Iterable<DriveItem> items) async {
+    final ids = <String>{};
+    for (final item in items) {
+      ids.add(item.id);
+      if (item.isFolder) {
+        final subtree = await _db.collectSubtree(item.id);
+        for (final node in subtree) {
+          ids.add(node.id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  /// Moves multiple items to [newParentId] in one DB update and one index sync,
+  /// preventing folders from being moved into themselves or their descendants.
+  Future<void> moveItems(List<DriveItem> items, String? newParentId) async {
+    if (items.isEmpty) return;
+    final blockedIds = newParentId == null
+        ? const <String>{}
+        : await collectSubtreeIds(items.where((i) => i.isFolder));
+
+    if (newParentId != null && blockedIds.contains(newParentId)) {
+      _error = 'Cannot move a folder into itself or one of its subfolders.';
+      notifyListeners();
+      return;
+    }
+
+    final now = DateTime.now().toUtc();
+    var moved = 0;
+    for (final item in items) {
+      if (item.parentId == newParentId || item.id == newParentId) continue;
+      final updated = item.copyWith(
+        parentId: newParentId,
+        clearParentId: newParentId == null,
+        updatedAt: now,
+      );
+      await _db.upsert(updated);
+      moved++;
+    }
+    if (moved > 0) {
+      await _reloadItems();
+      if (items.length > 1) {
+        _statusMessage = 'Moved $moved ${moved == 1 ? 'item' : 'items'}';
+      }
+      _scheduleAutoPush();
+      notifyListeners();
+    }
+  }
+
+  /// Moves [item] (and any nested children if it is a folder) to Trash
+  /// without deleting files from the Telegram channel yet.
+  Future<void> moveToTrash(DriveItem item) async {
+    await moveItemsToTrash([item]);
+  }
+
+  /// Moves multiple items (and any nested children) to Trash in a single batch.
+  Future<void> moveItemsToTrash(List<DriveItem> items) async {
+    if (items.isEmpty) return;
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final ids = await collectSubtreeIds(items);
+      await _db.markTrashed(ids, DateTime.now().toUtc());
+      await _reloadItems();
+      _statusMessage = items.length == 1
+          ? 'Moved "${items.first.name}" to Trash'
+          : 'Moved ${items.length} items to Trash';
+      _scheduleAutoPush();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Restores [item] (and any nested children) from Trash back to Drive.
+  /// If the original parent folder is missing or still in Trash, restores to root.
+  Future<void> restoreItem(DriveItem item) async {
+    await restoreItems([item]);
+  }
+
+  /// Restores multiple items (and any nested children) from Trash in a single batch.
+  Future<void> restoreItems(List<DriveItem> items) async {
+    if (items.isEmpty) return;
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      var anyToRoot = false;
+      for (final item in items) {
+        final subtree = await _db.collectSubtree(item.id);
+        var clearRootParent = false;
+        if (item.parentId != null) {
+          final parent = await _db.getById(item.parentId!);
+          if (parent == null || parent.isTrashed) {
+            clearRootParent = true;
+            anyToRoot = true;
+          }
+        }
+        await _db.restoreFromTrash(
+          subtree.map((e) => e.id),
+          rootId: item.id,
+          clearRootParent: clearRootParent,
+        );
+      }
+      await _reloadItems();
+      if (items.length == 1) {
+        _statusMessage = anyToRoot
+            ? 'Restored "${items.first.name}" to My Drive'
+            : 'Restored "${items.first.name}"';
+      } else {
+        _statusMessage = anyToRoot
+            ? 'Restored ${items.length} items (some placed in My Drive)'
+            : 'Restored ${items.length} items';
+      }
+      _scheduleAutoPush();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Permanently deletes [item] (and nested children) from both SQLite and Telegram.
+  Future<void> deleteItem(DriveItem item, {bool deleteRemote = true}) async {
+    await deleteItemsForever([item], deleteRemote: deleteRemote);
+  }
+
+  /// Permanently deletes multiple items (and nested children) in one batch.
+  Future<void> deleteItemsForever(
+    List<DriveItem> items, {
+    bool deleteRemote = true,
+  }) async {
+    if (items.isEmpty) return;
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final seen = <String>{};
+      final toDelete = <DriveItem>[];
+      for (final item in items) {
+        final subtree = await _db.collectSubtree(item.id);
+        for (final node in subtree) {
+          if (seen.add(node.id)) {
+            toDelete.add(node);
+          }
+        }
+      }
+      if (deleteRemote) {
+        await _deleteRemoteChunks(toDelete);
+      }
+      for (final node in toDelete) {
+        _thumbnailCache.remove(node.id);
+        _thumbnailChecked.remove(node.id);
+      }
+      await _db.deleteByIds(toDelete.map((e) => e.id));
+      await _reloadItems();
+      _statusMessage = items.length == 1
+          ? 'Permanently deleted "${items.first.name}"'
+          : 'Permanently deleted ${items.length} items';
+      _scheduleAutoPush();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  /// Permanently deletes every item currently in Trash from SQLite and Telegram.
+  Future<void> emptyTrash() async {
+    _busy = true;
+    _error = null;
+    notifyListeners();
+
+    try {
+      final trashed = await _db.listAllTrashed();
+      if (trashed.isEmpty) {
+        _statusMessage = 'Trash is already empty';
+        return;
+      }
+      await _deleteRemoteChunks(trashed);
+      for (final node in trashed) {
+        _thumbnailCache.remove(node.id);
+        _thumbnailChecked.remove(node.id);
+      }
+      await _db.deleteByIds(trashed.map((e) => e.id));
+      await _reloadItems();
+      _statusMessage = 'Emptied Trash';
+      _scheduleAutoPush();
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _deleteRemoteChunks(List<DriveItem> items) async {
+    final channel = _session?.channel;
+    if (channel == null) return;
+    final msgIds = <int>[];
+    for (final node in items) {
+      for (final chunk in node.chunks) {
+        msgIds.add(chunk.messageId);
+      }
+    }
+    if (msgIds.isNotEmpty) {
+      await _ensureConnected();
+      try {
+        await _telegram.deleteChannelMessages(
+          channel: channel,
+          messageIds: msgIds,
+        );
+      } catch (e) {
+        // Don't block local deletion & index sync if some messages were already
+        // removed manually from the Telegram channel.
+        debugPrint('[FerroGram] Remote chunk delete warning: $e');
+      }
+    }
+  }
+
+  // -------------------- UPLOAD & DOWNLOAD --------------------
+
+  Future<bool> uploadLocalFile(
+    String filePath, {
+    String? parentId,
+    bool useCurrentFolder = true,
+    bool emitStatus = true,
+    DuplicateConflictResolver? onConflict,
+  }) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return false;
+    }
+
+    final file = File(filePath);
+    if (!await file.exists()) {
+      _error = 'Selected file does not exist.';
+      notifyListeners();
+      return false;
+    }
+
+    final targetParentId = useCurrentFolder ? _currentFolderId : parentId;
+    final originalName = p.basename(filePath);
+    var effectiveName = originalName;
+    DriveItem? itemToReplace;
+
+    final existing = await _db.findChildByName(targetParentId, originalName);
+    if (existing != null) {
+      if (onConflict != null) {
+        final suggested = await _db.generateUniqueName(
+          targetParentId,
+          originalName,
+          isFolder: false,
+        );
+        final folderLabel = await _folderLabel(targetParentId);
+        final resolution = await onConflict(existing, suggested, folderLabel);
+        switch (resolution) {
+          case DuplicateResolution.skip:
+            if (emitStatus) {
+              _statusMessage = 'Skipped "$originalName"';
+              notifyListeners();
+            }
+            return false;
+          case DuplicateResolution.rename:
+            effectiveName = suggested;
+          case DuplicateResolution.overwrite:
+            itemToReplace = existing;
+        }
+      } else {
+        effectiveName = await _db.generateUniqueName(
+          targetParentId,
+          originalName,
+          isFolder: false,
+        );
+      }
+    }
+
+    final fileSize = await file.length();
+    final shouldEncrypt = _encryptByDefault && hasPassphrase;
+    final mimeType = lookupMimeType(filePath) ?? 'application/octet-stream';
+
+    final task = TransferTask(
+      id: _uuid.v4(),
+      fileName: effectiveName,
+      direction: TransferDirection.upload,
+      totalBytes: fileSize,
+      status: TransferStatus.running,
+      detail: shouldEncrypt ? 'Encrypting & uploading…' : 'Connecting…',
+    );
+    _transfers.insert(0, task);
+    _syncBackgroundService(force: true);
+    notifyListeners();
+
+    final uploadedMessageIds = <int>[];
+
+    try {
+      await _ensureConnected();
+
+      final chunks = <FileChunk>[];
+      final totalChunks = max(
+        1,
+        (fileSize / TelegramService.defaultChunkSize).ceil(),
+      );
+      final raf = await file.open(mode: FileMode.read);
+      int uploadedRawTotal = 0;
+
+      try {
+        for (var i = 0; i < totalChunks; i++) {
+          await task.control.checkpoint();
+
+          final remaining = fileSize - uploadedRawTotal;
+          final rawLength = min(TelegramService.defaultChunkSize, remaining);
+          final rawBytes = rawLength == 0
+              ? Uint8List(0)
+              : await raf.read(rawLength);
+
+          var payload = rawBytes;
+          if (shouldEncrypt) {
+            task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
+            notifyListeners();
+            payload = await _crypto.encrypt(rawBytes, _passphrase!);
+          }
+
+          await task.control.checkpoint();
+
+          final tgFileName = totalChunks == 1
+              ? (shouldEncrypt ? '$effectiveName.fgem' : effectiveName)
+              : '$effectiveName.part${(i + 1).toString().padLeft(3, '0')}${shouldEncrypt ? '.fgem' : ''}';
+
+          task.detail = totalChunks == 1
+              ? 'Uploading…'
+              : 'Uploading chunk ${i + 1}/$totalChunks…';
+          notifyListeners();
+
+          final uploaded = await _telegram.uploadBytesToChannel(
+            channel: channel,
+            data: payload,
+            fileName: tgFileName,
+            mimeType: shouldEncrypt ? 'application/octet-stream' : mimeType,
+            caption: 'FerroGram: $effectiveName'
+                '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
+                '${shouldEncrypt ? ' [AES-256-GCM]' : ''}',
+            onProgress: (sent, total) {
+              if (task.control.isCancelled) return;
+              final chunkProgress = total == 0
+                  ? rawLength
+                  : (rawLength * sent / total).round();
+              task.updateProgress(uploadedRawTotal + chunkProgress);
+              _syncBackgroundService();
+              notifyListeners();
+            },
+            onFloodWait: (seconds) {
+              if (task.control.isCancelled) return;
+              task.detail = 'Rate limited — waiting ${seconds}s…';
+              notifyListeners();
+            },
+            checkpoint: task.control.checkpoint,
+          );
+
+          uploadedMessageIds.add(uploaded.messageId);
+          await task.control.checkpoint();
+          chunks.add(
+            FileChunk(
+              index: i,
+              messageId: uploaded.messageId,
+              size: uploaded.size,
+              encrypted: shouldEncrypt,
+            ),
+          );
+          uploadedRawTotal += rawLength;
+          task.transferredBytes = uploadedRawTotal;
+          notifyListeners();
+        }
+      } finally {
+        await raf.close();
+      }
+
+      if (task.control.isCancelled) {
+        throw const TransferCancelledException();
+      }
+
+      final now = DateTime.now().toUtc();
+      final item = DriveItem(
+        id: itemToReplace?.id ?? _uuid.v4(),
+        parentId: targetParentId,
+        name: effectiveName,
+        type: DriveItemType.file,
+        size: fileSize,
+        mimeType: mimeType,
+        encrypted: shouldEncrypt,
+        chunks: chunks,
+        createdAt: itemToReplace?.createdAt ?? now,
+        updatedAt: now,
+      );
+      await _db.upsert(item);
+
+      // Delete old Telegram messages only AFTER the replacement upload succeeds.
+      if (itemToReplace != null) {
+        final oldMsgIds = itemToReplace.chunks.map((c) => c.messageId).toList();
+        if (oldMsgIds.isNotEmpty) {
+          try {
+            await _telegram.deleteChannelMessages(
+              channel: channel,
+              messageIds: oldMsgIds,
+            );
+          } catch (_) {
+            // Non-fatal: new version is already safely indexed.
+          }
+        }
+      }
+
+      // Cache newly uploaded images/PDFs locally so thumbnails appear immediately.
+      final uploadedCat = StorageCategory.classify(
+        mimeType: mimeType,
+        fileName: effectiveName,
+      );
+      final isUploadedPdf = _isPdfItem(item);
+      if ((uploadedCat == StorageCategory.images &&
+              fileSize <= _maxAutoImageThumbBytes) ||
+          (isUploadedPdf && fileSize <= _maxAutoPdfThumbBytes)) {
+        try {
+          final tempDir = await getTemporaryDirectory();
+          final cacheDir =
+              Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+          await cacheDir.create(recursive: true);
+          final safeName =
+              effectiveName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+          final cachedCopy = await file.copy(
+            p.join(cacheDir.path, '${item.id}_$safeName'),
+          );
+          if (uploadedCat == StorageCategory.images) {
+            _thumbnailCache[item.id] = cachedCopy;
+            _thumbnailChecked.add(item.id);
+          }
+        } catch (_) {}
+      }
+
+      await _reloadItems();
+
+      task.status = TransferStatus.completed;
+      task.transferredBytes = fileSize;
+      task.detail = itemToReplace != null
+          ? 'Replaced existing file'
+          : (shouldEncrypt ? 'Uploaded (encrypted)' : 'Uploaded');
+      if (emitStatus) {
+        _statusMessage = itemToReplace != null
+            ? 'Replaced "$effectiveName"'
+            : 'Uploaded "$effectiveName"';
+      }
+      _scheduleAutoPush();
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return true;
+    } on TransferCancelledException {
+      // Clean up any chunks already committed before cancellation.
+      if (uploadedMessageIds.isNotEmpty) {
+        try {
+          await _telegram.deleteChannelMessages(
+            channel: channel,
+            messageIds: uploadedMessageIds,
+          );
+        } catch (_) {}
+      }
+      task.status = TransferStatus.cancelled;
+      task.detail = 'Cancelled';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return false;
+    } catch (e) {
+      if (task.control.isCancelled) {
+        task.status = TransferStatus.cancelled;
+        task.detail = 'Cancelled';
+        _syncBackgroundService(force: true);
+        notifyListeners();
+        return false;
+      }
+      task.status = TransferStatus.failed;
+      task.error = e.toString();
+      task.detail = 'Failed';
+      _error = 'Upload failed: $e';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<String> _folderLabel(String? folderId) async {
+    if (folderId == null) return 'My Drive';
+    final folder = await _db.getById(folderId);
+    return folder?.name ?? 'this folder';
+  }
+
+  /// Recursively uploads a local directory and all nested subfolders/files,
+  /// preserving the full folder hierarchy in the local SQLite index.
+  Future<void> uploadLocalFolder(
+    String folderPath, {
+    DuplicateConflictResolver? onConflict,
+  }) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return;
+    }
+
+    final rootDir = Directory(folderPath);
+    if (!await rootDir.exists()) {
+      _error = 'Selected folder does not exist.';
+      notifyListeners();
+      return;
+    }
+
+    final originalRootName = p.basename(p.normalize(folderPath));
+    var effectiveRootName = originalRootName;
+    final normalizedRoot = p.normalize(rootDir.path);
+    final startParentId = _currentFolderId;
+
+    final existingRoot =
+        await _db.findChildByName(startParentId, originalRootName);
+    if (existingRoot != null) {
+      if (onConflict != null) {
+        final suggested = await _db.generateUniqueName(
+          startParentId,
+          originalRootName,
+          isFolder: true,
+        );
+        final folderLabel = await _folderLabel(startParentId);
+        final resolution =
+            await onConflict(existingRoot, suggested, folderLabel);
+        switch (resolution) {
+          case DuplicateResolution.skip:
+            _statusMessage = 'Skipped folder "$originalRootName"';
+            notifyListeners();
+            return;
+          case DuplicateResolution.rename:
+            effectiveRootName = suggested;
+          case DuplicateResolution.overwrite:
+            await deleteItem(existingRoot, deleteRemote: true);
+        }
+      } else {
+        effectiveRootName = await _db.generateUniqueName(
+          startParentId,
+          originalRootName,
+          isFolder: true,
+        );
+      }
+    }
+
+    // Collect directories and files without following symlinks to avoid cycles.
+    final directories = <Directory>[];
+    final files = <File>[];
+    try {
+      await for (final entity in rootDir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is Directory) {
+          directories.add(entity);
+        } else if (entity is File) {
+          files.add(entity);
+        }
+      }
+    } catch (e) {
+      _error = 'Could not read folder "$effectiveRootName": $e';
+      notifyListeners();
+      return;
+    }
+
+    // Sort shallower paths first so parent folders always exist before children.
+    directories.sort((a, b) => a.path.length.compareTo(b.path.length));
+    files.sort((a, b) => a.path.compareTo(b.path));
+
+    final folderIdsByPath = <String, String>{};
+    final now = DateTime.now().toUtc();
+    final rootId = _uuid.v4();
+    await _db.upsert(
+      DriveItem(
+        id: rootId,
+        parentId: startParentId,
+        name: effectiveRootName,
+        type: DriveItemType.folder,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    folderIdsByPath[normalizedRoot] = rootId;
+
+    for (final dir in directories) {
+      final normDir = p.normalize(dir.path);
+      final normParent = p.normalize(dir.parent.path);
+      final parentId = folderIdsByPath[normParent] ?? rootId;
+      final dirId = _uuid.v4();
+      final ts = DateTime.now().toUtc();
+      await _db.upsert(
+        DriveItem(
+          id: dirId,
+          parentId: parentId,
+          name: p.basename(normDir),
+          type: DriveItemType.folder,
+          createdAt: ts,
+          updatedAt: ts,
+        ),
+      );
+      folderIdsByPath[normDir] = dirId;
+    }
+
+    await _reloadItems();
+
+    var succeeded = 0;
+    var failed = 0;
+    for (final file in files) {
+      final normParent = p.normalize(file.parent.path);
+      final parentId = folderIdsByPath[normParent] ?? rootId;
+      final ok = await uploadLocalFile(
+        file.path,
+        parentId: parentId,
+        useCurrentFolder: false,
+        emitStatus: false,
+        onConflict: onConflict,
+      );
+      if (ok) {
+        succeeded++;
+      } else {
+        failed++;
+      }
+    }
+
+    await _reloadItems();
+    if (files.isEmpty) {
+      _statusMessage = 'Uploaded empty folder "$effectiveRootName"';
+    } else if (failed == 0) {
+      _statusMessage =
+          'Uploaded folder "$effectiveRootName" ($succeeded ${succeeded == 1 ? 'file' : 'files'})';
+    } else {
+      _statusMessage =
+          'Uploaded folder "$effectiveRootName": $succeeded succeeded, $failed failed/cancelled';
+    }
+    _scheduleAutoPush();
+    notifyListeners();
+  }
+
+  Future<void> downloadItem(DriveItem item, String savePath) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return;
+    }
+
+    if (item.encrypted && !hasPassphrase) {
+      _error =
+          'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.';
+      notifyListeners();
+      return;
+    }
+
+    final task = TransferTask(
+      id: _uuid.v4(),
+      fileName: item.name,
+      direction: TransferDirection.download,
+      totalBytes: item.size,
+      status: TransferStatus.running,
+      detail: 'Connecting…',
+    );
+    _transfers.insert(0, task);
+    _syncBackgroundService(force: true);
+    notifyListeners();
+
+    try {
+      await _ensureConnected();
+
+      final outFile = File(savePath);
+      await outFile.parent.create(recursive: true);
+      final sink = outFile.openWrite();
+      var totalReceived = 0;
+
+      try {
+        final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
+        for (var i = 0; i < ordered.length; i++) {
+          await task.control.checkpoint();
+
+          final chunk = ordered[i];
+          task.detail = ordered.length == 1
+              ? 'Downloading…'
+              : 'Downloading chunk ${i + 1}/${ordered.length}…';
+          notifyListeners();
+
+          var bytes = await _telegram.downloadMessageDocument(
+            channel: channel,
+            messageId: chunk.messageId,
+            onProgress: (received, total) {
+              if (task.control.isCancelled) return;
+              task.updateProgress(totalReceived + received);
+              _syncBackgroundService();
+              notifyListeners();
+            },
+            onFloodWait: (seconds) {
+              if (task.control.isCancelled) return;
+              task.detail = 'Rate limited — waiting ${seconds}s…';
+              notifyListeners();
+            },
+            checkpoint: task.control.checkpoint,
+          );
+
+          await task.control.checkpoint();
+
+          if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+            task.detail = 'Decrypting chunk ${i + 1}/${ordered.length}…';
+            notifyListeners();
+            bytes = await _crypto.decrypt(bytes, _passphrase!);
+          }
+
+          await task.control.checkpoint();
+
+          sink.add(bytes);
+          totalReceived += bytes.length;
+          task.transferredBytes = min(totalReceived, item.size > 0 ? item.size : totalReceived);
+          notifyListeners();
+        }
+      } finally {
+        await sink.close();
+      }
+
+      if (task.control.isCancelled) {
+        throw const TransferCancelledException();
+      }
+
+      task.status = TransferStatus.completed;
+      task.detail = 'Saved to $savePath';
+      _statusMessage = 'Downloaded "${item.name}"';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    } on TransferCancelledException {
+      try {
+        final partial = File(savePath);
+        if (await partial.exists()) await partial.delete();
+      } catch (_) {}
+      task.status = TransferStatus.cancelled;
+      task.detail = 'Cancelled';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    } catch (e) {
+      if (task.control.isCancelled) {
+        try {
+          final partial = File(savePath);
+          if (await partial.exists()) await partial.delete();
+        } catch (_) {}
+        task.status = TransferStatus.cancelled;
+        task.detail = 'Cancelled';
+        _syncBackgroundService(force: true);
+        notifyListeners();
+        return;
+      }
+      task.status = TransferStatus.failed;
+      task.error = e.toString();
+      task.detail = 'Failed';
+      _error = 'Download failed: $e';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    }
+  }
+
+  void _syncBackgroundService({bool force = false}) {
+    final active = _transfers.where((t) => t.isActive).toList();
+    if (active.isEmpty) {
+      _background.sync(activeCount: 0, title: null, text: null, force: true);
+      return;
+    }
+
+    final current = active.firstWhere(
+      (t) => t.status == TransferStatus.running,
+      orElse: () => active.first,
+    );
+    final verb = current.direction == TransferDirection.upload
+        ? 'Uploading'
+        : 'Downloading';
+    final pct = (current.progress * 100).toStringAsFixed(0);
+    final title = active.length == 1
+        ? '$verb ${current.fileName}'
+        : '$verb ${active.length} files';
+    final speedText = current.status == TransferStatus.running
+        ? FormatUtils.formatSpeed(current.bytesPerSecond)
+        : '';
+    final text = current.status == TransferStatus.paused
+        ? 'Paused · $pct%'
+        : speedText.isNotEmpty
+            ? '${current.detail ?? verb} · $pct% · $speedText'
+            : '${current.detail ?? verb} · $pct%';
+
+    _background.sync(
+      activeCount: active.length,
+      title: title,
+      text: text,
+      force: force,
+    );
+  }
+
+  void pauseTransfer(String taskId) {
+    final idx = _transfers.indexWhere((t) => t.id == taskId);
+    if (idx == -1) return;
+    final task = _transfers[idx];
+    if (task.status != TransferStatus.running &&
+        task.status != TransferStatus.queued) {
+      return;
+    }
+    task.control.pause();
+    task.resetSpeedWindow();
+    task.status = TransferStatus.paused;
+    task.detail = 'Paused';
+    _syncBackgroundService(force: true);
+    notifyListeners();
+  }
+
+  void resumeTransfer(String taskId) {
+    final idx = _transfers.indexWhere((t) => t.id == taskId);
+    if (idx == -1) return;
+    final task = _transfers[idx];
+    if (task.status != TransferStatus.paused) return;
+    task.resetSpeedWindow();
+    task.status = TransferStatus.running;
+    task.detail = 'Resuming…';
+    task.control.resume();
+    _syncBackgroundService(force: true);
+    notifyListeners();
+  }
+
+  void cancelTransfer(String taskId) {
+    final idx = _transfers.indexWhere((t) => t.id == taskId);
+    if (idx == -1) return;
+    final task = _transfers[idx];
+    if (!task.isActive) return;
+    task.control.cancel();
+    task.status = TransferStatus.cancelled;
+    task.detail = 'Cancelled';
+    _syncBackgroundService(force: true);
+    notifyListeners();
+  }
+
+  void clearCompletedTransfers() {
+    _transfers.removeWhere((t) => t.isFinished);
+    notifyListeners();
+  }
+
+  /// Downloads [item] (and decrypts if needed) into a temporary cache file
+  /// for instant in-app image/video previews. Reuses the cached copy if present.
+  Future<File> downloadItemToCache(
+    DriveItem item, {
+    TransferControl? control,
+    void Function(int received, int total, String stage)? onProgress,
+  }) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      throw TelegramAuthException('No Telegram storage channel selected.');
+    }
+    if (item.encrypted && !hasPassphrase) {
+      throw TelegramAuthException(
+        'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.',
+      );
+    }
+
+    final tempDir = await getTemporaryDirectory();
+    final cacheDir = Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+    await cacheDir.create(recursive: true);
+
+    final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final targetFile = File(p.join(cacheDir.path, '${item.id}_$safeName'));
+
+    if (await targetFile.exists()) {
+      final cachedLen = await targetFile.length();
+      if (item.size == 0 || cachedLen == item.size) {
+        onProgress?.call(cachedLen, item.size, 'Loaded from cache');
+        return targetFile;
+      }
+    }
+
+    await _ensureConnected();
+
+    final partFile = File('${targetFile.path}.part');
+    final sink = partFile.openWrite();
+    var totalReceived = 0;
+
+    try {
+      final ordered = [...item.chunks]
+        ..sort((a, b) => a.index.compareTo(b.index));
+      for (var i = 0; i < ordered.length; i++) {
+        await control?.checkpoint();
+        final chunk = ordered[i];
+        onProgress?.call(
+          totalReceived,
+          item.size,
+          ordered.length == 1
+              ? 'Loading…'
+              : 'Loading chunk ${i + 1}/${ordered.length}…',
+        );
+
+        var bytes = await _telegram.downloadMessageDocument(
+          channel: channel,
+          messageId: chunk.messageId,
+          checkpoint: control?.checkpoint,
+          onProgress: (received, total) {
+            if (control?.isCancelled ?? false) return;
+            onProgress?.call(
+              totalReceived + received,
+              item.size,
+              ordered.length == 1
+                  ? 'Downloading…'
+                  : 'Downloading chunk ${i + 1}/${ordered.length}…',
+            );
+          },
+          onFloodWait: (seconds) {
+            if (control?.isCancelled ?? false) return;
+            onProgress?.call(
+              totalReceived,
+              item.size,
+              'Rate limited — waiting ${seconds}s…',
+            );
+          },
+        );
+
+        await control?.checkpoint();
+
+        if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+          onProgress?.call(totalReceived, item.size, 'Decrypting…');
+          bytes = await _crypto.decrypt(bytes, _passphrase!);
+        }
+
+        await control?.checkpoint();
+        sink.add(bytes);
+        totalReceived += bytes.length;
+      }
+      await sink.flush();
+      await sink.close();
+
+      if (await targetFile.exists()) {
+        await targetFile.delete();
+      }
+      final saved = await partFile.rename(targetFile.path);
+      final cat = StorageCategory.classify(
+        mimeType: item.mimeType,
+        fileName: item.name,
+      );
+      if (cat == StorageCategory.images) {
+        _thumbnailCache[item.id] = saved;
+        _thumbnailChecked.add(item.id);
+        notifyListeners();
+      }
+      return saved;
+    } catch (e) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      try {
+        if (await partFile.exists()) await partFile.delete();
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  /// Returns a local loopback HTTP Range-streaming URL for an unencrypted video
+  /// so playback and seeking start almost instantly without downloading GBs upfront.
+  Future<Uri> getVideoStreamUri(DriveItem item) async {
+    await _ensureConnected();
+    return _streamServer.registerAndGetStreamUri(item);
+  }
+
+  // -------------------- THUMBNAILS --------------------
+
+  /// Synchronous thumbnail lookup for smooth 60fps list/grid rendering.
+  File? getCachedThumbnail(DriveItem item) => _thumbnailCache[item.id];
+
+  /// Lazily resolves a thumbnail for an image, video, or PDF item in the background.
+  /// - Checks local media/thumbnail cache first (instant, zero network).
+  /// - For uncached images (<= 15 MB), downloads & caches the image.
+  /// - For uncached PDFs (<= 20 MB), downloads/caches and renders page 1 to PNG via PDFium.
+  /// - For uncached videos, fetches ONLY Telegram's server-generated thumbnail
+  ///   (never downloads the full video).
+  void ensureThumbnail(DriveItem item) {
+    if (!item.isFile || _thumbnailChecked.contains(item.id)) return;
+    final cat = StorageCategory.classify(
+      mimeType: item.mimeType,
+      fileName: item.name,
+    );
+    final isPdf = _isPdfItem(item);
+    if (!isPdf &&
+        cat != StorageCategory.images &&
+        cat != StorageCategory.videos) {
+      return;
+    }
+    if (item.chunks.isEmpty) return;
+
+    _thumbnailChecked.add(item.id);
+    _thumbnailQueue.add(item);
+    _drainThumbnailQueue();
+  }
+
+  void _drainThumbnailQueue() {
+    while (_activeThumbFetches < _maxConcurrentThumbs &&
+        _thumbnailQueue.isNotEmpty) {
+      final item = _thumbnailQueue.removeAt(0);
+      _activeThumbFetches++;
+      _fetchThumbnailFor(item).whenComplete(() {
+        _activeThumbFetches--;
+        _drainThumbnailQueue();
+      });
+    }
+  }
+
+  Future<File?> _renderPdfFirstPageThumbnail(
+    File pdfFile,
+    File outputPng,
+  ) async {
+    PdfDocument? doc;
+    try {
+      doc = await PdfDocument.openFile(pdfFile.path);
+      if (doc.pages.isEmpty) return null;
+      final page = doc.pages.first;
+      const targetWidth = 360.0;
+      final aspect = page.width > 0 ? (page.height / page.width) : 1.414;
+      final targetHeight = (targetWidth * aspect).clamp(120.0, 720.0);
+
+      final rendered = await page.render(
+        fullWidth: targetWidth,
+        fullHeight: targetHeight,
+        backgroundColor: 0xFFFFFFFF,
+      );
+      if (rendered == null) return null;
+      try {
+        final image = await rendered.createImage();
+        try {
+          final byteData =
+              await image.toByteData(format: ui.ImageByteFormat.png);
+          if (byteData == null) return null;
+          await outputPng.parent.create(recursive: true);
+          await outputPng.writeAsBytes(
+            byteData.buffer.asUint8List(),
+            flush: true,
+          );
+          return outputPng;
+        } finally {
+          image.dispose();
+        }
+      } finally {
+        rendered.dispose();
+      }
+    } catch (e) {
+      debugPrint('[FerroGram] PDF thumbnail failed: $e');
+      return null;
+    } finally {
+      await doc?.dispose();
+    }
+  }
+
+  Future<void> _fetchThumbnailFor(DriveItem item) async {
+    try {
+      final cat = StorageCategory.classify(
+        mimeType: item.mimeType,
+        fileName: item.name,
+      );
+      final isPdf = _isPdfItem(item);
+      final tempDir = await getTemporaryDirectory();
+      final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+
+      // 1. Check full media cache first (already viewed or just uploaded).
+      final mediaFile = File(
+        p.join(tempDir.path, 'ferrogram_media_cache', '${item.id}_$safeName'),
+      );
+      if (cat == StorageCategory.images && await mediaFile.exists()) {
+        _thumbnailCache[item.id] = mediaFile;
+        notifyListeners();
+        return;
+      }
+
+      // 2. Check dedicated thumbnail cache (videos & rendered PDF page-1 PNGs).
+      final thumbDir = Directory(p.join(tempDir.path, 'ferrogram_thumb_cache'));
+      final pdfThumbFile = File(p.join(thumbDir.path, '${item.id}_pdf.png'));
+      if (isPdf && await pdfThumbFile.exists()) {
+        _thumbnailCache[item.id] = pdfThumbFile;
+        notifyListeners();
+        return;
+      }
+
+      final thumbFile = File(p.join(thumbDir.path, '${item.id}.jpg'));
+      if (cat == StorageCategory.videos && await thumbFile.exists()) {
+        _thumbnailCache[item.id] = thumbFile;
+        notifyListeners();
+        return;
+      }
+
+      // 3. Render PDF thumbnail directly if PDF is already in local media cache.
+      if (isPdf && await mediaFile.exists()) {
+        final rendered = await _renderPdfFirstPageThumbnail(
+          mediaFile,
+          pdfThumbFile,
+        );
+        _thumbnailCache[item.id] = rendered;
+        if (rendered != null) notifyListeners();
+        return;
+      }
+
+      final channel = _session?.channel;
+      if (channel == null || !_telegram.isConnected) {
+        // Allow retrying later once connected.
+        _thumbnailChecked.remove(item.id);
+        return;
+      }
+
+      if (isPdf) {
+        if (item.size > _maxAutoPdfThumbBytes ||
+            (item.encrypted && !hasPassphrase)) {
+          _thumbnailCache[item.id] = null;
+          return;
+        }
+        final cachedPdf = await downloadItemToCache(item);
+        final rendered = await _renderPdfFirstPageThumbnail(
+          cachedPdf,
+          pdfThumbFile,
+        );
+        _thumbnailCache[item.id] = rendered;
+        if (rendered != null) notifyListeners();
+      } else if (cat == StorageCategory.images) {
+        if (item.size > _maxAutoImageThumbBytes || item.encrypted && !hasPassphrase) {
+          _thumbnailCache[item.id] = null;
+          return;
+        }
+        final cached = await downloadItemToCache(item);
+        _thumbnailCache[item.id] = cached;
+        notifyListeners();
+      } else if (cat == StorageCategory.videos && !item.encrypted) {
+        final bytes = await _telegram.downloadDocumentThumbnail(
+          channel: channel,
+          messageId: item.chunks.first.messageId,
+        );
+        if (bytes == null || bytes.isEmpty) {
+          _thumbnailCache[item.id] = null;
+          return;
+        }
+        await thumbDir.create(recursive: true);
+        await thumbFile.writeAsBytes(bytes, flush: true);
+        _thumbnailCache[item.id] = thumbFile;
+        notifyListeners();
+      } else {
+        _thumbnailCache[item.id] = null;
+      }
+    } catch (_) {
+      _thumbnailCache[item.id] = null;
+    }
+  }
+
+  // -------------------- PINNED INDEX SYNC --------------------
+
+  Future<void> pushIndexToTelegram() async {
+    final session = _session;
+    final channel = session?.channel;
+    if (session == null || channel == null) return;
+
+    if (_syncing || activeTransferCount > 0) {
+      _scheduleAutoPush(delay: const Duration(seconds: 1));
+      _statusMessage = activeTransferCount > 0
+          ? 'Backup queued — waiting for active transfer to finish.'
+          : 'Sync already in progress — queued latest changes.';
+      notifyListeners();
+      return;
+    }
+
+    _busy = true;
+    _syncing = true;
+    _autoPushTimer?.cancel();
+    final targetVersion = _localMutationVersion;
+    _error = null;
+    notifyListeners();
+
+    try {
+      await _ensureConnected();
+      final items = await _db.listAll();
+      final msgId = await _telegram.pushIndexSnapshot(
+        channel: channel,
+        items: items,
+        passphrase: _encryptByDefault ? _passphrase : null,
+        previousIndexMessageId: session.indexMessageId,
+      );
+      final updated = _session!.copyWith(indexMessageId: msgId);
+      _session = updated;
+      await _prefs.saveSession(updated);
+      _autoPushRetries = 0;
+      if (_localMutationVersion == targetVersion) {
+        _pendingAutoPush = false;
+      } else {
+        _scheduleAutoPush(delay: const Duration(seconds: 1), isRetry: true);
+      }
+      _statusMessage =
+          'Synced ${items.length} items to pinned index in "${channel.title}".';
+    } catch (e) {
+      _error = 'Index backup failed: $e';
+    } finally {
+      _syncing = false;
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> pullIndexFromTelegram() async {
+    final session = _session;
+    final channel = session?.channel;
+    if (session == null || channel == null) return;
+
+    if (_syncing || activeTransferCount > 0) {
+      _statusMessage = activeTransferCount > 0
+          ? 'Wait for active transfers to finish before restoring.'
+          : 'Sync already in progress.';
+      notifyListeners();
+      return;
+    }
+
+    _busy = true;
+    _syncing = true;
+    _autoPushTimer?.cancel();
+    _error = null;
+    notifyListeners();
+
+    try {
+      await _ensureConnected();
+      final snapshot = await _telegram.pullLatestIndexSnapshot(
+        channel: channel,
+        passphrase: _passphrase,
+      );
+      if (snapshot == null) {
+        _statusMessage = 'No pinned FerroGram index found in "${channel.title}".';
+      } else {
+        _pendingAutoPush = false;
+        _autoPushRetries = 0;
+        await _db.replaceAll(snapshot.items);
+        final updated = _session!.copyWith(indexMessageId: snapshot.messageId);
+        _session = updated;
+        await _prefs.saveSession(updated);
+        _currentFolderId = null;
+        _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+        await _reloadItems();
+        _statusMessage =
+            'Restored ${snapshot.items.length} items from Telegram.';
+      }
+    } catch (e) {
+      _error = 'Index restore failed: $e';
+    } finally {
+      _syncing = false;
+      _busy = false;
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _autoPushTimer?.cancel();
+    _periodicSyncTimer?.cancel();
+    _streamServer.dispose();
+    _background.stop();
+    _telegram.disconnect();
+    _db.close();
+    super.dispose();
+  }
+}

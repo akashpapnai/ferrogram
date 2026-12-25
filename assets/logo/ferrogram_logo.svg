@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep obsidian-slate icon base gradient -->
+    <linearGradient id="bgGrad" x1="120" y1="60" x2="900" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2738"/>
+      <stop offset="52%" stop-color="#121824"/>
+      <stop offset="100%" stop-color="#0B0F17"/>
+    </linearGradient>
+
+    <!-- Ambient copper-amber glow behind the emblem -->
+    <radialGradient id="amberGlow" cx="62%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#E87A3E" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#E87A3E" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#E87A3E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle teal counterbalance glow -->
+    <radialGradient id="tealGlow" cx="28%" cy="74%" r="36%">
+      <stop offset="0%" stop-color="#2AB7A9" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#2AB7A9" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Metallic outer rim highlight -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB478" stop-opacity="0.36"/>
+      <stop offset="45%" stop-color="#3A465C" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#2AB7A9" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Cloud copper-amber gradient -->
+    <linearGradient id="cloudGrad" x1="210" y1="270" x2="820" y2="750" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB25E"/>
+      <stop offset="46%" stop-color="#EB7A3C"/>
+      <stop offset="100%" stop-color="#BF4A1B"/>
+    </linearGradient>
+
+    <!-- Crisp highlight edge across top of cloud -->
+    <linearGradient id="cloudSheen" x1="260" y1="290" x2="720" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE0B5" stop-opacity="0.55"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Paper-plane top wing -->
+    <linearGradient id="planeLight" x1="360" y1="380" x2="740" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F2F6FC"/>
+    </linearGradient>
+
+    <!-- Paper-plane folded underside -->
+    <linearGradient id="planeMid" x1="420" y1="450" x2="660" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E4"/>
+      <stop offset="100%" stop-color="#9FB0C7"/>
+    </linearGradient>
+
+    <!-- Teal accent pill gradient -->
+    <linearGradient id="tealBar" x1="330" y1="742" x2="694" y2="742" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2AB7A9"/>
+      <stop offset="100%" stop-color="#5CE1D3"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle app icon container -->
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#bgGrad)"/>
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#amberGlow)"/>
+  <rect x="32" y="32" width="960" height="960" rx="228" fill="url(#tealGlow)"/>
+  <rect x="38" y="38" width="948" height="948" rx="222" fill="none" stroke="url(#rimGrad)" stroke-width="10"/>
+
+  <!-- Subtle orbital ring behind the cloud emblem -->
+  <circle cx="512" cy="500" r="326" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="3"/>
+  <circle cx="512" cy="500" r="378" fill="none" stroke="#E87A3E" stroke-opacity="0.07" stroke-width="2" stroke-dasharray="14 18"/>
+
+  <!-- Soft contact shadow under cloud -->
+  <ellipse cx="512" cy="708" rx="244" ry="28" fill="#05080D" fill-opacity="0.62"/>
+
+  <!-- Bold geometric cloud body (Ferro-amber drive vault) -->
+  <path
+    d="M 308 686
+       C 228 686 168 628 168 552
+       C 168 486 214 432 278 421
+       C 298 318 390 242 500 242
+       C 608 242 698 316 721 417
+       C 796 426 856 486 856 560
+       C 856 630 798 686 718 686
+       Z"
+    fill="url(#cloudGrad)"
+  />
+
+  <!-- Soft upper highlight layer on cloud -->
+  <path
+    d="M 308 686
+       C 228 686 168 628 168 552
+       C 168 486 214 432 278 421
+       C 298 318 390 242 500 242
+       C 608 242 698 316 721 417
+       C 796 426 856 486 856 560
+       C 856 630 798 686 718 686
+       Z"
+    fill="url(#cloudSheen)"
+  />
+
+  <!-- Subtle dark inner recess under the flying plane for crisp contrast -->
+  <path
+    d="M 332 518 L 694 378 L 620 638 L 516 562 L 458 614 L 444 548 Z"
+    fill="#5C1F0A"
+    fill-opacity="0.28"
+    transform="translate(0, 14)"
+  />
+
+  <!-- Iconic Gram paper-plane soaring through the cloud -->
+  <!-- Left upper wing -->
+  <path
+    d="M 326 498 L 702 356 L 454 540 Z"
+    fill="url(#planeLight)"
+  />
+  <!-- Right lower wing -->
+  <path
+    d="M 702 356 L 620 626 L 494 552 Z"
+    fill="#FFFFFF"
+  />
+  <!-- Inner paper fold crease -->
+  <path
+    d="M 702 356 L 494 552 L 454 540 Z"
+    fill="url(#planeMid)"
+  />
+  <!-- Tail notch shadow -->
+  <path
+    d="M 454 540 L 494 552 L 462 606 Z"
+    fill="#8EA1BA"
+  />
+
+  <!-- Sleek metallic drive-bar accent beneath the cloud (Vault / Drive cue) -->
+  <rect x="330" y="742" width="364" height="32" rx="16" fill="#182230" stroke="#2D3C52" stroke-width="4"/>
+  <rect x="342" y="750" width="218" height="16" rx="8" fill="url(#tealBar)"/>
+  <circle cx="662" cy="758" r="7" fill="#FFAD5C"/>
+</svg>
