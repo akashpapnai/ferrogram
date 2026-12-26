@@ -8,12 +8,27 @@ import '../models/drive_item.dart';
 import '../models/telegram_session.dart';
 import 'telegram_service.dart';
 
+class _BlockSlice {
+  const _BlockSlice({
+    required this.messageId,
+    required this.blockIndex,
+    required this.sliceStart,
+    required this.sliceEnd,
+  });
+
+  final int messageId;
+  final int blockIndex;
+  final int sliceStart;
+  final int sliceEnd;
+}
+
 /// Local loopback HTTP server (`127.0.0.1`) that translates HTTP `Range`
 /// requests (`206 Partial Content`) into 512 KB-aligned Telegram MTProto
 /// `upload.getFile` block reads.
 ///
-/// This enables **instant playback and scrubbing/seeking** on multi-GB
-/// unencrypted videos without downloading the whole file upfront.
+/// Uses background head/tail prewarming, bounded parallel block fetching,
+/// immediate unbuffered flushing, and sliding-window lookahead prefetching so
+/// unencrypted videos start almost immediately and scrub smoothly.
 class MediaStreamServer {
   MediaStreamServer({
     required this._telegram,
@@ -22,8 +37,11 @@ class MediaStreamServer {
   });
 
   static const int _blockSize = TelegramService.partSize; // 512 KB
-  static const int _maxBlocksInMemory = 48; // ~24 MB LRU cache
-  static const int _maxOpenRangeBytes = 4 * 1024 * 1024; // 4 MB per open Range
+  static const int _maxBlocksInMemory = 64; // ~32 MB LRU cache
+  static const int _maxOpenRangeBytes = 2 * 1024 * 1024; // 2 MB per open Range
+  static const int _parallelBlocks = 4; // Concurrent MTProto getFile calls
+  static const int _prewarmHeadBlocks = 3; // 1.5 MB head prewarm on open
+  static const int _prefetchAheadBlocks = 4; // 2 MB lookahead behind active range
 
   final TelegramService _telegram;
   final Future<void> Function() _ensureConnected;
@@ -35,10 +53,12 @@ class MediaStreamServer {
       LinkedHashMap<String, Uint8List>();
   final Map<String, Future<Uint8List>> _inFlight = {};
 
-  /// Registers [item] and returns a loopback URL the video player can stream from.
+  /// Registers [item], starts non-blocking head/tail prewarming, and returns a
+  /// loopback URL the video player can stream from.
   Future<Uri> registerAndGetStreamUri(DriveItem item) async {
     await _ensureStarted();
     _items[item.id] = item;
+    _prewarmItem(item);
     final port = _server!.port;
     final encodedName = Uri.encodeComponent(item.name);
     return Uri.parse('http://127.0.0.1:$port/stream/${item.id}/$encodedName');
@@ -51,7 +71,39 @@ class MediaStreamServer {
     server.listen(_handleRequest, onError: (_) {});
   }
 
+  /// Prewarms the first few blocks (and the last block for non-faststart
+  /// MP4/MOV `moov` atom probes) while the native player initializes.
+  void _prewarmItem(DriveItem item) {
+    final channel = _getChannel();
+    if (channel == null || item.chunks.isEmpty || item.size <= 0) return;
+
+    final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
+    unawaited(
+      _ensureConnected().then((_) {
+        final first = ordered.first;
+        final firstBlockCount = min(
+          _prewarmHeadBlocks,
+          max(1, (first.size + _blockSize - 1) ~/ _blockSize),
+        );
+        for (var i = 0; i < firstBlockCount; i++) {
+          _prefetchBlock(channel, first.messageId, i);
+        }
+
+        final last = ordered.last;
+        if (last.size > 0) {
+          final lastBlock = (last.size - 1) ~/ _blockSize;
+          final alreadyQueued =
+              last.messageId == first.messageId && lastBlock < firstBlockCount;
+          if (!alreadyQueued) {
+            _prefetchBlock(channel, last.messageId, lastBlock);
+          }
+        }
+      }).catchError((Object _) {}),
+    );
+  }
+
   Future<void> _handleRequest(HttpRequest request) async {
+    var headersSent = false;
     try {
       final segments = request.uri.pathSegments;
       if (segments.length < 2 || segments[0] != 'stream') {
@@ -129,10 +181,24 @@ class MediaStreamServer {
         return;
       }
 
+      // Stream each block directly to the loopback socket as soon as it arrives
+      // instead of buffering the entire Range response before sending.
+      request.response.bufferOutput = false;
+      headersSent = true;
+
+      var clientClosed = false;
+      unawaited(
+        request.response.done.then(
+          (_) => clientClosed = true,
+          onError: (_) => clientClosed = true,
+        ),
+      );
+
       await _ensureConnected();
 
-      // Stream requested bytes chunk-by-chunk across FerroGram's ordered chunks.
+      // Build ordered block slices across FerroGram's ordered chunks.
       final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
+      final slices = <_BlockSlice>[];
       var chunkBaseOffset = 0;
 
       for (final chunk in ordered) {
@@ -150,30 +216,134 @@ class MediaStreamServer {
         final lastBlock = readTo ~/ _blockSize;
 
         for (var blockIdx = firstBlock; blockIdx <= lastBlock; blockIdx++) {
-          final blockBytes = await _getBlock(channel, chunk.messageId, blockIdx);
-          if (blockBytes.isEmpty) break;
-
           final blockStartInChunk = blockIdx * _blockSize;
           final sliceStart = max(0, readFrom - blockStartInChunk);
-          final sliceEnd = min(blockBytes.length, readTo - blockStartInChunk + 1);
-          if (sliceEnd > sliceStart) {
-            request.response.add(
-              Uint8List.sublistView(blockBytes, sliceStart, sliceEnd),
-            );
-          }
+          final sliceEnd = readTo - blockStartInChunk + 1;
+          slices.add(
+            _BlockSlice(
+              messageId: chunk.messageId,
+              blockIndex: blockIdx,
+              sliceStart: sliceStart,
+              sliceEnd: sliceEnd,
+            ),
+          );
         }
 
         chunkBaseOffset += chunk.size;
       }
 
-      await request.response.flush();
-      await request.response.close();
+      if (slices.isNotEmpty) {
+        // Keep up to `_parallelBlocks` MTProto reads in flight simultaneously,
+        // while writing each completed block strictly in order.
+        final pending = Queue<Future<Uint8List>>();
+        var nextToSchedule = 0;
+        var nextToWrite = 0;
+
+        void fillWindow() {
+          while (!clientClosed &&
+              nextToSchedule < slices.length &&
+              pending.length < _parallelBlocks) {
+            final slice = slices[nextToSchedule++];
+            pending.add(_getBlock(channel, slice.messageId, slice.blockIndex));
+          }
+        }
+
+        var prefetchTriggered = false;
+
+        void maybePrefetchAhead() {
+          if (!prefetchTriggered &&
+              !clientClosed &&
+              nextToSchedule == slices.length &&
+              end < totalSize - 1) {
+            prefetchTriggered = true;
+            _prefetchAhead(channel, ordered, end + 1);
+          }
+        }
+
+        fillWindow();
+        maybePrefetchAhead();
+
+        while (pending.isNotEmpty) {
+          if (clientClosed) {
+            // Drain any remaining futures so errors don't go unhandled.
+            for (final f in pending) {
+              unawaited(f.catchError((Object _) => Uint8List(0)));
+            }
+            break;
+          }
+
+          final slice = slices[nextToWrite++];
+          final blockBytes = await pending.removeFirst();
+          fillWindow();
+          maybePrefetchAhead();
+
+          if (blockBytes.isEmpty) break;
+          if (clientClosed) {
+            for (final f in pending) {
+              unawaited(f.catchError((Object _) => Uint8List(0)));
+            }
+            break;
+          }
+
+          final clampedEnd = min(blockBytes.length, slice.sliceEnd);
+          if (clampedEnd > slice.sliceStart) {
+            request.response.add(
+              Uint8List.sublistView(blockBytes, slice.sliceStart, clampedEnd),
+            );
+          }
+        }
+      }
+
+      if (!clientClosed) {
+        await request.response.close();
+      }
     } catch (_) {
       try {
-        request.response.statusCode = HttpStatus.internalServerError;
+        if (!headersSent) {
+          request.response.statusCode = HttpStatus.internalServerError;
+        }
         await request.response.close();
       } catch (_) {}
     }
+  }
+
+  /// Schedules background prefetch of up to [_prefetchAheadBlocks] starting at
+  /// byte offset [byteOffset] across [orderedChunks].
+  void _prefetchAhead(
+    StorageChannel channel,
+    List<FileChunk> orderedChunks,
+    int byteOffset,
+  ) {
+    var chunkBaseOffset = 0;
+    var scheduled = 0;
+
+    for (final chunk in orderedChunks) {
+      if (scheduled >= _prefetchAheadBlocks) break;
+      final chunkEnd = chunkBaseOffset + chunk.size - 1;
+      if (chunkEnd < byteOffset) {
+        chunkBaseOffset += chunk.size;
+        continue;
+      }
+
+      final startInChunk = max(0, byteOffset - chunkBaseOffset);
+      final firstBlock = startInChunk ~/ _blockSize;
+      final totalBlocks = (chunk.size + _blockSize - 1) ~/ _blockSize;
+
+      for (var b = firstBlock;
+          b < totalBlocks && scheduled < _prefetchAheadBlocks;
+          b++) {
+        _prefetchBlock(channel, chunk.messageId, b);
+        scheduled++;
+      }
+
+      chunkBaseOffset += chunk.size;
+    }
+  }
+
+  void _prefetchBlock(StorageChannel channel, int messageId, int blockIndex) {
+    final key = '${channel.id}:$messageId:$blockIndex';
+    if (_blockCache.containsKey(key) || _inFlight.containsKey(key)) return;
+    unawaited(_getBlock(channel, messageId, blockIndex).catchError((Object _) => Uint8List(0)));
   }
 
   Future<Uint8List> _getBlock(

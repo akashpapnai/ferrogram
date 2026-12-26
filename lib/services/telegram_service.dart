@@ -165,6 +165,10 @@ class TelegramService {
       session.dcPort,
       timeout: const Duration(seconds: 20),
     );
+    // Avoid Nagle delays on small pipelined MTProto RPCs (e.g. upload.getFile).
+    try {
+      rawSocket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
     late final TelegramIoSocket ioSocket;
     ioSocket = TelegramIoSocket(
       rawSocket,
@@ -919,19 +923,42 @@ class TelegramService {
   }
 
   final Map<String, t.Document> _documentCache = {};
+  final Map<String, Future<t.Document>> _documentInFlight = {};
 
   /// Fetches and caches the [t.Document] handle for [messageId] in [channel].
+  /// Deduplicates concurrent lookups for the same message so parallel block
+  /// requests share a single `channels.getMessages` round-trip.
   Future<t.Document> _resolveDocument({
     required StorageChannel channel,
     required int messageId,
     bool forceRefresh = false,
-  }) async {
+  }) {
     final key = '${channel.id}:$messageId';
     if (!forceRefresh) {
       final cached = _documentCache[key];
-      if (cached != null) return cached;
+      if (cached != null) return Future.value(cached);
+      final existing = _documentInFlight[key];
+      if (existing != null) return existing;
     }
 
+    late final Future<t.Document> future;
+    future = _fetchDocument(channel: channel, messageId: messageId, key: key);
+    if (!forceRefresh) {
+      _documentInFlight[key] = future;
+      future.whenComplete(() {
+        if (identical(_documentInFlight[key], future)) {
+          _documentInFlight.remove(key);
+        }
+      });
+    }
+    return future;
+  }
+
+  Future<t.Document> _fetchDocument({
+    required StorageChannel channel,
+    required int messageId,
+    required String key,
+  }) async {
     final msgRes = await _callWithRetry(
       (c) => c.channels.getMessages(
         channel: _inputChannelFor(channel),

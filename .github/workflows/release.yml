@@ -148,6 +148,47 @@ jobs:
           tar -C staging -czf "out/ferrogram-${VER}-linux-x64.tar.gz" ferrogram
           ls -lh out/
 
+      - name: Package Linux DEB
+        shell: bash
+        run: |
+          umask 022
+          VER="${{ needs.prepare.outputs.version }}"
+          DEB_VER="${VER#v}"
+          PKG="deb_stage/ferrogram_${DEB_VER}_amd64"
+          mkdir -p out "$PKG/DEBIAN" "$PKG/opt/ferrogram" "$PKG/usr/bin" \
+            "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/256x256/apps"
+
+          cp -a build/linux/x64/release/bundle/. "$PKG/opt/ferrogram/"
+          ln -s /opt/ferrogram/ferrogram "$PKG/usr/bin/ferrogram"
+          cp linux/runner/assets/app_icon.png "$PKG/usr/share/icons/hicolor/256x256/apps/ferrogram.png"
+
+          cat > "$PKG/usr/share/applications/ferrogram.desktop" <<EOF
+          [Desktop Entry]
+          Name=FerroGram
+          Comment=Personal cloud drive backed by Telegram
+          Exec=/opt/ferrogram/ferrogram
+          Icon=ferrogram
+          Terminal=false
+          Type=Application
+          Categories=Network;Utility;
+          EOF
+
+          cat > "$PKG/DEBIAN/control" <<EOF
+          Package: ferrogram
+          Version: ${DEB_VER}
+          Section: net
+          Priority: optional
+          Architecture: amd64
+          Depends: libgtk-3-0, libsecret-1-0
+          Maintainer: akashpapnai
+          Description: Serverless personal cloud drive backed by Telegram
+          EOF
+
+          chmod 755 "$PKG/DEBIAN"
+          chmod 644 "$PKG/DEBIAN/control" "$PKG/usr/share/applications/ferrogram.desktop" "$PKG/usr/share/icons/hicolor/256x256/apps/ferrogram.png"
+          dpkg-deb --build --root-owner-group "$PKG" "out/ferrogram-${VER}-linux-amd64.deb"
+          ls -lh out/
+
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
@@ -182,6 +223,41 @@ jobs:
           $ver = "${{ needs.prepare.outputs.version }}"
           $zipPath = "out/ferrogram-$ver-windows-x64.zip"
           Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath $zipPath -Force
+          Get-ChildItem out/
+
+      - name: Build Windows Setup EXE (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $numVer = ($ver.TrimStart('v') -split '[-+]')[0]
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $defaultPath)) {
+              choco install innosetup -y --no-progress
+            }
+            $iscc = $defaultPath
+          }
+          & $iscc "/DMyAppVersion=$numVer" "/DOutputBaseFilename=ferrogram-$ver-windows-x64-setup" "windows\installer\ferrogram.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem out/
+
+      - name: Build Windows MSI (WiX)
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $numVer = ($ver.TrimStart('v') -split '[-+]')[0]
+          dotnet tool install --global wix --version 5.0.2
+          $wix = "$env:USERPROFILE\.dotnet\tools\wix.exe"
+          & $wix build "windows\installer\ferrogram.wxs" `
+            "-d" "AppVersion=$numVer" `
+            "-d" "SourceDir=build\windows\x64\runner\Release" `
+            "-d" "IconPath=windows\runner\resources\app_icon.ico" `
+            "-arch" "x64" `
+            "-pdbtype" "none" `
+            "-o" "out\ferrogram-$ver-windows-x64.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "out\*.wixpdb" -ErrorAction SilentlyContinue
           Get-ChildItem out/
 
       - name: Upload Windows artifact
@@ -304,7 +380,10 @@ jobs:
             | **Android (x86_64)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-x86_64.apk` | Emulators / x86 devices |
             | **Android Bundle** | `ferrogram-${{ needs.prepare.outputs.version }}-android.aab` | Play Store bundle format |
             | **Linux (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-x64.tar.gz` | Extract and run `./ferrogram/ferrogram` |
-            | **Windows (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.zip` | Extract all files and run `ferrogram.exe` |
+            | **Linux (DEB)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-amd64.deb` | Debian / Ubuntu package (`sudo apt install ./ferrogram-*.deb`) |
+            | **Windows (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.zip` | Portable — extract all files and run `ferrogram.exe` |
+            | **Windows Setup** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe` | Unsigned installer (Inno Setup) |
+            | **Windows MSI** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.msi` | Unsigned MSI package (WiX) |
             | **macOS** | `ferrogram-${{ needs.prepare.outputs.version }}-macos.dmg` | Ad-hoc signed; right-click → Open or remove quarantine if Gatekeeper warns |
             | **iOS (unsigned)** | `ferrogram-${{ needs.prepare.outputs.version }}-ios-unsigned.ipa` | Unsigned IPA for sideloading (AltStore / Sideloadly / TrollStore) |
             | **Checksums** | `SHA256SUMS.txt` | Verify integrity of downloaded files |
