@@ -19,6 +19,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   FLUTTER_VERSION: '3.47.7'
 
@@ -48,9 +52,38 @@ jobs:
           echo "Resolved release version: ${VERSION}"
 
   android:
-    name: Build Android (APK & AAB)
+    name: Build Android (${{ matrix.label }})
     needs: prepare
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: universal
+            label: Universal APK
+            cmd: flutter build apk --release
+            src: build/app/outputs/flutter-apk/app-release.apk
+            dest: android-universal.apk
+          - id: arm64
+            label: arm64-v8a APK
+            cmd: flutter build apk --release --split-per-abi --target-platform android-arm64
+            src: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            dest: android-arm64-v8a.apk
+          - id: armv7
+            label: armeabi-v7a APK
+            cmd: flutter build apk --release --split-per-abi --target-platform android-arm
+            src: build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+            dest: android-armeabi-v7a.apk
+          - id: x86_64
+            label: x86_64 APK
+            cmd: flutter build apk --release --split-per-abi --target-platform android-x64
+            src: build/app/outputs/flutter-apk/app-x86_64-release.apk
+            dest: android-x86_64.apk
+          - id: aab
+            label: App Bundle
+            cmd: flutter build appbundle --release
+            src: build/app/outputs/bundle/release/app-release.aab
+            dest: android.aab
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -60,6 +93,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Install Android SDK 37
         shell: bash
@@ -76,34 +114,31 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-linux-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-linux-
+
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build universal APK
-        run: flutter build apk --release
+      - name: Build ${{ matrix.label }}
+        run: ${{ matrix.cmd }}
 
-      - name: Build split-per-ABI APKs
-        run: flutter build apk --release --split-per-abi
-
-      - name: Build Android App Bundle (AAB)
-        run: flutter build appbundle --release
-
-      - name: Package Android artifacts
+      - name: Package Android artifact
         shell: bash
         run: |
           mkdir -p out
           VER="${{ needs.prepare.outputs.version }}"
-          cp build/app/outputs/flutter-apk/app-release.apk "out/ferrogram-${VER}-android-universal.apk"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "out/ferrogram-${VER}-android-arm64-v8a.apk"
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "out/ferrogram-${VER}-android-armeabi-v7a.apk"
-          cp build/app/outputs/flutter-apk/app-x86_64-release.apk "out/ferrogram-${VER}-android-x86_64.apk"
-          cp build/app/outputs/bundle/release/app-release.aab "out/ferrogram-${VER}-android.aab"
+          cp "${{ matrix.src }}" "out/ferrogram-${VER}-${{ matrix.dest }}"
           ls -lh out/
 
-      - name: Upload Android artifacts
+      - name: Upload Android artifact
         uses: actions/upload-artifact@v4
         with:
-          name: android-release
+          name: android-${{ matrix.id }}
           path: out/*
           if-no-files-found: error
 
@@ -132,6 +167,13 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-linux-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-linux-
 
       - name: Install dependencies
         run: flutter pub get
@@ -210,6 +252,13 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Pub/Cache
+          key: pub-windows-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-windows-
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -281,6 +330,13 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-macos-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-macos-
+
       - name: Install dependencies
         run: flutter pub get
 
@@ -317,6 +373,13 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
+
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-macos-${{ hashFiles('pubspec.lock') }}
+          restore-keys: pub-macos-
 
       - name: Install dependencies
         run: flutter pub get
