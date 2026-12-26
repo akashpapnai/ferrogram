@@ -1627,7 +1627,9 @@ class _SlideshowScreenState extends State<_SlideshowScreen> {
   @override
   void initState() {
     super.initState();
-    _index = widget.initialIndex.clamp(0, widget.slides.length - 1);
+    _index = widget.slides.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.slides.length - 1);
   }
 
   void _prev() {
@@ -1646,7 +1648,19 @@ class _SlideshowScreenState extends State<_SlideshowScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final s = widget.slides[_index];
+    if (widget.slides.isEmpty) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(
+          child: TextButton(
+            onPressed: () => Navigator.of(context).maybePop(),
+            child: const Text('No slides to show — Close',
+                style: TextStyle(color: Colors.white)),
+          ),
+        ),
+      );
+    }
+    final s = widget.slides[_index.clamp(0, widget.slides.length - 1)];
     final align = switch (s.titleAlign) {
       PptxAlign.center => TextAlign.center,
       PptxAlign.right => TextAlign.right,
@@ -1697,33 +1711,37 @@ class _SlideshowScreenState extends State<_SlideshowScreen> {
                           return const SizedBox.shrink();
                         }
                         if (s.layout == PptxSlideLayout.title) {
-                          return Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Text(
-                                s.title,
-                                textAlign: align,
-                                style: TextStyle(
-                                  fontSize: 48 * scale,
-                                  fontWeight: s.titleBold
-                                      ? FontWeight.w800
-                                      : FontWeight.w500,
-                                  color: Color(s.titleColorArgb),
-                                ),
-                              ),
-                              if (s.body.isNotEmpty) ...[
-                                SizedBox(height: 18 * scale),
-                                Text(
-                                  s.body,
-                                  textAlign: align,
-                                  style: TextStyle(
-                                    fontSize: 24 * scale,
-                                    color: Color(s.bodyColorArgb),
+                          return Center(
+                            child: SingleChildScrollView(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(
+                                    s.title,
+                                    textAlign: align,
+                                    style: TextStyle(
+                                      fontSize: 48 * scale,
+                                      fontWeight: s.titleBold
+                                          ? FontWeight.w800
+                                          : FontWeight.w500,
+                                      color: Color(s.titleColorArgb),
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ],
+                                  if (s.body.isNotEmpty) ...[
+                                    SizedBox(height: 18 * scale),
+                                    Text(
+                                      s.body,
+                                      textAlign: align,
+                                      style: TextStyle(
+                                        fontSize: 24 * scale,
+                                        color: Color(s.bodyColorArgb),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
                           );
                         }
                         return Column(

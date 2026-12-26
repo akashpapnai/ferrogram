@@ -158,10 +158,16 @@ class PptxCodec {
     final Archive archive;
     try {
       archive = ZipDecoder().decodeBytes(bytes);
-    } on ArchiveException {
-      throw const FormatException(
-        'Could not decompress this PowerPoint (.pptx) file. The archive may be corrupted or truncated.',
-      );
+    } catch (e) {
+      if (e is ArchiveException ||
+          e is RangeError ||
+          e is StateError ||
+          e is FormatException) {
+        throw const FormatException(
+          'Could not decompress this PowerPoint (.pptx) file. The archive may be corrupted or truncated.',
+        );
+      }
+      rethrow;
     }
     OfficeFileUtils.checkArchiveSafety(archive, formatLabel: 'PowerPoint (.pptx)');
 

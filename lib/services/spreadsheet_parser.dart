@@ -5,6 +5,8 @@ import 'dart:isolate';
 import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
+import 'office_file_utils.dart';
+
 class SpreadsheetTooLargeException implements Exception {
   const SpreadsheetTooLargeException(this.message);
   final String message;
@@ -115,33 +117,30 @@ class SpreadsheetParser {
     var totalCols = 0;
     var hitRowCap = false;
 
+    var rowColCount = 0;
+
     void pushField() {
       if (row.length < maxPreviewCols) {
         row.add(field.toString());
-      } else {
-        // Track widest column count without allocating beyond preview cap.
-        row.add('');
       }
+      rowColCount++;
       field.clear();
     }
 
     void finishRow() {
       pushField();
-      if (row.length > totalCols) totalCols = row.length;
+      if (rowColCount > totalCols) totalCols = rowColCount;
       final hasData = row.any((c) => c.isNotEmpty);
       if (hasData || totalRows > 0) {
         totalRows++;
         if (previewRows.length < maxPreviewRows) {
-          previewRows.add(
-            row.length > maxPreviewCols
-                ? row.sublist(0, maxPreviewCols)
-                : row,
-          );
+          previewRows.add(row);
         } else {
           hitRowCap = true;
         }
       }
       row = <String>[];
+      rowColCount = 0;
     }
 
     final len = text.length;
@@ -251,7 +250,31 @@ class SpreadsheetParser {
   }
 
   static SpreadsheetWorkbook _parseXlsx(List<int> bytes) {
-    final archive = ZipDecoder().decodeBytes(bytes);
+    if (OfficeFileUtils.isLegacyOle2Binary(bytes)) {
+      throw const FormatException(
+        'Legacy binary .xls format is not supported in-app. Convert it to .xlsx or save it to your device.',
+      );
+    }
+    if (!OfficeFileUtils.looksLikeZip(bytes)) {
+      throw const FormatException(
+        'This file is not a valid spreadsheet archive.',
+      );
+    }
+    final Archive archive;
+    try {
+      archive = ZipDecoder().decodeBytes(bytes);
+    } catch (e) {
+      if (e is ArchiveException ||
+          e is RangeError ||
+          e is StateError ||
+          e is FormatException) {
+        throw const FormatException(
+          'Could not decompress this spreadsheet archive. It may be corrupted or truncated.',
+        );
+      }
+      rethrow;
+    }
+    OfficeFileUtils.checkArchiveSafety(archive, formatLabel: 'spreadsheet');
     final entries = <String, ArchiveFile>{};
     for (final file in archive) {
       if (file.isFile) {
@@ -364,6 +387,7 @@ class SpreadsheetParser {
       for (final c in rowEl.findAllElements('c')) {
         final ref = c.getAttribute('r');
         final colIndex = ref != null ? _columnIndexFromRef(ref) : fallbackCol;
+        if (colIndex < 0) continue;
         fallbackCol = colIndex + 1;
         if (colIndex + 1 > maxCol) maxCol = colIndex + 1;
 
@@ -429,11 +453,14 @@ class SpreadsheetParser {
 
   static int _columnIndexFromRef(String ref) {
     var col = 0;
+    var letters = 0;
     for (var i = 0; i < ref.length; i++) {
       final code = ref.codeUnitAt(i);
       if (code >= 65 && code <= 90) {
+        if (++letters > 6) return maxPreviewCols;
         col = col * 26 + (code - 64);
       } else if (code >= 97 && code <= 122) {
+        if (++letters > 6) return maxPreviewCols;
         col = col * 26 + (code - 96);
       } else {
         break;

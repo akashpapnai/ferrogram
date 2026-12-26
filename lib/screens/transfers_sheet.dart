@@ -561,6 +561,8 @@ class _TransferCard extends StatelessWidget {
       ),
       child: Text(
         label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: TextStyle(
           fontSize: 11.5,
           fontWeight: tinted ? FontWeight.w700 : FontWeight.w500,

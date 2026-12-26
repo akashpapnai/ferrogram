@@ -40,7 +40,6 @@ class StyledParagraphController extends TextEditingController {
     } finally {
       _syncingInternally = false;
     }
-    notifyListeners();
   }
 
   @override
@@ -73,12 +72,26 @@ class StyledParagraphController extends TextEditingController {
     while (prefix < minLen && oldText.codeUnitAt(prefix) == newText.codeUnitAt(prefix)) {
       prefix++;
     }
+    // Avoid splitting a UTF-16 surrogate pair at the prefix boundary.
+    if (prefix > 0 && prefix < oldLen) {
+      final cu = oldText.codeUnitAt(prefix - 1);
+      if (cu >= 0xD800 && cu <= 0xDBFF) {
+        prefix--;
+      }
+    }
 
     var suffix = 0;
     while (suffix < (minLen - prefix) &&
         oldText.codeUnitAt(oldLen - 1 - suffix) ==
             newText.codeUnitAt(newLen - 1 - suffix)) {
       suffix++;
+    }
+    // Avoid splitting a UTF-16 surrogate pair at the suffix boundary.
+    if (suffix > 0 && oldLen - suffix < oldLen) {
+      final cu = oldText.codeUnitAt(oldLen - suffix);
+      if (cu >= 0xDC00 && cu <= 0xDFFF) {
+        suffix--;
+      }
     }
 
     final removeStart = prefix;

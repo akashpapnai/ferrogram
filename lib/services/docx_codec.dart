@@ -256,10 +256,16 @@ class DocxCodec {
     final Archive archive;
     try {
       archive = ZipDecoder().decodeBytes(bytes);
-    } on ArchiveException {
-      throw const FormatException(
-        'Could not decompress this Word (.docx) file. The archive may be corrupted or truncated.',
-      );
+    } catch (e) {
+      if (e is ArchiveException ||
+          e is RangeError ||
+          e is StateError ||
+          e is FormatException) {
+        throw const FormatException(
+          'Could not decompress this Word (.docx) file. The archive may be corrupted or truncated.',
+        );
+      }
+      rethrow;
     }
     OfficeFileUtils.checkArchiveSafety(archive, formatLabel: 'Word (.docx)');
     final entries = <String, ArchiveFile>{};
@@ -505,7 +511,8 @@ class DocxCodec {
     }
 
     final runs = <DocxRun>[];
-    void collectRunsFrom(XmlElement container) {
+    void collectRunsFrom(XmlElement container, int depth) {
+      if (depth > 32) return;
       for (final child in container.childElements) {
         if (child.localName == 'r') {
           final run = _parseRun(child);
@@ -513,12 +520,12 @@ class DocxCodec {
         } else if (child.localName == 'hyperlink' ||
             child.localName == 'smartTag' ||
             child.localName == 'ins') {
-          collectRunsFrom(child);
+          collectRunsFrom(child, depth + 1);
         }
       }
     }
 
-    collectRunsFrom(pEl);
+    collectRunsFrom(pEl, 0);
 
     return DocxParagraph(
       type: type,

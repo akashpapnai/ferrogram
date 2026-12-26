@@ -72,14 +72,20 @@ class CryptoService {
       nonce: nonce,
     );
 
-    final out = BytesBuilder(copy: false)
-      ..add(_magic)
-      ..addByte(_version)
-      ..add(salt)
-      ..add(nonce)
-      ..add(box.mac.bytes)
-      ..add(box.cipherText);
-    return out.toBytes();
+    final cipherBytes = box.cipherText;
+    final out = Uint8List(_headerLength + cipherBytes.length);
+    var offset = 0;
+    out.setRange(offset, offset + _magic.length, _magic);
+    offset += _magic.length;
+    out[offset++] = _version;
+    out.setRange(offset, offset + _saltLength, salt);
+    offset += _saltLength;
+    out.setRange(offset, offset + _nonceLength, nonce);
+    offset += _nonceLength;
+    out.setRange(offset, offset + _macLength, box.mac.bytes);
+    offset += _macLength;
+    out.setRange(offset, offset + cipherBytes.length, cipherBytes);
+    return out;
   }
 
   Future<Uint8List> decrypt(Uint8List envelope, String passphrase) {
@@ -98,10 +104,10 @@ class CryptoService {
     final macStart = nonceStart + _nonceLength;
     final cipherStart = macStart + _macLength;
 
-    final salt = envelope.sublist(saltStart, nonceStart);
-    final nonce = envelope.sublist(nonceStart, macStart);
-    final macBytes = envelope.sublist(macStart, cipherStart);
-    final cipherText = envelope.sublist(cipherStart);
+    final salt = Uint8List.sublistView(envelope, saltStart, nonceStart);
+    final nonce = Uint8List.sublistView(envelope, nonceStart, macStart);
+    final macBytes = Uint8List.sublistView(envelope, macStart, cipherStart);
+    final cipherText = Uint8List.sublistView(envelope, cipherStart);
 
     final pbkdf2 = Pbkdf2(
       macAlgorithm: Hmac.sha256(),
@@ -118,7 +124,7 @@ class CryptoService {
       mac: Mac(macBytes),
     );
     final clear = await AesGcm.with256bits().decrypt(secretBox, secretKey: key);
-    return Uint8List.fromList(clear);
+    return clear is Uint8List ? clear : Uint8List.fromList(clear);
   }
 
   static String sha256Hex(List<int> bytes) {

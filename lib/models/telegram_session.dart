@@ -26,9 +26,9 @@ class StorageChannel {
       };
 
   factory StorageChannel.fromJson(Map<String, dynamic> json) => StorageChannel(
-        id: json['id'] as int,
-        accessHash: json['accessHash'] as int,
-        title: json['title'] as String,
+        id: (json['id'] as num).toInt(),
+        accessHash: (json['accessHash'] as num).toInt(),
+        title: (json['title'] as String?) ?? '',
         username: json['username'] as String?,
         isBroadcast: (json['isBroadcast'] as bool?) ?? true,
       );
@@ -110,18 +110,18 @@ class TelegramSessionData {
   factory TelegramSessionData.decode(String raw) {
     final json = jsonDecode(raw) as Map<String, dynamic>;
     return TelegramSessionData(
-      apiId: json['apiId'] as int,
+      apiId: (json['apiId'] as num).toInt(),
       apiHash: json['apiHash'] as String,
-      dcId: (json['dcId'] as int?) ?? 2,
+      dcId: (json['dcId'] as num?)?.toInt() ?? 2,
       dcIp: (json['dcIp'] as String?) ?? '149.154.167.50',
-      dcPort: (json['dcPort'] as int?) ?? 443,
+      dcPort: (json['dcPort'] as num?)?.toInt() ?? 443,
       authKeyJson: json['authKeyJson'] as String?,
       userDisplayName: json['userDisplayName'] as String?,
       userPhone: json['userPhone'] as String?,
-      channel: json['channel'] == null
-          ? null
-          : StorageChannel.fromJson(json['channel'] as Map<String, dynamic>),
-      indexMessageId: json['indexMessageId'] as int?,
+      channel: json['channel'] is Map<String, dynamic>
+          ? StorageChannel.fromJson(json['channel'] as Map<String, dynamic>)
+          : null,
+      indexMessageId: (json['indexMessageId'] as num?)?.toInt(),
     );
   }
 }

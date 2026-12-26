@@ -258,16 +258,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           encryptByDefault: true,
                           passphrase: value,
                         );
+                        if (!mounted) return;
                         _passphraseCtrl.clear();
-                        if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text(
-                                'Passphrase saved securely. Keep a backup — lost passphrases cannot be recovered!',
-                              ),
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Passphrase saved securely. Keep a backup — lost passphrases cannot be recovered!',
                             ),
-                          );
-                        }
+                          ),
+                        );
                       },
                       child: const Text('Save passphrase'),
                     ),
@@ -426,34 +425,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
         foregroundColor: Colors.redAccent,
         side: BorderSide(color: Colors.redAccent.withValues(alpha: 0.5)),
       ),
-      onPressed: () async {
-        final confirmed = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Log out of FerroGram?'),
-            content: const Text(
-              'This signs out your Telegram session and clears the local SQLite index. Files stored in your Telegram channel are NOT deleted.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.redAccent,
+      onPressed: controller.busy
+          ? null
+          : () async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('Log out of FerroGram?'),
+                  content: const Text(
+                    'This signs out your Telegram session and clears the local SQLite index. Files stored in your Telegram channel are NOT deleted.',
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text('Cancel'),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.redAccent,
+                      ),
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Text('Log out'),
+                    ),
+                  ],
                 ),
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Log out'),
-              ),
-            ],
-          ),
-        );
-        if (confirmed == true && mounted) {
-          await controller.logOut();
-          if (mounted) Navigator.pop(context);
-        }
-      },
+              );
+              if (confirmed == true && mounted) {
+                await controller.logOut();
+                if (mounted) {
+                  Navigator.of(context).popUntil((route) => route.isFirst);
+                }
+              }
+            },
       icon: const Icon(Icons.logout_rounded),
       label: const Text('Log out'),
     );

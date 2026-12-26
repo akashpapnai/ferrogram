@@ -24,9 +24,9 @@ class FileChunk {
       };
 
   factory FileChunk.fromJson(Map<String, dynamic> json) => FileChunk(
-        index: json['index'] as int,
-        messageId: json['messageId'] as int,
-        size: json['size'] as int,
+        index: (json['index'] as num?)?.toInt() ?? 0,
+        messageId: (json['messageId'] as num?)?.toInt() ?? 0,
+        size: (json['size'] as num?)?.toInt() ?? 0,
         encrypted: (json['encrypted'] as bool?) ?? false,
       );
 }
@@ -115,40 +115,42 @@ class DriveItem {
 
   factory DriveItem.fromDbMap(Map<String, Object?> map) {
     final rawChunks = map['chunks_json'] as String?;
-    final List<FileChunk> parsedChunks;
-    if (rawChunks == null || rawChunks.isEmpty) {
-      parsedChunks = const <FileChunk>[];
-    } else {
-      parsedChunks = (jsonDecode(rawChunks) as List<dynamic>)
-          .map((e) => FileChunk.fromJson(e as Map<String, dynamic>))
-          .toList();
-      if (parsedChunks.length > 1) {
-        parsedChunks.sort((a, b) => a.index.compareTo(b.index));
+    List<FileChunk> parsedChunks = const <FileChunk>[];
+    if (rawChunks != null && rawChunks.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawChunks);
+        if (decoded is List) {
+          parsedChunks = decoded
+              .whereType<Map<String, dynamic>>()
+              .map(FileChunk.fromJson)
+              .toList();
+          if (parsedChunks.length > 1) {
+            parsedChunks.sort((a, b) => a.index.compareTo(b.index));
+          }
+        }
+      } catch (_) {
+        parsedChunks = const <FileChunk>[];
       }
     }
 
-    final deletedMs = map['deleted_at'] as int?;
+    final deletedMs = (map['deleted_at'] as num?)?.toInt();
+    final createdMs = (map['created_at'] as num?)?.toInt() ?? 0;
+    final updatedMs = (map['updated_at'] as num?)?.toInt() ?? createdMs;
 
     return DriveItem(
-      id: map['id'] as String,
+      id: (map['id'] as String?) ?? '',
       parentId: map['parent_id'] as String?,
-      name: map['name'] as String,
-      type: (map['type'] as String) == DriveItemType.folder.name
+      name: (map['name'] as String?) ?? '',
+      type: (map['type'] as String?) == DriveItemType.folder.name
           ? DriveItemType.folder
           : DriveItemType.file,
-      size: (map['size'] as int?) ?? 0,
+      size: (map['size'] as num?)?.toInt() ?? 0,
       mimeType: map['mime_type'] as String?,
       sha256: map['sha256'] as String?,
-      encrypted: ((map['encrypted'] as int?) ?? 0) == 1,
+      encrypted: ((map['encrypted'] as num?)?.toInt() ?? 0) == 1,
       chunks: parsedChunks,
-      createdAt: DateTime.fromMillisecondsSinceEpoch(
-        map['created_at'] as int,
-        isUtc: true,
-      ),
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(
-        map['updated_at'] as int,
-        isUtc: true,
-      ),
+      createdAt: DateTime.fromMillisecondsSinceEpoch(createdMs, isUtc: true),
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(updatedMs, isUtc: true),
       deletedAt: deletedMs == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(deletedMs, isUtc: true),
@@ -173,24 +175,41 @@ class DriveItem {
   factory DriveItem.fromJson(Map<String, dynamic> json) {
     final chunksJson = (json['chunks'] as List<dynamic>?) ?? const [];
     final deletedRaw = json['deletedAt'] as String?;
+    final createdRaw = json['createdAt'] as String?;
+    final updatedRaw = json['updatedAt'] as String?;
+    final nowUtc = DateTime.now().toUtc();
+    final createdAt =
+        (createdRaw == null ? null : DateTime.tryParse(createdRaw))?.toUtc() ??
+            nowUtc;
+    final updatedAt =
+        (updatedRaw == null ? null : DateTime.tryParse(updatedRaw))?.toUtc() ??
+            createdAt;
+    final deletedAt =
+        (deletedRaw == null ? null : DateTime.tryParse(deletedRaw))?.toUtc();
+
+    final parsedChunks = chunksJson
+        .whereType<Map<String, dynamic>>()
+        .map(FileChunk.fromJson)
+        .toList();
+    if (parsedChunks.length > 1) {
+      parsedChunks.sort((a, b) => a.index.compareTo(b.index));
+    }
+
     return DriveItem(
-      id: json['id'] as String,
+      id: (json['id'] as String?) ?? '',
       parentId: json['parentId'] as String?,
-      name: json['name'] as String,
-      type: (json['type'] as String) == DriveItemType.folder.name
+      name: (json['name'] as String?) ?? '',
+      type: (json['type'] as String?) == DriveItemType.folder.name
           ? DriveItemType.folder
           : DriveItemType.file,
-      size: (json['size'] as int?) ?? 0,
+      size: (json['size'] as num?)?.toInt() ?? 0,
       mimeType: json['mimeType'] as String?,
       sha256: json['sha256'] as String?,
       encrypted: (json['encrypted'] as bool?) ?? false,
-      chunks: chunksJson
-          .map((e) => FileChunk.fromJson(e as Map<String, dynamic>))
-          .toList()
-        ..sort((a, b) => a.index.compareTo(b.index)),
-      createdAt: DateTime.parse(json['createdAt'] as String).toUtc(),
-      updatedAt: DateTime.parse(json['updatedAt'] as String).toUtc(),
-      deletedAt: deletedRaw == null ? null : DateTime.parse(deletedRaw).toUtc(),
+      chunks: parsedChunks,
+      createdAt: createdAt,
+      updatedAt: updatedAt,
+      deletedAt: deletedAt,
     );
   }
 }

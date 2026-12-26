@@ -1,4 +1,10 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
 import 'screens/drive_home_screen.dart';
@@ -8,11 +14,37 @@ import 'services/database_service.dart';
 import 'state/drive_controller.dart';
 import 'theme/app_theme.dart';
 
+void _logCrash(String source, Object error, StackTrace? stack) {
+  final entry =
+      '[${DateTime.now().toIso8601String()}] [$source] $error\n${stack ?? ''}\n---\n';
+  debugPrint(entry);
+  unawaited(() async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      await dir.create(recursive: true);
+      final file = File(p.join(dir.path, 'ferrogram_crash.log'));
+      await file.writeAsString(entry, mode: FileMode.append, flush: true);
+    } catch (_) {}
+  }());
+}
+
 void main() {
-  WidgetsFlutterBinding.ensureInitialized();
-  DatabaseService.ensureInitializedForPlatform();
-  BackgroundTransferService.init();
-  runApp(const FerroGramApp());
+  runZonedGuarded(() {
+    WidgetsFlutterBinding.ensureInitialized();
+    FlutterError.onError = (details) {
+      FlutterError.presentError(details);
+      _logCrash('FlutterError', details.exception, details.stack);
+    };
+    PlatformDispatcher.instance.onError = (error, stack) {
+      _logCrash('PlatformDispatcher', error, stack);
+      return true;
+    };
+    DatabaseService.ensureInitializedForPlatform();
+    BackgroundTransferService.init();
+    runApp(const FerroGramApp());
+  }, (error, stack) {
+    _logCrash('Zone', error, stack);
+  });
 }
 
 class FerroGramApp extends StatelessWidget {

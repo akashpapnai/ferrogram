@@ -179,17 +179,28 @@ class ExcelSheetData {
     return isNum;
   }
 
-  double? evaluateFormula(String raw, {Set<String>? visited}) {
+  static const int _maxFormulaDepth = 32;
+  static const int _maxFormulaEvaluations = 2000;
+
+  double? evaluateFormula(
+    String raw, {
+    Set<String>? visited,
+    Map<String, double?>? memo,
+    int depth = 0,
+  }) {
+    if (depth > _maxFormulaDepth) return null;
     final expr = raw.startsWith('=') ? raw.substring(1).trim() : raw.trim();
     if (expr.isEmpty) return null;
     final seen = visited ?? <String>{};
+    final cache = memo ?? <String, double?>{};
+    if (cache.length > _maxFormulaEvaluations) return null;
 
     // 1. Function call: FUNC(arg1, arg2, ...)
     final fnMatch = RegExp(r'^([A-Za-z]+)\((.*)\)$').firstMatch(expr);
     if (fnMatch != null) {
       final fn = fnMatch.group(1)!.toUpperCase();
       final argsText = fnMatch.group(2)!.trim();
-      final values = _collectRangeValues(argsText, seen);
+      final values = _collectRangeValues(argsText, seen, cache, depth + 1);
       if (values.isEmpty && fn != 'COUNT') return null;
       return switch (fn) {
         'SUM' => values.fold<double>(0, (a, b) => a + b),
@@ -206,8 +217,13 @@ class ExcelSheetData {
     return _ArithmeticEvaluator(expr, this, seen).evaluate();
   }
 
-  List<double> _collectRangeValues(String argsText, Set<String> seen) {
-    if (argsText.isEmpty) return const [];
+  List<double> _collectRangeValues(
+    String argsText,
+    Set<String> seen,
+    Map<String, double?> memo,
+    int depth,
+  ) {
+    if (argsText.isEmpty || depth > _maxFormulaDepth) return const [];
     final out = <double>[];
     for (final token in argsText.split(',')) {
       final part = token.trim();
@@ -222,18 +238,26 @@ class ExcelSheetData {
         final r2 = start.row > end.row ? start.row : end.row;
         final c1 = start.col < end.col ? start.col : end.col;
         final c2 = start.col > end.col ? start.col : end.col;
-        // Safety cap against huge range evaluations freezing the UI.
-        if ((r2 - r1 + 1) * (c2 - c1 + 1) > 10000) continue;
+        final rowSpan = r2 - r1;
+        final colSpan = c2 - c1;
+        // Guard each axis before multiplying to avoid int64 overflow bypassing cap.
+        if (rowSpan < 0 ||
+            colSpan < 0 ||
+            rowSpan >= 10000 ||
+            colSpan >= 10000 ||
+            (rowSpan + 1) * (colSpan + 1) > 10000) {
+          continue;
+        }
         for (var r = r1; r <= r2; r++) {
           for (var c = c1; c <= c2; c++) {
-            final numVal = _numericCellValue(r, c, seen);
+            final numVal = _numericCellValue(r, c, seen, memo: memo, depth: depth);
             if (numVal != null) out.add(numVal);
           }
         }
       } else {
         final ref = XlsxCodec.parseCellRef(part);
         if (ref != null) {
-          final numVal = _numericCellValue(ref.row, ref.col, seen);
+          final numVal = _numericCellValue(ref.row, ref.col, seen, memo: memo, depth: depth);
           if (numVal != null) out.add(numVal);
         } else {
           final literal = double.tryParse(part);
@@ -244,17 +268,36 @@ class ExcelSheetData {
     return out;
   }
 
-  double? _numericCellValue(int r, int c, Set<String> seen) {
+  double? _numericCellValue(
+    int r,
+    int c,
+    Set<String> seen, {
+    Map<String, double?>? memo,
+    int depth = 0,
+  }) {
+    if (depth > _maxFormulaDepth) return null;
     final key = '$r:$c';
     if (seen.contains(key)) return null;
+    if (memo != null && memo.containsKey(key)) return memo[key];
     final raw = cellAt(r, c).trim();
     if (raw.isEmpty) return null;
+    final double? val;
     if (raw.startsWith('=')) {
-      return evaluateFormula(raw, visited: {...seen, key});
+      val = evaluateFormula(
+        raw,
+        visited: {...seen, key},
+        memo: memo,
+        depth: depth + 1,
+      );
+    } else {
+      final cleaned = raw.replaceAll(',', '');
+      final parsed = double.tryParse(cleaned);
+      val = (parsed != null && parsed.isFinite) ? parsed : null;
     }
-    final cleaned = raw.replaceAll(',', '');
-    final parsed = double.tryParse(cleaned);
-    return (parsed != null && parsed.isFinite) ? parsed : null;
+    if (memo != null && memo.length <= _maxFormulaEvaluations) {
+      memo[key] = val;
+    }
+    return val;
   }
 
   static String _formatNumber(double val) {
@@ -517,10 +560,12 @@ class XlsxCodec {
     final colStr = m.group(1)!.toUpperCase();
     final rowNum = int.tryParse(m.group(2)!);
     if (rowNum == null || rowNum <= 0) return null;
+    if (colStr.length > 6) return null;
     var col = 0;
     for (var i = 0; i < colStr.length; i++) {
       col = col * 26 + (colStr.codeUnitAt(i) - 64);
     }
+    if (col <= 0) return null;
     return (row: rowNum - 1, col: col - 1);
   }
 
@@ -588,10 +633,16 @@ class XlsxCodec {
     final Archive archive;
     try {
       archive = ZipDecoder().decodeBytes(bytes);
-    } on ArchiveException {
-      throw const FormatException(
-        'Could not decompress this Excel (.xlsx) file. The archive may be corrupted or truncated.',
-      );
+    } catch (e) {
+      if (e is ArchiveException ||
+          e is RangeError ||
+          e is StateError ||
+          e is FormatException) {
+        throw const FormatException(
+          'Could not decompress this Excel (.xlsx) file. The archive may be corrupted or truncated.',
+        );
+      }
+      rethrow;
     }
     OfficeFileUtils.checkArchiveSafety(archive, formatLabel: 'Excel (.xlsx)');
     return _parseXlsxArchive(archive);
@@ -610,28 +661,30 @@ class XlsxCodec {
     var totalCols = 0;
     var hitRowCap = false;
 
+    var rowColCount = 0;
+
     void pushField() {
       if (row.length < maxEditCols) {
         row.add(field.toString());
-      } else {
-        row.add('');
       }
+      rowColCount++;
       field.clear();
     }
 
     void finishRow() {
       pushField();
-      if (row.length > totalCols) totalCols = row.length;
+      if (rowColCount > totalCols) totalCols = rowColCount;
       final hasData = row.any((c) => c.isNotEmpty);
       if (hasData || totalRows > 0) {
         totalRows++;
         if (rows.length < maxEditRows) {
-          rows.add(row.length > maxEditCols ? row.sublist(0, maxEditCols) : row);
+          rows.add(row);
         } else {
           hitRowCap = true;
         }
       }
       row = <String>[];
+      rowColCount = 0;
     }
 
     final len = text.length;
@@ -967,9 +1020,11 @@ class XlsxCodec {
     return Isolate.run(() {
       final lower = fileName.toLowerCase();
       if (lower.endsWith('.csv')) {
+        if (workbook.sheets.isEmpty) return Uint8List(0);
         return Uint8List.fromList(utf8.encode(encodeDelimited(workbook.sheets.first, delimiter: ',')));
       }
       if (lower.endsWith('.tsv')) {
+        if (workbook.sheets.isEmpty) return Uint8List(0);
         return Uint8List.fromList(utf8.encode(encodeDelimited(workbook.sheets.first, delimiter: '\t')));
       }
       return encodeXlsx(workbook);

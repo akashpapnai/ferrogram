@@ -49,7 +49,11 @@ Future<T?> showFerroContextMenu<T>({
     );
   }
 
-  final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+  final overlayObj = Overlay.of(context).context.findRenderObject();
+  if (overlayObj is! RenderBox || !overlayObj.hasSize) {
+    return Future.value(null);
+  }
+  final overlay = overlayObj;
   final theme = Theme.of(context);
   final isDark = theme.brightness == Brightness.dark;
 
@@ -301,15 +305,28 @@ class _FerroCascadingMenuOverlayState<T>
       hasHeader: hasHeader,
     );
 
+    final maxLeft =
+        (mediaSize.width - _menuWidth - _screenMargin).clamp(
+          _screenMargin,
+          mediaSize.width < _screenMargin ? _screenMargin : mediaSize.width,
+        );
+    final maxTop =
+        (mediaSize.height - mainHeight - _screenMargin).clamp(
+          _screenMargin,
+          mediaSize.height < _screenMargin ? _screenMargin : mediaSize.height,
+        );
     final mainLeft = widget.globalPosition.dx
-        .clamp(_screenMargin, (mediaSize.width - _menuWidth - _screenMargin).clamp(_screenMargin, mediaSize.width))
+        .clamp(_screenMargin, maxLeft)
         .toDouble();
     final mainTop = widget.globalPosition.dy
-        .clamp(_screenMargin, (mediaSize.height - mainHeight - _screenMargin).clamp(_screenMargin, mediaSize.height))
+        .clamp(_screenMargin, maxTop)
         .toDouble();
 
+    final openIdx = _openSubmenuIndex;
     final activeEntry =
-        _openSubmenuIndex != null ? widget.entries[_openSubmenuIndex!] : null;
+        (openIdx != null && openIdx >= 0 && openIdx < widget.entries.length)
+            ? widget.entries[openIdx]
+            : null;
 
     double? subLeft;
     double? subTop;
@@ -318,14 +335,18 @@ class _FerroCascadingMenuOverlayState<T>
       final fitsRight =
           mainLeft + _menuWidth + _submenuWidth + 4 + _screenMargin <=
               mediaSize.width;
+      final safeWidthMax =
+          mediaSize.width < _screenMargin ? _screenMargin : mediaSize.width;
+      final safeHeightMax =
+          mediaSize.height < _screenMargin ? _screenMargin : mediaSize.height;
       subLeft = fitsRight
           ? mainLeft + _menuWidth
-          : (mainLeft - _submenuWidth - 4).clamp(_screenMargin, mediaSize.width);
+          : (mainLeft - _submenuWidth - 4).clamp(_screenMargin, safeWidthMax);
       subTop = (mainTop + _submenuTop - _verticalPadding)
           .clamp(
             _screenMargin,
             (mediaSize.height - subHeight - _screenMargin)
-                .clamp(_screenMargin, mediaSize.height),
+                .clamp(_screenMargin, safeHeightMax),
           )
           .toDouble();
     }
@@ -335,7 +356,7 @@ class _FerroCascadingMenuOverlayState<T>
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.escape) {
-          Navigator.of(context).pop();
+          Navigator.of(context).maybePop();
           return KeyEventResult.handled;
         }
         return KeyEventResult.ignored;
@@ -345,8 +366,8 @@ class _FerroCascadingMenuOverlayState<T>
           Positioned.fill(
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
-              onTap: () => Navigator.of(context).pop(),
-              onSecondaryTap: () => Navigator.of(context).pop(),
+              onTap: () => Navigator.of(context).maybePop(),
+              onSecondaryTap: () => Navigator.of(context).maybePop(),
             ),
           ),
           Positioned(
@@ -421,12 +442,17 @@ class _FerroCascadingMenuOverlayState<T>
         side: BorderSide(color: borderColor, width: 1),
       ),
       clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: _verticalPadding),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: (MediaQuery.of(context).size.height - _screenMargin * 2)
+              .clamp(80.0, 2000.0),
+        ),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: _verticalPadding),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
             if (header != null && header.isNotEmpty) ...[
               Container(
                 height: 38,
@@ -478,6 +504,7 @@ class _FerroCascadingMenuOverlayState<T>
             ],
           ],
         ),
+        ),
       ),
     );
   }
@@ -515,7 +542,7 @@ class _FerroCascadingMenuOverlayState<T>
             onTap: () {
               if (entry.hasChildren && !isSubmenu) {
                 _openSubmenu(index, rowTop);
-              } else {
+              } else if (ModalRoute.of(context)?.isCurrent == true) {
                 Navigator.of(context).pop(entry.value);
               }
             },

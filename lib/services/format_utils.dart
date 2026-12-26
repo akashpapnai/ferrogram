@@ -3,6 +3,7 @@ import 'package:intl/intl.dart';
 
 class FormatUtils {
   static String formatBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
     if (bytes < 1024) return '$bytes B';
     const units = ['KB', 'MB', 'GB', 'TB'];
     double value = bytes / 1024.0;
@@ -15,7 +16,9 @@ class FormatUtils {
   }
 
   static String formatSpeed(double bytesPerSecond) {
-    if (bytesPerSecond <= 0 || !bytesPerSecond.isFinite) return '';
+    if (bytesPerSecond <= 0 || !bytesPerSecond.isFinite || bytesPerSecond > 1e15) {
+      return '';
+    }
     return '${formatBytes(bytesPerSecond.round())}/s';
   }
 

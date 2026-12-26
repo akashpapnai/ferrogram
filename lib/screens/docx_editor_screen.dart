@@ -229,10 +229,18 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
     }
   }
 
+  void _disposeBlocksDeferred(List<_EditorBlock> blocks) {
+    if (blocks.isEmpty) return;
+    final copy = List<_EditorBlock>.from(blocks);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final b in copy) {
+        b.dispose();
+      }
+    });
+  }
+
   void _clearBlocks() {
-    for (final b in _blocks) {
-      b.dispose();
-    }
+    _disposeBlocksDeferred(_blocks);
     _blocks.clear();
   }
 
@@ -609,7 +617,7 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
         selection: TextSelection.collapsed(offset: mergeOffset),
       );
       _blocks.removeAt(index);
-      current.dispose();
+      _disposeBlocksDeferred([current]);
 
       setState(() {
         _activeBlockIndex = index - 1;
@@ -908,6 +916,7 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
       ),
     );
 
+    if (!mounted) return false;
     if (choice == 'discard') return true;
     if (choice == 'save') {
       return _saveDocument();

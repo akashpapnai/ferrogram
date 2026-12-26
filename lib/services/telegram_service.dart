@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -67,20 +68,70 @@ class TelegramService {
   /// Number of concurrent 1 MB parts pipelined per downloaded file.
   static const int downloadPartConcurrency = 6;
 
+  /// Hard global cap on concurrent upload/download part RPCs across ALL active
+  /// transfers so uploading dozens of large files never multiplies memory or
+  /// socket buffer pressure (1 file still gets all 6 pipelined parts).
+  static const int maxGlobalUploadPartsInFlight = 6;
+  static const int maxGlobalDownloadPartsInFlight = 6;
+
   /// Telegram requires `saveBigFilePart` for files > 10 MB.
   static const int bigFileThreshold = 10 * 1024 * 1024;
 
-  /// Logical chunk size for FerroGram multi-part uploads (100 MB raw).
-  /// Telegram allows up to 2 GB (free) / 4 GB (Premium) per single document;
-  /// chunking at 100 MB keeps memory bounded and enables resumable retries
-  /// on mobile and desktop without needing a Rust/C++ layer.
+  /// Logical chunk size for FerroGram unencrypted multi-part uploads (100 MB).
+  /// Unencrypted chunks stream directly from disk in 512 KB slices, so memory
+  /// stays flat at a few MB regardless of chunk size.
   static const int defaultChunkSize = 100 * 1024 * 1024;
+
+  /// Logical chunk size for encrypted uploads (32 MB). Keeps peak RAM low
+  /// while remaining fully compatible with existing `FileChunk` records.
+  static const int encryptedChunkSize = 32 * 1024 * 1024;
 
   static const String indexMagicCaption = '[FERROGRAM_INDEX_V1]';
   static const String indexFileName = 'ferrogram_index_v1.json';
 
   final CryptoService _crypto;
   final Random _random = Random.secure();
+
+  int _uploadPartsInFlight = 0;
+  final Queue<Completer<void>> _uploadPartWaiters = Queue<Completer<void>>();
+  int _downloadPartsInFlight = 0;
+  final Queue<Completer<void>> _downloadPartWaiters = Queue<Completer<void>>();
+
+  Future<void> _acquireUploadPartSlot() async {
+    if (_uploadPartsInFlight < maxGlobalUploadPartsInFlight) {
+      _uploadPartsInFlight++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _uploadPartWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseUploadPartSlot() {
+    if (_uploadPartWaiters.isNotEmpty) {
+      _uploadPartWaiters.removeFirst().complete();
+      return;
+    }
+    if (_uploadPartsInFlight > 0) _uploadPartsInFlight--;
+  }
+
+  Future<void> _acquireDownloadPartSlot() async {
+    if (_downloadPartsInFlight < maxGlobalDownloadPartsInFlight) {
+      _downloadPartsInFlight++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _downloadPartWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseDownloadPartSlot() {
+    if (_downloadPartWaiters.isNotEmpty) {
+      _downloadPartWaiters.removeFirst().complete();
+      return;
+    }
+    if (_downloadPartsInFlight > 0) _downloadPartsInFlight--;
+  }
 
   TelegramIoSocket? _socket;
   tg.Client? _client;
@@ -190,61 +241,70 @@ class TelegramService {
     );
     _socket = ioSocket;
 
-    final obfuscation = tg.Obfuscation.random(false, session.dcId);
-    final idGenerator = tg.MessageIdGenerator();
-    await ioSocket.send(obfuscation.preamble);
+    try {
+      final obfuscation = tg.Obfuscation.random(false, session.dcId);
+      final idGenerator = tg.MessageIdGenerator();
+      await ioSocket.send(obfuscation.preamble);
 
-    tg.AuthorizationKey authKey;
-    if (session.authKeyJson != null && session.authKeyJson!.isNotEmpty) {
-      authKey = tg.AuthorizationKey.fromJson(
-        jsonDecode(session.authKeyJson!) as Map<String, dynamic>,
+      tg.AuthorizationKey authKey;
+      if (session.authKeyJson != null && session.authKeyJson!.isNotEmpty) {
+        authKey = tg.AuthorizationKey.fromJson(
+          jsonDecode(session.authKeyJson!) as Map<String, dynamic>,
+        );
+      } else {
+        authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
+            .timeout(const Duration(seconds: 25));
+      }
+
+      final client = tg.Client(
+        socket: ioSocket,
+        obfuscation: obfuscation,
+        authorizationKey: authKey,
+        idGenerator: idGenerator,
       );
-    } else {
-      authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
+
+      final initResult = await client
+          .initConnection<t.Config>(
+            apiId: session.apiId,
+            deviceModel: Platform.operatingSystem,
+            systemVersion: Platform.operatingSystemVersion,
+            appVersion: '0.1.0',
+            systemLangCode: 'en',
+            langPack: '',
+            langCode: 'en',
+            query: const t.HelpGetConfig(),
+          )
           .timeout(const Duration(seconds: 25));
+
+      if (initResult.error != null) {
+        final err = initResult.error!;
+        throw TelegramAuthException(
+          'Failed to initialize Telegram connection: ${err.errorMessage}',
+          code: err.errorCode,
+          rawMessage: err.errorMessage,
+        );
+      }
+
+      final config = initResult.result;
+      if (config != null) {
+        _dcOptions
+          ..clear()
+          ..addAll(config.dcOptions.whereType<t.DcOption>());
+      }
+
+      _client = client;
+      _listenToRealtimeUpdates(client);
+      final updated = session.copyWith(authKeyJson: authKey.toString());
+      _session = updated;
+      return updated;
+    } catch (_) {
+      if (identical(_socket, ioSocket)) {
+        _socket = null;
+        _client = null;
+      }
+      await ioSocket.close();
+      rethrow;
     }
-
-    final client = tg.Client(
-      socket: ioSocket,
-      obfuscation: obfuscation,
-      authorizationKey: authKey,
-      idGenerator: idGenerator,
-    );
-    _client = client;
-    _listenToRealtimeUpdates(client);
-
-    final initResult = await client
-        .initConnection<t.Config>(
-          apiId: session.apiId,
-          deviceModel: Platform.operatingSystem,
-          systemVersion: Platform.operatingSystemVersion,
-          appVersion: '0.1.0',
-          systemLangCode: 'en',
-          langPack: '',
-          langCode: 'en',
-          query: const t.HelpGetConfig(),
-        )
-        .timeout(const Duration(seconds: 25));
-
-    if (initResult.error != null) {
-      final err = initResult.error!;
-      throw TelegramAuthException(
-        'Failed to initialize Telegram connection: ${err.errorMessage}',
-        code: err.errorCode,
-        rawMessage: err.errorMessage,
-      );
-    }
-
-    final config = initResult.result;
-    if (config != null) {
-      _dcOptions
-        ..clear()
-        ..addAll(config.dcOptions.whereType<t.DcOption>());
-    }
-
-    final updated = session.copyWith(authKeyJson: authKey.toString());
-    _session = updated;
-    return updated;
   }
 
   String _resolveDcIp(int dcId) {
@@ -292,7 +352,9 @@ class TelegramService {
       try {
         res = await action(client).timeout(timeout);
       } on TimeoutException {
-        await disconnect();
+        if (identical(client, _client)) {
+          await disconnect();
+        }
         throw TelegramAuthException(
           'Telegram request timed out. Please try again.',
         );
@@ -302,6 +364,13 @@ class TelegramService {
 
       final waitSeconds = _extractFloodWaitSeconds(err.errorMessage);
       if (waitSeconds != null && attempt < maxRetries) {
+        if (waitSeconds > 120) {
+          throw TelegramAuthException(
+            'Telegram rate limited for ${waitSeconds}s. Please try again later.',
+            code: err.errorCode,
+            rawMessage: err.errorMessage,
+          );
+        }
         onFloodWait?.call(waitSeconds);
         await Future<void>.delayed(Duration(seconds: waitSeconds + 1));
         continue;
@@ -440,52 +509,64 @@ class TelegramService {
     );
     _socket = ioSocket;
 
-    final obfuscation = tg.Obfuscation.random(false, session.dcId);
-    final idGenerator = tg.MessageIdGenerator();
-    await ioSocket.send(obfuscation.preamble);
+    try {
+      final obfuscation = tg.Obfuscation.random(false, session.dcId);
+      final idGenerator = tg.MessageIdGenerator();
+      await ioSocket.send(obfuscation.preamble);
 
-    final cacheKey = '${session.apiId}:${session.dcId}';
-    final authKeyStr = session.authKeyJson ?? _loginAuthKeyCache[cacheKey];
-    tg.AuthorizationKey authKey;
-    if (authKeyStr != null && authKeyStr.isNotEmpty) {
-      authKey = tg.AuthorizationKey.fromJson(
-        jsonDecode(authKeyStr) as Map<String, dynamic>,
+      final cacheKey = '${session.apiId}:${session.dcId}';
+      final authKeyStr = session.authKeyJson ?? _loginAuthKeyCache[cacheKey];
+      tg.AuthorizationKey authKey;
+      if (authKeyStr != null && authKeyStr.isNotEmpty) {
+        authKey = tg.AuthorizationKey.fromJson(
+          jsonDecode(authKeyStr) as Map<String, dynamic>,
+        );
+      } else {
+        authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
+            .timeout(const Duration(seconds: 25));
+        _loginAuthKeyCache[cacheKey] = authKey.toString();
+      }
+      if (abortIf?.call() ?? false) {
+        throw StateError('Connection attempt superseded.');
+      }
+
+      final client = tg.Client(
+        socket: ioSocket,
+        obfuscation: obfuscation,
+        authorizationKey: authKey,
+        idGenerator: idGenerator,
       );
-    } else {
-      authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
+
+      final initResult = await client
+          .initConnection<T>(
+            apiId: session.apiId,
+            deviceModel: Platform.operatingSystem,
+            systemVersion: Platform.operatingSystemVersion,
+            appVersion: '0.1.0',
+            systemLangCode: 'en',
+            langPack: '',
+            langCode: 'en',
+            query: query,
+          )
           .timeout(const Duration(seconds: 25));
-      _loginAuthKeyCache[cacheKey] = authKey.toString();
-    }
-    if (abortIf?.call() ?? false) {
+
+      if (abortIf?.call() ?? false) {
+        throw StateError('Connection attempt superseded.');
+      }
+
+      _client = client;
+      _listenToRealtimeUpdates(client);
+      final updated = session.copyWith(authKeyJson: authKey.toString());
+      _session = updated;
+      return (session: updated, result: initResult);
+    } catch (_) {
+      if (identical(_socket, ioSocket)) {
+        _socket = null;
+        _client = null;
+      }
       await ioSocket.close();
-      throw StateError('Connection attempt superseded.');
+      rethrow;
     }
-
-    final client = tg.Client(
-      socket: ioSocket,
-      obfuscation: obfuscation,
-      authorizationKey: authKey,
-      idGenerator: idGenerator,
-    );
-    _client = client;
-    _listenToRealtimeUpdates(client);
-
-    final initResult = await client
-        .initConnection<T>(
-          apiId: session.apiId,
-          deviceModel: Platform.operatingSystem,
-          systemVersion: Platform.operatingSystemVersion,
-          appVersion: '0.1.0',
-          systemLangCode: 'en',
-          langPack: '',
-          langCode: 'en',
-          query: query,
-        )
-        .timeout(const Duration(seconds: 25));
-
-    final updated = session.copyWith(authKeyJson: authKey.toString());
-    _session = updated;
-    return (session: updated, result: initResult);
   }
 
   /// Step 1 of Telegram login: sends an OTP code to [phoneNumber].
@@ -631,7 +712,7 @@ class TelegramService {
       );
     }
 
-    return _finalizeAuth(res.result, phone: phone);
+    return _finalizeAuth(res.result, client: client, phone: phone);
   }
 
   /// Step 3 (optional) of Telegram login: verifies Telegram 2FA cloud password.
@@ -651,15 +732,18 @@ class TelegramService {
         rawMessage: res.error!.errorMessage,
       );
     }
-    return _finalizeAuth(res.result, phone: _pendingPhone);
+    return _finalizeAuth(res.result, client: client, phone: _pendingPhone);
   }
 
   TelegramSessionData _finalizeAuth(
     t.AuthAuthorizationBase? auth, {
+    required tg.Client client,
     String? phone,
   }) {
-    final client = _client!;
-    final current = _session!;
+    final current = _session;
+    if (current == null) {
+      throw TelegramAuthException('Login session was cleared. Please try again.');
+    }
     String? displayName;
     String? resolvedPhone = phone;
 
@@ -801,7 +885,7 @@ class TelegramService {
     final client = _client;
     if (client != null) {
       try {
-        await client.auth.logOut();
+        await client.auth.logOut().timeout(const Duration(seconds: 5));
       } catch (_) {
         // Proceed with local disconnect even if remote logout fails.
       }
@@ -840,14 +924,123 @@ class TelegramService {
     void Function(int seconds)? onFloodWait,
     Future<void> Function()? checkpoint,
   }) async {
-    final fileId = _randomId();
     final totalBytes = data.length;
-    final totalParts = (totalBytes / partSize).ceil().clamp(1, 4000);
     final isBig = totalBytes > bigFileThreshold;
 
     // For non-big files (<= 10 MB), overlap MD5 hashing with part uploads.
     final md5Future = isBig ? null : CryptoService.md5HexAsync(data);
     md5Future?.ignore();
+
+    return _uploadPartStream(
+      channel: channel,
+      totalBytes: totalBytes,
+      isBig: isBig,
+      fileName: fileName,
+      mimeType: mimeType,
+      caption: caption,
+      pin: pin,
+      md5Future: md5Future,
+      readPart: (start, end) async => totalBytes == 0
+          ? Uint8List(0)
+          : Uint8List.sublistView(data, start, end),
+      onProgress: onProgress,
+      onFloodWait: onFloodWait,
+      checkpoint: checkpoint,
+    );
+  }
+
+  /// Streams byte range `[offset, offset + length)` directly from [raf] into
+  /// [channel] in 512 KB parts without loading the entire chunk into RAM.
+  Future<TelegramUploadedChunk> uploadFileSliceToChannel({
+    required StorageChannel channel,
+    required RandomAccessFile raf,
+    required int offset,
+    required int length,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+    String caption = '',
+    bool pin = false,
+    void Function(int sent, int total)? onProgress,
+    void Function(int seconds)? onFloodWait,
+    Future<void> Function()? checkpoint,
+  }) async {
+    if (length <= bigFileThreshold) {
+      await raf.setPosition(offset);
+      final data = length == 0 ? Uint8List(0) : await raf.read(length);
+      return uploadBytesToChannel(
+        channel: channel,
+        data: data,
+        fileName: fileName,
+        mimeType: mimeType,
+        caption: caption,
+        pin: pin,
+        onProgress: onProgress,
+        onFloodWait: onFloodWait,
+        checkpoint: checkpoint,
+      );
+    }
+
+    // Serialize RandomAccessFile seek+read across pipelined workers.
+    Future<void> readLock = Future.value();
+    Future<Uint8List> readSlice(int start, int end) {
+      final completer = Completer<Uint8List>();
+      final next = readLock.then((_) async {
+        try {
+          final expected = end - start;
+          await raf.setPosition(offset + start);
+          final bytes = await raf.read(expected);
+          if (bytes.length != expected) {
+            throw TelegramAuthException(
+              'File changed or was truncated while uploading.',
+            );
+          }
+          completer.complete(bytes);
+        } catch (e, st) {
+          completer.completeError(e, st);
+        }
+      });
+      readLock = next.catchError((Object _) {});
+      return completer.future;
+    }
+
+    return _uploadPartStream(
+      channel: channel,
+      totalBytes: length,
+      isBig: true,
+      fileName: fileName,
+      mimeType: mimeType,
+      caption: caption,
+      pin: pin,
+      md5Future: null,
+      readPart: readSlice,
+      onProgress: onProgress,
+      onFloodWait: onFloodWait,
+      checkpoint: checkpoint,
+    );
+  }
+
+  Future<TelegramUploadedChunk> _uploadPartStream({
+    required StorageChannel channel,
+    required int totalBytes,
+    required bool isBig,
+    required String fileName,
+    required String mimeType,
+    required String caption,
+    required bool pin,
+    required Future<String>? md5Future,
+    required Future<Uint8List> Function(int start, int end) readPart,
+    void Function(int sent, int total)? onProgress,
+    void Function(int seconds)? onFloodWait,
+    Future<void> Function()? checkpoint,
+  }) async {
+    final fileId = _randomId();
+    final rawTotalParts = totalBytes == 0 ? 1 : (totalBytes / partSize).ceil();
+    if (rawTotalParts > 4000) {
+      throw TelegramAuthException(
+        'Chunk exceeds Telegram limit (4000 parts / ~2 GB per document).',
+      );
+    }
+    final totalParts = rawTotalParts;
 
     var sentBytes = 0;
     var nextPart = 0;
@@ -864,39 +1057,50 @@ class TelegramService {
           await checkpoint?.call();
           if (firstError != null) return;
 
-          final start = part * partSize;
-          final end = min(start + partSize, totalBytes);
-          final chunk = totalBytes == 0
-              ? Uint8List(0)
-              : Uint8List.sublistView(data, start, end);
+          await _acquireUploadPartSlot();
+          try {
+            if (firstError != null) return;
 
-          final res = await _callWithRetry(
-            (c) => isBig
-                ? c.upload.saveBigFilePart(
-                    fileId: fileId,
-                    filePart: part,
-                    fileTotalParts: totalParts,
-                    bytes: chunk,
-                  )
-                : c.upload.saveFilePart(
-                    fileId: fileId,
-                    filePart: part,
-                    bytes: chunk,
-                  ),
-            onFloodWait: onFloodWait,
-          );
+            final start = part * partSize;
+            final end = min(start + partSize, totalBytes);
+            final chunk = await readPart(start, end);
+            if (firstError != null) return;
 
-          if (res.error != null) {
-            throw TelegramAuthException(
-              'Upload failed on part ${part + 1}/$totalParts: ${res.error!.errorMessage}',
-              code: res.error!.errorCode,
-              rawMessage: res.error!.errorMessage,
+            final res = await _callWithRetry(
+              (c) => isBig
+                  ? c.upload.saveBigFilePart(
+                      fileId: fileId,
+                      filePart: part,
+                      fileTotalParts: totalParts,
+                      bytes: chunk,
+                    )
+                  : c.upload.saveFilePart(
+                      fileId: fileId,
+                      filePart: part,
+                      bytes: chunk,
+                    ),
+              onFloodWait: onFloodWait,
             );
-          }
 
-          sentBytes += chunk.length;
-          if (firstError == null) {
-            onProgress?.call(sentBytes, totalBytes);
+            if (res.error != null) {
+              throw TelegramAuthException(
+                'Upload failed on part ${part + 1}/$totalParts: ${res.error!.errorMessage}',
+                code: res.error!.errorCode,
+                rawMessage: res.error!.errorMessage,
+              );
+            }
+            if (res.result?.value != true) {
+              throw TelegramAuthException(
+                'Telegram rejected upload part ${part + 1}/$totalParts.',
+              );
+            }
+
+            sentBytes += chunk.length;
+            if (firstError == null) {
+              onProgress?.call(sentBytes, totalBytes);
+            }
+          } finally {
+            _releaseUploadPartSlot();
           }
         } catch (error, stackTrace) {
           if (firstError == null) {
@@ -966,7 +1170,7 @@ class TelegramService {
     }
 
     if (pin) {
-      await _callWithRetry(
+      final pinRes = await _callWithRetry(
         (c) => c.messages.updatePinnedMessage(
           silent: true,
           unpin: false,
@@ -976,6 +1180,13 @@ class TelegramService {
         ),
         onFloodWait: onFloodWait,
       );
+      if (pinRes.error != null) {
+        throw TelegramAuthException(
+          'Uploaded file, but failed to pin message: ${pinRes.error!.errorMessage}',
+          code: pinRes.error!.errorCode,
+          rawMessage: pinRes.error!.errorMessage,
+        );
+      }
     }
 
     return TelegramUploadedChunk(messageId: messageId, size: totalBytes);
@@ -1087,88 +1298,132 @@ class TelegramService {
           await checkpoint?.call();
           if (firstError != null) return;
 
-          final firstLimit =
-              expectedLen <= partSize ? partSize : downloadPartSize;
-          final firstRes = await _callWithRetry(
-            (c) => c.upload.getFile(
-              precise: true,
-              cdnSupported: false,
-              location: location,
-              offset: start,
-              limit: firstLimit,
-            ),
-            onFloodWait: onFloodWait,
-          );
+          await _acquireDownloadPartSlot();
+          try {
+            if (firstError != null) return;
 
-          if (firstRes.error != null) {
-            final err = firstRes.error!;
-            throw TelegramAuthException(
-              'Download failed at byte $start: ${err.errorMessage}',
-              code: err.errorCode,
-              rawMessage: err.errorMessage,
+            var activeLocation = location;
+            final firstLimit =
+                expectedLen <= partSize ? partSize : downloadPartSize;
+            var firstRes = await _callWithRetry(
+              (c) => c.upload.getFile(
+                precise: true,
+                cdnSupported: false,
+                location: activeLocation,
+                offset: start,
+                limit: firstLimit,
+              ),
+              onFloodWait: onFloodWait,
             );
-          }
 
-          final firstFile = firstRes.result;
-          if (firstFile is! t.UploadFile) {
-            throw TelegramAuthException(
-              'Unexpected download response type: ${firstFile.runtimeType}',
-            );
-          }
-
-          final firstBytes = firstFile.bytes;
-          receivedBytes += firstBytes.length;
-          if (firstError == null && firstBytes.isNotEmpty) {
-            onProgress?.call(min(receivedBytes, total), total);
-          }
-
-          if (firstBytes.length >= expectedLen || firstBytes.isEmpty) {
-            parts[part] = firstBytes;
-          } else {
-            // Handle rare short responses by reading the remainder of this
-            // 1 MB slot with 512 KB parts before assembling strictly in order.
-            final partBuilder = BytesBuilder(copy: false)..add(firstBytes);
-            var partOffset = start + firstBytes.length;
-            while (partOffset < partEnd) {
-              await checkpoint?.call();
-              if (firstError != null) return;
-
-              final res = await _callWithRetry(
+            if (firstRes.error != null &&
+                firstRes.error!.errorMessage.contains('FILE_REFERENCE')) {
+              final refreshed = await _resolveDocument(
+                channel: channel,
+                messageId: messageId,
+                forceRefresh: true,
+              );
+              activeLocation = t.InputDocumentFileLocation(
+                id: refreshed.id,
+                accessHash: refreshed.accessHash,
+                fileReference: refreshed.fileReference,
+                thumbSize: '',
+              );
+              firstRes = await _callWithRetry(
                 (c) => c.upload.getFile(
                   precise: true,
                   cdnSupported: false,
-                  location: location,
-                  offset: partOffset,
-                  limit: partSize,
+                  location: activeLocation,
+                  offset: start,
+                  limit: firstLimit,
                 ),
                 onFloodWait: onFloodWait,
               );
-
-              if (res.error != null) {
-                final err = res.error!;
-                throw TelegramAuthException(
-                  'Download failed at byte $partOffset: ${err.errorMessage}',
-                  code: err.errorCode,
-                  rawMessage: err.errorMessage,
-                );
-              }
-
-              final file = res.result;
-              if (file is! t.UploadFile) {
-                throw TelegramAuthException(
-                  'Unexpected download response type: ${file.runtimeType}',
-                );
-              }
-              if (file.bytes.isEmpty) break;
-
-              partBuilder.add(file.bytes);
-              partOffset += file.bytes.length;
-              receivedBytes += file.bytes.length;
-              if (firstError == null) {
-                onProgress?.call(min(receivedBytes, total), total);
-              }
             }
-            parts[part] = partBuilder.toBytes();
+
+            if (firstRes.error != null) {
+              final err = firstRes.error!;
+              throw TelegramAuthException(
+                'Download failed at byte $start: ${err.errorMessage}',
+                code: err.errorCode,
+                rawMessage: err.errorMessage,
+              );
+            }
+
+            final firstFile = firstRes.result;
+            if (firstFile is! t.UploadFile) {
+              throw TelegramAuthException(
+                'Unexpected download response type: ${firstFile.runtimeType}',
+              );
+            }
+
+            final firstBytes = firstFile.bytes;
+            receivedBytes += firstBytes.length;
+            if (firstError == null && firstBytes.isNotEmpty) {
+              onProgress?.call(min(receivedBytes, total), total);
+            }
+
+            if (firstBytes.length >= expectedLen || firstBytes.isEmpty) {
+              parts[part] = firstBytes;
+            } else {
+              // Handle rare short responses by reading the remainder of this
+              // 1 MB slot with 4096-byte-aligned offsets inside the 1 MB window.
+              final partBuilder = BytesBuilder(copy: false)..add(firstBytes);
+              var partOffset = start + firstBytes.length;
+              while (partOffset < partEnd) {
+                await checkpoint?.call();
+                if (firstError != null) return;
+
+                final alignedOffset = (partOffset ~/ 4096) * 4096;
+                final skip = partOffset - alignedOffset;
+                final windowRemain = downloadPartSize - (alignedOffset % downloadPartSize);
+                final safeLimit = min(partSize, (windowRemain ~/ 4096) * 4096);
+                final requestLimit = safeLimit < 4096 ? 4096 : safeLimit;
+
+                final res = await _callWithRetry(
+                  (c) => c.upload.getFile(
+                    precise: true,
+                    cdnSupported: false,
+                    location: activeLocation,
+                    offset: alignedOffset,
+                    limit: requestLimit,
+                  ),
+                  onFloodWait: onFloodWait,
+                );
+
+                if (res.error != null) {
+                  final err = res.error!;
+                  throw TelegramAuthException(
+                    'Download failed at byte $alignedOffset: ${err.errorMessage}',
+                    code: err.errorCode,
+                    rawMessage: err.errorMessage,
+                  );
+                }
+
+                final file = res.result;
+                if (file is! t.UploadFile) {
+                  throw TelegramAuthException(
+                    'Unexpected download response type: ${file.runtimeType}',
+                  );
+                }
+                if (file.bytes.length <= skip) break;
+                final usableEnd = min(file.bytes.length, skip + (partEnd - partOffset));
+                final slice = skip == 0 && usableEnd == file.bytes.length
+                    ? file.bytes
+                    : Uint8List.sublistView(file.bytes, skip, usableEnd);
+                if (slice.isEmpty) break;
+
+                partBuilder.add(slice);
+                partOffset += slice.length;
+                receivedBytes += slice.length;
+                if (firstError == null) {
+                  onProgress?.call(min(receivedBytes, total), total);
+                }
+              }
+              parts[part] = partBuilder.toBytes();
+            }
+          } finally {
+            _releaseDownloadPartSlot();
           }
         } catch (error, stackTrace) {
           if (firstError == null) {
@@ -1354,6 +1609,9 @@ class TelegramService {
         'Message #$messageId does not contain a downloadable document.',
       );
     }
+    if (_documentCache.length >= 256) {
+      _documentCache.remove(_documentCache.keys.first);
+    }
     _documentCache[key] = doc;
     return doc;
   }
@@ -1366,8 +1624,12 @@ class TelegramService {
     required int messageId,
     required int blockIndex,
   }) async {
+    if (blockIndex < 0) return Uint8List(0);
     final offset = blockIndex * partSize;
     for (var attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        _documentCache.remove('${channel.id}:$messageId');
+      }
       final doc = await _resolveDocument(
         channel: channel,
         messageId: messageId,

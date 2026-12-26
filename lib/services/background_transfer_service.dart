@@ -28,36 +28,41 @@ class BackgroundTransferService {
   static bool _initialized = false;
   static bool _permissionAsked = false;
   static DateTime _lastUpdate = DateTime.fromMillisecondsSinceEpoch(0);
+  static DateTime _lastStartFailure = DateTime.fromMillisecondsSinceEpoch(0);
   static bool _active = false;
+  static Future<void> _opQueue = Future.value();
 
   static bool get _supported => Platform.isAndroid;
 
   static void init() {
     if (!_supported || _initialized) return;
-    _initialized = true;
-
-    FlutterForegroundTask.initCommunicationPort();
-    FlutterForegroundTask.init(
-      androidNotificationOptions: AndroidNotificationOptions(
-        channelId: 'ferrogram_transfers',
-        channelName: 'FerroGram Transfers',
-        channelDescription:
-            'Keeps large uploads and downloads running in the background.',
-        onlyAlertOnce: true,
-        priority: NotificationPriority.LOW,
-      ),
-      iosNotificationOptions: const IOSNotificationOptions(
-        showNotification: false,
-        playSound: false,
-      ),
-      foregroundTaskOptions: ForegroundTaskOptions(
-        eventAction: ForegroundTaskEventAction.nothing(),
-        autoRunOnBoot: false,
-        autoRunOnMyPackageReplaced: false,
-        allowWakeLock: true,
-        allowWifiLock: true,
-      ),
-    );
+    try {
+      FlutterForegroundTask.initCommunicationPort();
+      FlutterForegroundTask.init(
+        androidNotificationOptions: AndroidNotificationOptions(
+          channelId: 'ferrogram_transfers',
+          channelName: 'FerroGram Transfers',
+          channelDescription:
+              'Keeps large uploads and downloads running in the background.',
+          onlyAlertOnce: true,
+          priority: NotificationPriority.LOW,
+        ),
+        iosNotificationOptions: const IOSNotificationOptions(
+          showNotification: false,
+          playSound: false,
+        ),
+        foregroundTaskOptions: ForegroundTaskOptions(
+          eventAction: ForegroundTaskEventAction.nothing(),
+          autoRunOnBoot: false,
+          autoRunOnMyPackageReplaced: false,
+          allowWakeLock: true,
+          allowWifiLock: true,
+        ),
+      );
+      _initialized = true;
+    } catch (_) {
+      // Leave _initialized false so a future call can retry safely.
+    }
   }
 
   Future<void> sync({
@@ -65,12 +70,31 @@ class BackgroundTransferService {
     required String? title,
     required String? text,
     bool force = false,
+  }) {
+    if (!_supported) return Future.value();
+    final next = _opQueue.then((_) async {
+      await _syncInternal(
+        activeCount: activeCount,
+        title: title,
+        text: text,
+        force: force,
+      );
+    });
+    _opQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _syncInternal({
+    required int activeCount,
+    required String? title,
+    required String? text,
+    required bool force,
   }) async {
-    if (!_supported) return;
     init();
+    if (!_initialized) return;
 
     if (activeCount <= 0) {
-      await stop();
+      await _stopInternal();
       return;
     }
 
@@ -94,6 +118,10 @@ class BackgroundTransferService {
 
     final now = DateTime.now();
     if (!_active) {
+      if (!force &&
+          now.difference(_lastStartFailure) < const Duration(seconds: 10)) {
+        return;
+      }
       try {
         final running = await FlutterForegroundTask.isRunningService;
         if (!running) {
@@ -113,7 +141,7 @@ class BackgroundTransferService {
         _active = true;
         _lastUpdate = now;
       } catch (_) {
-        // Non-fatal: transfer still proceeds normally in foreground.
+        _lastStartFailure = now;
       }
       return;
     }
@@ -130,14 +158,20 @@ class BackgroundTransferService {
     } catch (_) {}
   }
 
-  Future<void> stop() async {
-    if (!_supported) return;
+  Future<void> stop() {
+    if (!_supported) return Future.value();
+    final next = _opQueue.then((_) => _stopInternal());
+    _opQueue = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _stopInternal() async {
     if (!_active) return;
-    _active = false;
     try {
       if (await FlutterForegroundTask.isRunningService) {
         await FlutterForegroundTask.stopService();
       }
+      _active = false;
     } catch (_) {}
   }
 }

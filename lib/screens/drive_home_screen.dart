@@ -6,6 +6,7 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -415,6 +416,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
     _shareSub?.cancel();
     _marqueeAutoScrollTimer?.cancel();
+    _marqueeSuppressTapTimer?.cancel();
     _itemsScrollCtrl.dispose();
     _searchCtrl.dispose();
     _searchFocusNode.dispose();
@@ -427,6 +429,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     String suggestedName,
     String targetFolderName,
   ) async {
+    if (!mounted) return DuplicateResolution.skip;
     final kind = existing.isFolder ? 'folder' : 'file';
     final result = await showDialog<DuplicateResolution>(
       context: context,
@@ -757,6 +760,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       targetDir = fallback.path;
     }
 
+    if (!mounted) return;
     if (_selectionMode) _clearSelection();
 
     final entries = [
@@ -872,26 +876,30 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(item.name),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _detailRow('Type', item.isFolder ? 'Folder' : (item.mimeType ?? 'File')),
-            if (item.isFile) ...[
-              _detailRow('Size', FormatUtils.formatBytes(item.size)),
-              _detailRow('Chunks', '${item.chunks.length}'),
-              _detailRow(
-                'Encryption',
-                item.encrypted ? 'AES-256-GCM' : 'None',
-              ),
-              _detailRow(
-                'Telegram Msg IDs',
-                item.chunks.map((c) => '#${c.messageId}').join(', '),
-              ),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _detailRow('Type', item.isFolder ? 'Folder' : (item.mimeType ?? 'File')),
+              if (item.isFile) ...[
+                _detailRow('Size', FormatUtils.formatBytes(item.size)),
+                _detailRow('Chunks', '${item.chunks.length}'),
+                _detailRow(
+                  'Encryption',
+                  item.encrypted ? 'AES-256-GCM' : 'None',
+                ),
+                _detailRow(
+                  'Telegram Msg IDs',
+                  item.chunks.length > 20
+                      ? '${item.chunks.take(20).map((c) => '#${c.messageId}').join(', ')} (+${item.chunks.length - 20} more)'
+                      : item.chunks.map((c) => '#${c.messageId}').join(', '),
+                ),
+              ],
+              _detailRow('Created', FormatUtils.formatDate(item.createdAt)),
+              _detailRow('Updated', FormatUtils.formatDate(item.updatedAt)),
             ],
-            _detailRow('Created', FormatUtils.formatDate(item.createdAt)),
-            _detailRow('Updated', FormatUtils.formatDate(item.updatedAt)),
-          ],
+          ),
         ),
         actions: [
           TextButton(
@@ -1040,7 +1048,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       ),
     );
 
-    if (confirmed == true) {
+    if (confirmed == true && mounted) {
+      _clearSelection();
       await controller.emptyTrash();
     }
   }
@@ -1231,14 +1240,34 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             (Platform.isLinux || Platform.isMacOS || Platform.isWindows) &&
             (ModalRoute.of(context)?.isCurrent ?? true),
         onDragEntered: (_) {
-          if (!_isDragging) setState(() => _isDragging = true);
+          if (!mounted || _isDragging) return;
+          if (WidgetsBinding.instance.schedulerPhase ==
+              SchedulerPhase.persistentCallbacks) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && !_isDragging) setState(() => _isDragging = true);
+            });
+          } else {
+            setState(() => _isDragging = true);
+          }
         },
         onDragExited: (_) {
-          if (_isDragging) setState(() => _isDragging = false);
+          if (!mounted || !_isDragging) return;
+          // DropTarget.didUpdateWidget can invoke onDragExited synchronously
+          // during build when `enable` flips to false (e.g., dialog opens).
+          if (WidgetsBinding.instance.schedulerPhase ==
+              SchedulerPhase.persistentCallbacks) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && _isDragging) setState(() => _isDragging = false);
+            });
+          } else {
+            setState(() => _isDragging = false);
+          }
         },
         onDragDone: (details) {
-          setState(() => _isDragging = false);
-          _handleDroppedItems(controller, details.files);
+          if (mounted && _isDragging) setState(() => _isDragging = false);
+          unawaited(
+            _handleDroppedItems(controller, details.files).catchError((Object _) {}),
+          );
         },
         child: Stack(
           children: [
@@ -2854,10 +2883,28 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
     if (!_marqueeActive ||
         currentLocal == null ||
+        controller.items.isEmpty ||
         containerBox == null ||
         !containerBox.hasSize ||
         !_itemsScrollCtrl.hasClients) {
       _stopMarqueeAutoScroll();
+      if (_marqueeActive && controller.items.isEmpty) {
+        _marqueePointerId = null;
+        _marqueeDownLocal = null;
+        _marqueeStartContent = null;
+        _marqueeCurrentLocal = null;
+        _marqueeAdditive = false;
+        _marqueeBaseSelection = <String>{};
+        _marqueeItemRects.clear();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _marqueeActive) {
+            setState(() {
+              _marqueeActive = false;
+              _marqueeRect = null;
+            });
+          }
+        });
+      }
       return;
     }
 
@@ -2988,7 +3035,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _marqueeRect = null;
       });
       // Prevent trailing onTap from opening a folder or toggling an item right after dragging.
-      Future.delayed(const Duration(milliseconds: 60), () {
+      _marqueeSuppressTapTimer?.cancel();
+      _marqueeSuppressTapTimer = Timer(const Duration(milliseconds: 60), () {
         _marqueeSuppressTap = false;
       });
     } else if (!hitItem && !additive && _selectionMode) {
@@ -2997,9 +3045,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
   }
 
+  Timer? _marqueeSuppressTapTimer;
+
   Widget _buildItemsView(DriveController controller) {
     final items = controller.items;
     _syncItemKeys(items);
+    final selectedItems = _selectedItems(controller);
     final isWide = MediaQuery.of(context).size.width >= 820;
     final view = controller.gridView
         ? GridView.builder(
@@ -3020,7 +3071,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             ),
             itemCount: items.length,
             itemBuilder: (context, index) =>
-                _buildTile(controller, items[index]),
+                _buildTile(controller, items[index], selectedItems),
           )
         : ListView.builder(
             controller: _itemsScrollCtrl,
@@ -3034,7 +3085,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             ),
             itemCount: items.length,
             itemBuilder: (context, index) =>
-                _buildTile(controller, items[index]),
+                _buildTile(controller, items[index], selectedItems),
           );
 
     final primary = Theme.of(context).colorScheme.primary;
@@ -3049,10 +3100,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           _handleMarqueePointerEnd(controller, e.pointer, e.localPosition),
       child: Stack(
         children: [
-          RefreshIndicator(
-            onRefresh: () => controller.syncFromTelegramIfNewer(manual: true),
-            child: view,
-          ),
+          view,
           if (_marqueeActive && _marqueeRect != null)
             Positioned.fromRect(
               rect: _marqueeRect!,
@@ -3303,7 +3351,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
   }
 
-  Widget _buildTile(DriveController controller, DriveItem item) {
+  Widget _buildTile(
+    DriveController controller,
+    DriveItem item,
+    List<DriveItem> selectedItems,
+  ) {
     final thumb = controller.getCachedThumbnail(item);
     if (thumb == null &&
         !controller.isThumbnailChecked(item) &&
@@ -3314,7 +3366,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       });
     }
     final isSelected = _selectedIds.contains(item.id);
-    final selectedItems = _selectedItems(controller);
     final inSelectionMode = selectedItems.isNotEmpty;
 
     return KeyedSubtree(

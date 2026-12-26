@@ -110,10 +110,58 @@ class DriveController extends ChangeNotifier {
   /// Fires at most every ~120 ms during active transfers so progress bars and
   /// speed readouts update smoothly without rebuilding the entire file grid.
   final ValueNotifier<int> transfersTick = ValueNotifier<int>(0);
+  bool _disposed = false;
+  int _sessionGeneration = 0;
+  int _reloadGeneration = 0;
+  bool _pdfrxInitialized = false;
+  final Map<String, Future<File>> _cacheInFlight = {};
   int _maxConcurrentTransfers = 4;
   int _runningTransfers = 0;
   final Queue<Completer<void>> _transferWaiters = Queue<Completer<void>>();
   Future<void>? _connectingFuture;
+
+  // Bound peak memory when encrypting/decrypting large multi-file batches.
+  static const int _maxConcurrentEncryptedChunks = 2;
+  int _activeEncryptedChunks = 0;
+  final Queue<Completer<void>> _encryptedChunkWaiters = Queue<Completer<void>>();
+  Future<void> _encryptionQueue = Future.value();
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  Future<void> _acquireEncryptedChunkSlot() async {
+    if (_activeEncryptedChunks < _maxConcurrentEncryptedChunks) {
+      _activeEncryptedChunks++;
+      return;
+    }
+    final waiter = Completer<void>();
+    _encryptedChunkWaiters.add(waiter);
+    await waiter.future;
+  }
+
+  void _releaseEncryptedChunkSlot() {
+    if (_encryptedChunkWaiters.isNotEmpty) {
+      _encryptedChunkWaiters.removeFirst().complete();
+      return;
+    }
+    if (_activeEncryptedChunks > 0) _activeEncryptedChunks--;
+  }
+
+  Future<T> _runSerializedEncryption<T>(Future<T> Function() task) {
+    final completer = Completer<T>();
+    final next = _encryptionQueue.then((_) async {
+      try {
+        completer.complete(await task());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    _encryptionQueue = next.catchError((Object _) {});
+    return completer.future;
+  }
 
   // Thumbnail cache (in-memory lookup + disk cache + max 2 concurrent fetches).
   final Map<String, File?> _thumbnailCache = {};
@@ -258,13 +306,13 @@ class DriveController extends ChangeNotifier {
     final s = _session;
     if (s == null || !s.isAuthorized) return;
     try {
-      final updated = await _telegram.connect(s);
-      _session = updated;
-      await _prefs.saveSession(updated);
+      await _ensureConnected();
+      if (_disposed) return;
       notifyListeners();
       // Auto-pull newer changes made on another device when opening the app.
       await syncFromTelegramIfNewer();
     } catch (e) {
+      if (_disposed) return;
       _statusMessage = 'Offline mode (tap sync to reconnect): $e';
       notifyListeners();
     }
@@ -276,7 +324,7 @@ class DriveController extends ChangeNotifier {
     Duration delay = const Duration(seconds: 2),
     bool isRetry = false,
   }) {
-    if (_session?.channel == null) return;
+    if (_disposed || _session?.channel == null) return;
     if (!isRetry) {
       _localMutationVersion++;
       _autoPushRetries = 0;
@@ -284,6 +332,7 @@ class DriveController extends ChangeNotifier {
     _pendingAutoPush = true;
     _autoPushTimer?.cancel();
     _autoPushTimer = Timer(delay, () {
+      if (_disposed) return;
       _pushIndexSilently();
     });
   }
@@ -309,26 +358,38 @@ class DriveController extends ChangeNotifier {
     if (session == null || channel == null) return;
 
     final targetVersion = _localMutationVersion;
+    final gen = _sessionGeneration;
     _syncing = true;
     _autoPushTimer?.cancel();
     if (manual) _error = null;
     notifyListeners();
 
     try {
+      var timedOut = false;
       await (() async {
         await _ensureConnected();
         final items = await _db.listAll();
+        if (timedOut || _disposed || gen != _sessionGeneration) return;
         final msgId = await _telegram.pushIndexSnapshot(
           channel: channel,
           items: items,
           passphrase: _encryptByDefault ? _passphrase : null,
           previousIndexMessageId: session.indexMessageId,
         );
-        final updated = _session!.copyWith(indexMessageId: msgId);
+        if (timedOut || _disposed || gen != _sessionGeneration) return;
+        final current = _session;
+        if (current == null || current.channel?.id != channel.id) return;
+        final updated = current.copyWith(indexMessageId: msgId);
         _session = updated;
         await _prefs.saveSession(updated);
       })()
-          .timeout(const Duration(seconds: 30));
+          .timeout(
+            const Duration(seconds: 30),
+            onTimeout: () {
+              timedOut = true;
+              throw TimeoutException('Auto-push timed out');
+            },
+          );
 
       _autoPushRetries = 0;
       if (_localMutationVersion == targetVersion) {
@@ -401,12 +462,15 @@ class DriveController extends ChangeNotifier {
     if (manual) _error = null;
     notifyListeners();
 
+    final gen = _sessionGeneration;
     try {
+      var timedOut = false;
       await (() async {
         await _ensureConnected();
         final latestId = await _telegram.findLatestIndexMessageId(
           channel: channel,
         );
+        if (timedOut || _disposed || gen != _sessionGeneration) return;
 
         if (latestId == null) {
           // If the remote index vanished (e.g., cleared manually in Telegram)
@@ -418,7 +482,10 @@ class DriveController extends ChangeNotifier {
               items: localItems,
               passphrase: _encryptByDefault ? _passphrase : null,
             );
-            final updated = _session!.copyWith(indexMessageId: msgId);
+            if (timedOut || _disposed || gen != _sessionGeneration) return;
+            final current = _session;
+            if (current == null || current.channel?.id != channel.id) return;
+            final updated = current.copyWith(indexMessageId: msgId);
             _session = updated;
             await _prefs.saveSession(updated);
             if (manual) {
@@ -448,11 +515,14 @@ class DriveController extends ChangeNotifier {
           passphrase: _passphrase,
           knownMessageId: latestId,
         );
+        if (timedOut || _disposed || gen != _sessionGeneration) return;
         if (snapshot != null) {
           // Guard against pulling an older snapshot if user edited locally mid-fetch.
           if (_pendingAutoPush) return;
           await _db.replaceAll(snapshot.items);
-          final updated = _session!.copyWith(indexMessageId: snapshot.messageId);
+          final current = _session;
+          if (current == null || current.channel?.id != channel.id) return;
+          final updated = current.copyWith(indexMessageId: snapshot.messageId);
           _session = updated;
           await _prefs.saveSession(updated);
           // Reset folder selection if the current folder no longer exists remotely.
@@ -465,7 +535,13 @@ class DriveController extends ChangeNotifier {
           _statusMessage = 'Synced latest changes from Telegram.';
         }
       })()
-          .timeout(const Duration(seconds: 30));
+          .timeout(
+            const Duration(seconds: 30),
+            onTimeout: () {
+              timedOut = true;
+              throw TimeoutException('Sync timed out');
+            },
+          );
     } on TimeoutException {
       debugPrint('[FerroGram] Sync timed out — resetting connection.');
       if (activeTransferCount == 0) {
@@ -724,12 +800,32 @@ class DriveController extends ChangeNotifier {
     await _telegram.disconnect();
   }
 
+  void _cancelAllActiveTransfers() {
+    for (final t in _transfers) {
+      if (t.isActive) {
+        t.control.cancel();
+        t.status = TransferStatus.cancelled;
+        t.detail = 'Cancelled';
+      }
+    }
+    while (_transferWaiters.isNotEmpty) {
+      final w = _transferWaiters.removeFirst();
+      if (!w.isCompleted) w.complete();
+    }
+    while (_encryptedChunkWaiters.isNotEmpty) {
+      final w = _encryptedChunkWaiters.removeFirst();
+      if (!w.isCompleted) w.complete();
+    }
+  }
+
   Future<void> logOut() async {
+    _sessionGeneration++;
     _busy = true;
     _autoPushTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _pendingAutoPush = false;
     _autoPushRetries = 0;
+    _cancelAllActiveTransfers();
     notifyListeners();
     try {
       await _telegram.logOut();
@@ -738,6 +834,7 @@ class DriveController extends ChangeNotifier {
       _thumbnailCache.clear();
       _thumbnailChecked.clear();
       _thumbnailQueue.clear();
+      _cacheInFlight.clear();
       _session = null;
       _pendingApiId = null;
       _pendingApiHash = null;
@@ -756,6 +853,7 @@ class DriveController extends ChangeNotifier {
   // -------------------- NAVIGATION & INDEX --------------------
 
   void _notifyTransferProgress() {
+    if (_disposed) return;
     final now = DateTime.now();
     final elapsedMs = now.difference(_lastProgressEmit).inMilliseconds;
     if (elapsedMs >= 120) {
@@ -767,10 +865,12 @@ class DriveController extends ChangeNotifier {
     if (_pendingProgressTick) return;
     _pendingProgressTick = true;
     _transferProgressThrottle?.cancel();
+    final waitMs = (120 - elapsedMs).clamp(0, 120);
     _transferProgressThrottle = Timer(
-      Duration(milliseconds: 120 - elapsedMs),
+      Duration(milliseconds: waitMs),
       () {
         _pendingProgressTick = false;
+        if (_disposed) return;
         _lastProgressEmit = DateTime.now();
         transfersTick.value++;
       },
@@ -782,25 +882,34 @@ class DriveController extends ChangeNotifier {
   bool isThumbnailChecked(DriveItem item) => _thumbnailChecked.contains(item.id);
 
   void _scheduleReloadItems({Duration delay = const Duration(milliseconds: 280)}) {
+    if (_disposed) return;
     _reloadDebounce?.cancel();
     _reloadDebounce = Timer(delay, () {
-      _reloadItems();
+      if (_disposed) return;
+      unawaited(_reloadItems().catchError((Object _) {}));
     });
   }
 
   Future<void> _reloadItems({bool refreshStats = true}) async {
+    if (_disposed) return;
+    final gen = ++_reloadGeneration;
+    final List<DriveItem> nextItems;
     if (_viewingTrash) {
-      _items = await _db.listTrashedTopLevel(query: _searchQuery);
+      nextItems = await _db.listTrashedTopLevel(query: _searchQuery);
     } else if (_searchQuery.trim().isNotEmpty) {
-      _items = await _db.search(_searchQuery);
+      nextItems = await _db.search(_searchQuery);
     } else {
-      _items = await _db.listChildren(_currentFolderId);
+      nextItems = await _db.listChildren(_currentFolderId);
     }
+    if (_disposed || gen != _reloadGeneration) return;
+    _items = nextItems;
     if (refreshStats) {
       final activeFiles = await _db.listActiveFilesForStats();
+      final nextTrashCount = await _db.trashCount();
+      if (_disposed || gen != _reloadGeneration) return;
       _storageBreakdown = StorageBreakdown.fromFiles(activeFiles);
       _totalBytes = _storageBreakdown.totalBytes;
-      _trashCount = await _db.trashCount();
+      _trashCount = nextTrashCount;
     }
     notifyListeners();
   }
@@ -838,6 +947,9 @@ class DriveController extends ChangeNotifier {
   Future<void> navigateToBreadcrumb(int index) async {
     if (_viewingTrash) {
       await openTrash();
+      return;
+    }
+    if (_breadcrumbs.isEmpty || index < 0 || index >= _breadcrumbs.length) {
       return;
     }
     _searchDebounce?.cancel();
@@ -1426,10 +1538,10 @@ class DriveController extends ChangeNotifier {
       await _ensureConnected();
 
       final chunks = <FileChunk>[];
-      final totalChunks = max(
-        1,
-        (fileSize / TelegramService.defaultChunkSize).ceil(),
-      );
+      final chunkSize = shouldEncrypt
+          ? TelegramService.encryptedChunkSize
+          : TelegramService.defaultChunkSize;
+      final totalChunks = max(1, (fileSize / chunkSize).ceil());
       final raf = await file.open(mode: FileMode.read);
       int uploadedRawTotal = 0;
 
@@ -1438,53 +1550,116 @@ class DriveController extends ChangeNotifier {
           await task.control.checkpoint();
 
           final remaining = fileSize - uploadedRawTotal;
-          final rawLength = min(TelegramService.defaultChunkSize, remaining);
-          final rawBytes = rawLength == 0
-              ? Uint8List(0)
-              : await raf.read(rawLength);
-
-          var payload = rawBytes;
-          if (shouldEncrypt) {
-            task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
-            _notifyTransferProgress();
-            payload = await _crypto.encrypt(rawBytes, _passphrase!);
-          }
-
-          await task.control.checkpoint();
-
+          final rawLength = min(chunkSize, remaining);
           final tgFileName = totalChunks == 1
               ? (shouldEncrypt ? '$effectiveName.fgem' : effectiveName)
               : '$effectiveName.part${(i + 1).toString().padLeft(3, '0')}${shouldEncrypt ? '.fgem' : ''}';
 
-          task.detail = totalChunks == 1
-              ? 'Uploading…'
-              : 'Uploading chunk ${i + 1}/$totalChunks…';
-          _notifyTransferProgress();
+          final caption = 'FerroGram: $effectiveName'
+              '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
+              '${shouldEncrypt ? ' [AES-256-GCM]' : ''}';
 
-          final uploaded = await _telegram.uploadBytesToChannel(
-            channel: channel,
-            data: payload,
-            fileName: tgFileName,
-            mimeType: shouldEncrypt ? 'application/octet-stream' : mimeType,
-            caption: 'FerroGram: $effectiveName'
-                '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
-                '${shouldEncrypt ? ' [AES-256-GCM]' : ''}',
-            onProgress: (sent, total) {
-              if (task.control.isCancelled) return;
-              final chunkProgress = total == 0
-                  ? rawLength
-                  : (rawLength * sent / total).round();
-              task.updateProgress(uploadedRawTotal + chunkProgress);
-              _syncBackgroundService();
+          void handleChunkProgress(int sent, int total) {
+            if (task.control.isCancelled) return;
+            final chunkProgress =
+                total == 0 ? rawLength : (rawLength * sent / total).round();
+            task.updateProgress(uploadedRawTotal + chunkProgress);
+            _syncBackgroundService();
+            _notifyTransferProgress();
+          }
+
+          void handleFloodWait(int seconds) {
+            if (task.control.isCancelled) return;
+            task.detail = 'Rate limited — waiting ${seconds}s…';
+            _notifyTransferProgress();
+          }
+
+          final TelegramUploadedChunk uploaded;
+          if (!shouldEncrypt && rawLength > TelegramService.bigFileThreshold) {
+            // Stream large unencrypted chunks directly from disk in 512 KB slices
+            // so peak RAM stays flat (~3 MB) even for dozens of 100+ MB files.
+            task.detail = totalChunks == 1
+                ? 'Uploading…'
+                : 'Uploading chunk ${i + 1}/$totalChunks…';
+            _notifyTransferProgress();
+
+            uploaded = await _telegram.uploadFileSliceToChannel(
+              channel: channel,
+              raf: raf,
+              offset: uploadedRawTotal,
+              length: rawLength,
+              fileName: tgFileName,
+              mimeType: mimeType,
+              caption: caption,
+              onProgress: handleChunkProgress,
+              onFloodWait: handleFloodWait,
+              checkpoint: task.control.checkpoint,
+            );
+          } else if (shouldEncrypt) {
+            final passphrase = _passphrase;
+            if (passphrase == null || passphrase.isEmpty) {
+              throw TelegramAuthException(
+                'Encryption passphrase was cleared. Set it in Settings before uploading encrypted files.',
+              );
+            }
+            // Wait for resume BEFORE acquiring memory slot so paused uploads
+            // never block other encrypted transfers.
+            await task.control.checkpoint();
+            await _acquireEncryptedChunkSlot();
+            try {
+              await task.control.checkpoint();
+              await raf.setPosition(uploadedRawTotal);
+              Uint8List? rawBytes = rawLength == 0
+                  ? Uint8List(0)
+                  : await raf.read(rawLength);
+
+              task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
               _notifyTransferProgress();
-            },
-            onFloodWait: (seconds) {
-              if (task.control.isCancelled) return;
-              task.detail = 'Rate limited — waiting ${seconds}s…';
+              final toEncrypt = rawBytes;
+              rawBytes = null;
+              final payload = await _runSerializedEncryption(
+                () => _crypto.encrypt(toEncrypt, passphrase),
+              );
+
+              await task.control.checkpoint();
+              task.detail = totalChunks == 1
+                  ? 'Uploading…'
+                  : 'Uploading chunk ${i + 1}/$totalChunks…';
               _notifyTransferProgress();
-            },
-            checkpoint: task.control.checkpoint,
-          );
+
+              uploaded = await _telegram.uploadBytesToChannel(
+                channel: channel,
+                data: payload,
+                fileName: tgFileName,
+                mimeType: 'application/octet-stream',
+                caption: caption,
+                onProgress: handleChunkProgress,
+                onFloodWait: handleFloodWait,
+                checkpoint: task.control.checkpoint,
+              );
+            } finally {
+              _releaseEncryptedChunkSlot();
+            }
+          } else {
+            await raf.setPosition(uploadedRawTotal);
+            final rawBytes =
+                rawLength == 0 ? Uint8List(0) : await raf.read(rawLength);
+            task.detail = totalChunks == 1
+                ? 'Uploading…'
+                : 'Uploading chunk ${i + 1}/$totalChunks…';
+            _notifyTransferProgress();
+
+            uploaded = await _telegram.uploadBytesToChannel(
+              channel: channel,
+              data: rawBytes,
+              fileName: tgFileName,
+              mimeType: mimeType,
+              caption: caption,
+              onProgress: handleChunkProgress,
+              onFloodWait: handleFloodWait,
+              checkpoint: task.control.checkpoint,
+            );
+          }
 
           uploadedMessageIds.add(uploaded.messageId);
           await task.control.checkpoint();
@@ -1693,19 +1868,16 @@ class DriveController extends ChangeNotifier {
       await _ensureConnected();
 
       final chunks = <FileChunk>[];
-      final totalChunks = max(
-        1,
-        (fileSize / TelegramService.defaultChunkSize).ceil(),
-      );
+      final chunkSize = wantsEncrypt
+          ? TelegramService.encryptedChunkSize
+          : TelegramService.defaultChunkSize;
+      final totalChunks = max(1, (fileSize / chunkSize).ceil());
       var uploadedRawTotal = 0;
 
       for (var i = 0; i < totalChunks; i++) {
         await task.control.checkpoint();
 
-        final end = min(
-          uploadedRawTotal + TelegramService.defaultChunkSize,
-          fileSize,
-        );
+        final end = min(uploadedRawTotal + chunkSize, fileSize);
         final rawSlice = fileSize == 0
             ? Uint8List(0)
             : Uint8List.sublistView(bytes, uploadedRawTotal, end);
@@ -1713,9 +1885,18 @@ class DriveController extends ChangeNotifier {
 
         var payload = rawSlice;
         if (wantsEncrypt) {
+          final passphrase = _passphrase;
+          if (passphrase == null || passphrase.isEmpty) {
+            throw TelegramAuthException(
+              'Encryption passphrase was cleared. Set it in Settings before saving encrypted files.',
+            );
+          }
           task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
           notifyListeners();
-          payload = await _crypto.encrypt(rawSlice, _passphrase!);
+          final sliceCopy = Uint8List.fromList(rawSlice);
+          payload = await _runSerializedEncryption(
+            () => _crypto.encrypt(sliceCopy, passphrase),
+          );
         }
 
         await task.control.checkpoint();
@@ -2128,9 +2309,22 @@ class DriveController extends ChangeNotifier {
           await task.control.checkpoint();
 
           if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+            final passphrase = _passphrase;
+            if (passphrase == null || passphrase.isEmpty) {
+              throw TelegramAuthException(
+                'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.',
+              );
+            }
             task.detail = 'Decrypting chunk ${i + 1}/${ordered.length}…';
             notifyListeners();
-            bytes = await _crypto.decrypt(bytes, _passphrase!);
+            await _acquireEncryptedChunkSlot();
+            try {
+              bytes = await _runSerializedEncryption(
+                () => _crypto.decrypt(bytes, passphrase),
+              );
+            } finally {
+              _releaseEncryptedChunkSlot();
+            }
           }
 
           await task.control.checkpoint();
@@ -2303,6 +2497,37 @@ class DriveController extends ChangeNotifier {
       }
     }
 
+    // Deduplicate concurrent downloads of the same item so two callers never
+    // race on the same `.part` file.
+    final existingFuture = _cacheInFlight[item.id];
+    if (existingFuture != null) {
+      return existingFuture;
+    }
+
+    final future = _downloadItemToCacheInternal(
+      item: item,
+      channel: channel,
+      targetFile: targetFile,
+      control: control,
+      onProgress: onProgress,
+    );
+    _cacheInFlight[item.id] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_cacheInFlight[item.id], future)) {
+        _cacheInFlight.remove(item.id);
+      }
+    }
+  }
+
+  Future<File> _downloadItemToCacheInternal({
+    required DriveItem item,
+    required StorageChannel channel,
+    required File targetFile,
+    TransferControl? control,
+    void Function(int received, int total, String stage)? onProgress,
+  }) async {
     await _ensureConnected();
 
     final partFile = File('${targetFile.path}.part');
@@ -2350,8 +2575,21 @@ class DriveController extends ChangeNotifier {
         await control?.checkpoint();
 
         if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+          final passphrase = _passphrase;
+          if (passphrase == null || passphrase.isEmpty) {
+            throw TelegramAuthException(
+              'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.',
+            );
+          }
           onProgress?.call(totalReceived, item.size, 'Decrypting…');
-          bytes = await _crypto.decrypt(bytes, _passphrase!);
+          await _acquireEncryptedChunkSlot();
+          try {
+            bytes = await _runSerializedEncryption(
+              () => _crypto.decrypt(bytes, passphrase),
+            );
+          } finally {
+            _releaseEncryptedChunkSlot();
+          }
         }
 
         await control?.checkpoint();
@@ -2441,11 +2679,16 @@ class DriveController extends ChangeNotifier {
   ) async {
     PdfDocument? doc;
     try {
+      if (!_pdfrxInitialized) {
+        await pdfrxFlutterInitialize();
+        _pdfrxInitialized = true;
+      }
       doc = await PdfDocument.openFile(pdfFile.path);
       if (doc.pages.isEmpty) return null;
       final page = doc.pages.first;
       const targetWidth = 360.0;
-      final aspect = page.width > 0 ? (page.height / page.width) : 1.414;
+      final rawAspect = page.width > 0 ? (page.height / page.width) : 1.414;
+      final aspect = (rawAspect.isFinite && rawAspect > 0) ? rawAspect : 1.414;
       final targetHeight = (targetWidth * aspect).clamp(120.0, 720.0);
 
       final rendered = await page.render(
@@ -2462,7 +2705,10 @@ class DriveController extends ChangeNotifier {
           if (byteData == null) return null;
           await outputPng.parent.create(recursive: true);
           await outputPng.writeAsBytes(
-            byteData.buffer.asUint8List(),
+            byteData.buffer.asUint8List(
+              byteData.offsetInBytes,
+              byteData.lengthInBytes,
+            ),
             flush: true,
           );
           return outputPng;
@@ -2528,8 +2774,9 @@ class DriveController extends ChangeNotifier {
       }
 
       final channel = _session?.channel;
-      if (channel == null || !_telegram.isConnected) {
-        // Allow retrying later once connected.
+      final gen = _sessionGeneration;
+      if (channel == null || !_telegram.isConnected || activeTransferCount > 0) {
+        // Allow retrying later once connected / idle (never compete with uploads).
         _thumbnailChecked.remove(item.id);
         return;
       }
@@ -2545,6 +2792,7 @@ class DriveController extends ChangeNotifier {
           cachedPdf,
           pdfThumbFile,
         );
+        if (_disposed || gen != _sessionGeneration) return;
         _thumbnailCache[item.id] = rendered;
         if (rendered != null) notifyListeners();
       } else if (cat == StorageCategory.images) {
@@ -2553,6 +2801,7 @@ class DriveController extends ChangeNotifier {
           return;
         }
         final cached = await downloadItemToCache(item);
+        if (_disposed || gen != _sessionGeneration) return;
         _thumbnailCache[item.id] = cached;
         notifyListeners();
       } else if (cat == StorageCategory.videos && !item.encrypted) {
@@ -2566,6 +2815,7 @@ class DriveController extends ChangeNotifier {
         }
         await thumbDir.create(recursive: true);
         await thumbFile.writeAsBytes(bytes, flush: true);
+        if (_disposed || gen != _sessionGeneration) return;
         _thumbnailCache[item.id] = thumbFile;
         notifyListeners();
       } else {
@@ -2599,6 +2849,7 @@ class DriveController extends ChangeNotifier {
     _error = null;
     notifyListeners();
 
+    final gen = _sessionGeneration;
     try {
       await _ensureConnected();
       final items = await _db.listAll();
@@ -2608,7 +2859,10 @@ class DriveController extends ChangeNotifier {
         passphrase: _encryptByDefault ? _passphrase : null,
         previousIndexMessageId: session.indexMessageId,
       );
-      final updated = _session!.copyWith(indexMessageId: msgId);
+      if (_disposed || gen != _sessionGeneration) return;
+      final current = _session;
+      if (current == null || current.channel?.id != channel.id) return;
+      final updated = current.copyWith(indexMessageId: msgId);
       _session = updated;
       await _prefs.saveSession(updated);
       _autoPushRetries = 0;
@@ -2647,19 +2901,23 @@ class DriveController extends ChangeNotifier {
     _error = null;
     notifyListeners();
 
+    final gen = _sessionGeneration;
     try {
       await _ensureConnected();
       final snapshot = await _telegram.pullLatestIndexSnapshot(
         channel: channel,
         passphrase: _passphrase,
       );
+      if (_disposed || gen != _sessionGeneration) return;
       if (snapshot == null) {
         _statusMessage = 'No pinned FerroGram index found in "${channel.title}".';
       } else {
         _pendingAutoPush = false;
         _autoPushRetries = 0;
         await _db.replaceAll(snapshot.items);
-        final updated = _session!.copyWith(indexMessageId: snapshot.messageId);
+        final current = _session;
+        if (current == null || current.channel?.id != channel.id) return;
+        final updated = current.copyWith(indexMessageId: snapshot.messageId);
         _session = updated;
         await _prefs.saveSession(updated);
         _currentFolderId = null;
@@ -2679,16 +2937,18 @@ class DriveController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _autoPushTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _searchDebounce?.cancel();
     _reloadDebounce?.cancel();
     _transferProgressThrottle?.cancel();
+    _cancelAllActiveTransfers();
     transfersTick.dispose();
-    _streamServer.dispose();
-    _background.stop();
-    _telegram.disconnect();
-    _db.close();
+    unawaited(_streamServer.dispose().catchError((Object _) {}));
+    unawaited(_background.stop().catchError((Object _) {}));
+    unawaited(_telegram.disconnect().catchError((Object _) {}));
+    unawaited(_db.close().catchError((Object _) {}));
     super.dispose();
   }
 }

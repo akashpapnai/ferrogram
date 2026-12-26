@@ -14,6 +14,7 @@ class DatabaseService {
   static const String _table = 'drive_items';
 
   Database? _db;
+  Future<Database>? _openFuture;
   static bool _ffiInitialized = false;
 
   static void ensureInitializedForPlatform() {
@@ -27,14 +28,30 @@ class DatabaseService {
 
   Future<Database> _database() async {
     final existing = _db;
-    if (existing != null) return existing;
+    if (existing != null && existing.isOpen) return existing;
+    final inFlight = _openFuture;
+    if (inFlight != null) return inFlight;
 
+    final future = _openDatabaseInternal();
+    _openFuture = future;
+    try {
+      final db = await future;
+      _db = db;
+      return db;
+    } finally {
+      if (identical(_openFuture, future)) {
+        _openFuture = null;
+      }
+    }
+  }
+
+  Future<Database> _openDatabaseInternal() async {
     ensureInitializedForPlatform();
     final dir = await getApplicationSupportDirectory();
     await dir.create(recursive: true);
     final dbPath = p.join(dir.path, _dbFileName);
 
-    final db = await openDatabase(
+    return openDatabase(
       dbPath,
       version: _schemaVersion,
       onCreate: (db, version) async {
@@ -75,12 +92,11 @@ class DatabaseService {
         }
       },
     );
-    _db = db;
-    return db;
   }
 
   /// Opens an in-memory database (useful for unit tests).
   Future<void> openInMemory() async {
+    await close();
     ensureInitializedForPlatform();
     _db = await databaseFactory.openDatabase(
       inMemoryDatabasePath,
@@ -127,10 +143,16 @@ class DatabaseService {
 
   Future<List<DriveItem>> search(String query) async {
     final db = await _database();
+    final escaped = query
+        .trim()
+        .toLowerCase()
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
     final rows = await db.query(
       _table,
-      where: 'deleted_at IS NULL AND LOWER(name) LIKE ?',
-      whereArgs: ['%${query.trim().toLowerCase()}%'],
+      where: r"deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
+      whereArgs: ['%$escaped%'],
       orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
     );
     return rows.map(DriveItem.fromDbMap).toList();
@@ -177,7 +199,8 @@ class DatabaseService {
           OR parent_id NOT IN (SELECT id FROM $_table WHERE deleted_at IS NOT NULL)
         )
     ''');
-    return (result.first['cnt'] as int?) ?? 0;
+    if (result.isEmpty) return 0;
+    return (result.first['cnt'] as num?)?.toInt() ?? 0;
   }
 
   Future<List<DriveItem>> listAll() async {
@@ -336,14 +359,17 @@ class DatabaseService {
     if (root == null) return const [];
 
     final collected = <DriveItem>[];
-    void visit(DriveItem node) {
+    final visited = <String>{};
+    final stack = <DriveItem>[root];
+    while (stack.isNotEmpty) {
+      final node = stack.removeLast();
+      if (!visited.add(node.id)) continue;
       collected.add(node);
-      for (final child in byParent[node.id] ?? const <DriveItem>[]) {
-        visit(child);
+      final children = byParent[node.id];
+      if (children != null) {
+        stack.addAll(children);
       }
     }
-
-    visit(root);
     return collected;
   }
 
@@ -405,11 +431,14 @@ class DatabaseService {
     final result = await db.rawQuery(
       "SELECT COALESCE(SUM(size), 0) AS total FROM $_table WHERE type = 'file' AND deleted_at IS NULL",
     );
-    return (result.first['total'] as int?) ?? 0;
+    if (result.isEmpty) return 0;
+    return (result.first['total'] as num?)?.toInt() ?? 0;
   }
 
   Future<void> close() async {
-    await _db?.close();
+    final existing = _db;
     _db = null;
+    _openFuture = null;
+    await existing?.close();
   }
 }

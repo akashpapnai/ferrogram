@@ -73,15 +73,27 @@ class _FerroTextInputDialogState extends State<_FerroTextInputDialog> {
           hintText: widget.hintText,
           suffixText: widget.suffixText,
         ),
-        onSubmitted: (v) => Navigator.pop(context, v),
+        onSubmitted: (v) {
+          if (ModalRoute.of(context)?.isCurrent == true) {
+            Navigator.pop(context, v);
+          }
+        },
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context),
+          onPressed: () {
+            if (ModalRoute.of(context)?.isCurrent == true) {
+              Navigator.pop(context);
+            }
+          },
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.pop(context, _ctrl.text),
+          onPressed: () {
+            if (ModalRoute.of(context)?.isCurrent == true) {
+              Navigator.pop(context, _ctrl.text);
+            }
+          },
           child: Text(widget.confirmLabel),
         ),
       ],

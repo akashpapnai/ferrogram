@@ -151,7 +151,7 @@ Future<void> showDriveItemContextMenu({
           ],
   );
 
-  if (selected != null) {
+  if (selected != null && context.mounted) {
     onAction(selected);
   }
 }
@@ -272,9 +272,10 @@ class _DriveItemTileState extends State<DriveItemTile> {
               )
             : null,
         onPressed: () {
-          final box = btnContext.findRenderObject() as RenderBox;
-          final origin = box.localToGlobal(
-            Offset(box.size.width * 0.4, box.size.height * 0.85),
+          final obj = btnContext.findRenderObject();
+          if (obj is! RenderBox || !obj.hasSize || !obj.attached) return;
+          final origin = obj.localToGlobal(
+            Offset(obj.size.width * 0.4, obj.size.height * 0.85),
           );
           showDriveItemContextMenu(
             context: context,

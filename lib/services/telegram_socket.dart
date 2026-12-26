@@ -22,8 +22,11 @@ class TelegramIoSocket extends tg.SocketAbstraction {
         }
       },
       onError: (Object error, StackTrace stackTrace) {
+        // Close the broadcast stream cleanly instead of forwarding socket
+        // errors into tg's listener (which attaches no onError handler and
+        // would otherwise throw an uncaught async exception).
         if (!_controller.isClosed) {
-          _controller.addError(error, stackTrace);
+          unawaited(_controller.close());
         }
         _notifyDisconnected();
       },
@@ -34,6 +37,13 @@ class TelegramIoSocket extends tg.SocketAbstraction {
         _notifyDisconnected();
       },
       cancelOnError: false,
+    );
+    // Asynchronous write failures (e.g. broken pipe / reset by peer) surface
+    // on Socket.done rather than throwing synchronously from Socket.add().
+    unawaited(
+      _socket.done.catchError((Object _) {
+        _notifyDisconnected();
+      }),
     );
   }
 
@@ -47,6 +57,14 @@ class TelegramIoSocket extends tg.SocketAbstraction {
   void _notifyDisconnected() {
     if (_notified || _closed) return;
     _notified = true;
+    _closed = true;
+    try {
+      _socket.destroy();
+    } catch (_) {}
+    unawaited(_subscription.cancel().catchError((Object _) {}));
+    if (!_controller.isClosed) {
+      unawaited(_controller.close());
+    }
     onDisconnected?.call();
   }
 

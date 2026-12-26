@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -115,9 +116,13 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   @override
   void initState() {
     super.initState();
-    _currentIndex = widget.initialIndex.clamp(0, widget.items.length - 1);
+    _currentIndex = widget.items.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.items.length - 1);
     _zoomCtrl.addListener(_onZoomChanged);
-    _loadCurrentItem();
+    if (widget.items.isNotEmpty) {
+      _loadCurrentItem();
+    }
   }
 
   void _onZoomChanged() {
@@ -134,8 +139,15 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     _control.cancel();
     _control = TransferControl();
     _videoCtrl?.removeListener(_onVideoTick);
-    _videoCtrl?.dispose();
+    final prevVideo = _videoCtrl;
     _videoCtrl = null;
+    if (prevVideo != null) {
+      unawaited(prevVideo.dispose().catchError((Object _) {}));
+    }
+    _lastVideoPlaying = false;
+    _lastVideoBuffering = false;
+    _lastVideoMuted = false;
+    _lastVideoInitialized = false;
     _zoomCtrl.value = Matrix4.identity();
 
     setState(() {
@@ -188,17 +200,28 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
         if (_supportsInlineVideo) {
           final vp = VideoPlayerController.networkUrl(uri);
-          await vp.initialize();
-          if (!mounted || token != _loadToken) {
-            await vp.dispose();
-            return;
+          try {
+            await vp.initialize();
+            if (!mounted || token != _loadToken) {
+              await vp.dispose();
+              return;
+            }
+            vp.addListener(_onVideoTick);
+            await vp.play();
+            if (!mounted || token != _loadToken) {
+              vp.removeListener(_onVideoTick);
+              await vp.dispose();
+              return;
+            }
+            setState(() {
+              _videoCtrl = vp;
+              _loading = false;
+            });
+          } catch (_) {
+            vp.removeListener(_onVideoTick);
+            await vp.dispose().catchError((Object _) {});
+            rethrow;
           }
-          vp.addListener(_onVideoTick);
-          await vp.play();
-          setState(() {
-            _videoCtrl = vp;
-            _loading = false;
-          });
         } else {
           setState(() => _loading = false);
         }
@@ -234,22 +257,38 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       } else if (_isVideo && _supportsInlineVideo) {
         setState(() => _stage = 'Opening video…');
         final vp = VideoPlayerController.file(file);
-        await vp.initialize();
-        if (!mounted || token != _loadToken) {
-          await vp.dispose();
-          return;
+        try {
+          await vp.initialize();
+          if (!mounted || token != _loadToken) {
+            await vp.dispose();
+            return;
+          }
+          vp.addListener(_onVideoTick);
+          await vp.play();
+          if (!mounted || token != _loadToken) {
+            vp.removeListener(_onVideoTick);
+            await vp.dispose();
+            return;
+          }
+          setState(() {
+            _videoCtrl = vp;
+            _loading = false;
+          });
+        } catch (_) {
+          vp.removeListener(_onVideoTick);
+          await vp.dispose().catchError((Object _) {});
+          rethrow;
         }
-        vp.addListener(_onVideoTick);
-        await vp.play();
-        setState(() {
-          _videoCtrl = vp;
-          _loading = false;
-        });
       } else {
         setState(() => _loading = false);
       }
     } on TransferCancelledException {
-      // User switched items or exited viewer while downloading.
+      if (mounted && token == _loadToken) {
+        setState(() {
+          _loading = false;
+          _error = 'Preview cancelled.';
+        });
+      }
     } on SpreadsheetTooLargeException catch (e) {
       if (!mounted || token != _loadToken) return;
       setState(() {
@@ -353,7 +392,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             _hasPrev) {
           _goToIndex(_currentIndex - 1);
         } else if (event.logicalKey == LogicalKeyboardKey.escape) {
-          Navigator.pop(context);
+          Navigator.of(context).maybePop();
         }
       },
       child: Scaffold(
@@ -626,6 +665,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 _previewThumb!,
                 fit: BoxFit.contain,
                 gaplessPlayback: true,
+                cacheWidth: 1080,
+                errorBuilder: (_, _, _) => const Center(
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
               ),
             ),
             Positioned(
@@ -764,11 +807,24 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (_isSpreadsheet) {
-      return SpreadsheetPreview(workbook: _workbook!);
+      final workbook = _workbook;
+      if (workbook == null) {
+        return const Center(
+          child: Text('No spreadsheet loaded.',
+              style: TextStyle(color: Colors.white70)),
+        );
+      }
+      return SpreadsheetPreview(workbook: workbook);
     }
 
     if (_isPdf) {
-      final file = _cachedFile!;
+      final file = _cachedFile;
+      if (file == null) {
+        return const Center(
+          child: Text('No PDF loaded.',
+              style: TextStyle(color: Colors.white70)),
+        );
+      }
       return Stack(
         children: [
           PdfViewer.file(
@@ -826,7 +882,13 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (!_isVideo) {
-      final file = _cachedFile!;
+      final file = _cachedFile;
+      if (file == null) {
+        return const Center(
+          child: Text('No image loaded.',
+              style: TextStyle(color: Colors.white70)),
+        );
+      }
       return GestureDetector(
         onTap: () => setState(() => _showControls = !_showControls),
         onDoubleTap: _toggleZoom,
@@ -840,6 +902,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               file,
               fit: BoxFit.contain,
               gaplessPlayback: true,
+              cacheWidth: 2560,
               errorBuilder: (_, error, _) => Text(
                 'Failed to render image: $error',
                 style: const TextStyle(color: Colors.redAccent),
@@ -920,7 +983,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         children: [
           Center(
             child: AspectRatio(
-              aspectRatio: value.aspectRatio > 0 ? value.aspectRatio : 16 / 9,
+              aspectRatio: (value.aspectRatio.isFinite && value.aspectRatio > 0)
+                  ? value.aspectRatio
+                  : 16 / 9,
               child: VideoPlayer(vp),
             ),
           ),

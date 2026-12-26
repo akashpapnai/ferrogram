@@ -60,6 +60,7 @@ class MediaStreamServer {
   final int? maxOpenRangeBytes;
 
   HttpServer? _server;
+  bool _disposed = false;
   final Map<String, DriveItem> _items = {};
   final LinkedHashMap<String, Uint8List> _blockCache =
       LinkedHashMap<String, Uint8List>();
@@ -79,18 +80,32 @@ class MediaStreamServer {
   /// Registers [item], starts non-blocking head/tail prewarming, and returns a
   /// loopback URL the video player can stream from.
   Future<Uri> registerAndGetStreamUri(DriveItem item) async {
+    if (_disposed) {
+      throw StateError('MediaStreamServer has been disposed.');
+    }
+    if (item.encrypted) {
+      throw UnsupportedError('Encrypted media cannot be streamed directly.');
+    }
     await _ensureStarted();
+    final server = _server;
+    if (_disposed || server == null) {
+      throw StateError('MediaStreamServer has been disposed.');
+    }
     _items[item.id] = item;
     _lastStreamActivity = DateTime.now();
     _prewarmItem(item);
-    final port = _server!.port;
     final encodedName = Uri.encodeComponent(item.name);
-    return Uri.parse('http://127.0.0.1:$port/stream/${item.id}/$encodedName');
+    return Uri.parse(
+        'http://127.0.0.1:${server.port}/stream/${item.id}/$encodedName');
   }
 
   Future<void> _ensureStarted() async {
-    if (_server != null) return;
+    if (_server != null || _disposed) return;
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    if (_disposed) {
+      await server.close(force: true);
+      return;
+    }
     _server = server;
     server.listen(_handleRequest, onError: (_) {});
   }
@@ -114,6 +129,7 @@ class MediaStreamServer {
     final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
     unawaited(
       _ensureConnected().then((_) {
+        if (_disposed) return;
         final first = ordered.first;
         final firstBlockCount = min(
           _prewarmHeadBlocks,
@@ -172,7 +188,8 @@ class MediaStreamServer {
           : totalSize - 1;
       var isPartial = false;
 
-      if (rangeHeader != null && rangeHeader.startsWith('bytes=')) {
+      if (rangeHeader != null &&
+          rangeHeader.toLowerCase().startsWith('bytes=')) {
         isPartial = true;
         final spec = rangeHeader.substring('bytes='.length).split(',').first.trim();
         final parts = spec.split('-');
@@ -225,6 +242,9 @@ class MediaStreamServer {
       countedActive = true;
       _lastStreamActivity = DateTime.now();
 
+      // Connect before committing response headers so failures can return 503.
+      await _ensureConnected();
+
       // Deliver each block immediately as it completes with socket backpressure.
       request.response.bufferOutput = false;
       headersSent = true;
@@ -236,8 +256,6 @@ class MediaStreamServer {
           onError: (_) => clientClosed = true,
         ),
       );
-
-      await _ensureConnected();
 
       // Build ordered block slices across FerroGram's ordered chunks.
       final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
@@ -302,39 +320,36 @@ class MediaStreamServer {
 
         fillWindow();
 
-        while (pending.isNotEmpty) {
-          if (clientClosed) {
-            drainPending();
-            break;
+        try {
+          while (pending.isNotEmpty) {
+            if (clientClosed || _disposed) {
+              break;
+            }
+
+            final slice = slices[nextToWrite++];
+            final blockBytes = await pending.removeFirst();
+            _lastStreamActivity = DateTime.now();
+
+            if (clientClosed || _disposed || blockBytes.isEmpty) {
+              break;
+            }
+
+            final clampedEnd = min(blockBytes.length, slice.sliceEnd);
+            if (clampedEnd > slice.sliceStart) {
+              request.response.add(
+                Uint8List.sublistView(blockBytes, slice.sliceStart, clampedEnd),
+              );
+              // Flush gives immediate delivery to the player and natural backpressure
+              // when playback is paused (so we don't fetch endlessly in the background).
+              await request.response.flush();
+            }
+
+            // Refill the sliding window AFTER flush returns so paused players
+            // naturally pause Telegram reads once the kernel send buffer fills.
+            fillWindow();
           }
-
-          final slice = slices[nextToWrite++];
-          final blockBytes = await pending.removeFirst();
-          _lastStreamActivity = DateTime.now();
-
-          if (clientClosed) {
-            drainPending();
-            break;
-          }
-
-          if (blockBytes.isEmpty) {
-            drainPending();
-            break;
-          }
-
-          final clampedEnd = min(blockBytes.length, slice.sliceEnd);
-          if (clampedEnd > slice.sliceStart) {
-            request.response.add(
-              Uint8List.sublistView(blockBytes, slice.sliceStart, clampedEnd),
-            );
-            // Flush gives immediate delivery to the player and natural backpressure
-            // when playback is paused (so we don't fetch endlessly in the background).
-            await request.response.flush();
-          }
-
-          // Refill the sliding window AFTER flush returns so paused players
-          // naturally pause Telegram reads once the kernel send buffer fills.
-          fillWindow();
+        } finally {
+          drainPending();
         }
       }
 
@@ -383,9 +398,15 @@ class MediaStreamServer {
     final future = () async {
       Object? lastErr;
       for (var attempt = 0; attempt <= _maxBlockRetries; attempt++) {
+        if (_disposed) {
+          throw StateError('MediaStreamServer has been disposed.');
+        }
         try {
           if (attempt > 0) {
             await _ensureConnected();
+            if (_disposed) {
+              throw StateError('MediaStreamServer has been disposed.');
+            }
             await Future<void>.delayed(Duration(milliseconds: 250 * attempt));
           }
           final bytes = await _telegram.downloadDocumentBlock(
@@ -393,7 +414,7 @@ class MediaStreamServer {
             messageId: messageId,
             blockIndex: blockIndex,
           );
-          if (bytes.isNotEmpty) {
+          if (bytes.isNotEmpty && !_disposed) {
             _blockCache[key] = bytes;
             while (_blockCache.length > _maxBlocksInMemory) {
               _blockCache.remove(_blockCache.keys.first);
@@ -404,7 +425,7 @@ class MediaStreamServer {
           lastErr = err;
         }
       }
-      throw lastErr!;
+      throw lastErr ?? StateError('Failed to download media block $blockIndex.');
     }()
         .whenComplete(() {
       _inFlight.remove(key);
@@ -415,10 +436,12 @@ class MediaStreamServer {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     _blockCache.clear();
     _inFlight.clear();
     _items.clear();
-    await _server?.close(force: true);
+    final server = _server;
     _server = null;
+    await server?.close(force: true);
   }
 }

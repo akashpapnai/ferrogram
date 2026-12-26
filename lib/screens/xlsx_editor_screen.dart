@@ -366,7 +366,9 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
   }
 
   void _redo() {
-    if (!_canEdit || _redoStack.isEmpty) return;
+    if (!_canEdit) return;
+    _commitPendingCellEdit();
+    if (_redoStack.isEmpty) return;
     final entry = _redoStack.removeLast();
     if (entry is _CellEditUndo) {
       _undoStack.add(entry);

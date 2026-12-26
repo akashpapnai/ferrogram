@@ -44,6 +44,11 @@ class OfficeFileUtils {
     var totalSize = 0;
     for (final entry in archive) {
       if (!entry.isFile) continue;
+      if (entry.size < 0) {
+        throw FormatException(
+          'This $formatLabel file has an invalid archive entry size.',
+        );
+      }
       if (entry.size > maxEntryUncompressedBytes) {
         final mb = (entry.size / (1024 * 1024)).toStringAsFixed(1);
         throw FormatException(
@@ -139,7 +144,21 @@ class OfficeFileUtils {
     if (!await dir.exists()) {
       await dir.create(recursive: true);
     }
-    final target = File(p.join(dirPath, fileName));
+    final baseName = p
+        .basename(fileName)
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F\x7F]'), ' ')
+        .trim();
+    final safeName = baseName.isEmpty ? 'export' : baseName;
+    final dot = safeName.lastIndexOf('.');
+    final stem = dot > 0 ? safeName.substring(0, dot) : safeName;
+    final ext = dot > 0 ? safeName.substring(dot) : '';
+
+    var target = File(p.join(dirPath, safeName));
+    var counter = 2;
+    while (await target.exists()) {
+      target = File(p.join(dirPath, '$stem ($counter)$ext'));
+      counter++;
+    }
     await target.writeAsBytes(bytes, flush: true);
     return target.path;
   }
