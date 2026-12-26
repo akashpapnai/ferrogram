@@ -9,6 +9,7 @@ import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../services/xlsx_codec.dart';
 import '../state/drive_controller.dart';
+import '../widgets/text_input_dialog.dart';
 
 sealed class _UndoEntry {
   const _UndoEntry();
@@ -593,31 +594,14 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
   Future<void> _renameSheet(int index) async {
     if (!_canEdit || _isDelimited) return;
     final sheet = _workbook.sheets[index];
-    final ctrl = TextEditingController(text: sheet.name);
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename sheet'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          maxLength: 31,
-          decoration: const InputDecoration(labelText: 'Sheet name'),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Rename'),
-          ),
-        ],
-      ),
+      title: 'Rename sheet',
+      labelText: 'Sheet name',
+      initialValue: sheet.name,
+      maxLength: 31,
+      confirmLabel: 'Rename',
     );
-    ctrl.dispose();
     if (chosen == null || chosen.trim().isEmpty) return;
 
     final taken = <String>{
@@ -721,66 +705,28 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
     final current = XlsxCodec.stripSpreadsheetExtension(
       XlsxCodec.ensureSpreadsheetExtension(_titleCtrl.text, extension: _extension),
     );
-    final ctrl = TextEditingController(text: '$current (copy)');
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Save a copy in Drive'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: InputDecoration(
-            labelText: 'File name',
-            suffixText: _extension,
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Save copy'),
-          ),
-        ],
-      ),
+      title: 'Save a copy in Drive',
+      labelText: 'File name',
+      initialValue: '$current (copy)',
+      suffixText: _extension,
+      confirmLabel: 'Save copy',
     );
-    ctrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       await _saveWorkbook(overrideFileName: chosen, saveAsCopy: true);
     }
   }
 
   Future<void> _showRenameDialog() async {
-    final ctrl = TextEditingController(text: _titleCtrl.text);
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename spreadsheet'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: InputDecoration(
-            labelText: 'File name',
-            suffixText: _extension,
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Apply'),
-          ),
-        ],
-      ),
+      title: 'Rename spreadsheet',
+      labelText: 'File name',
+      initialValue: _titleCtrl.text,
+      suffixText: _extension,
+      confirmLabel: 'Apply',
     );
-    ctrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       setState(() {
         _titleCtrl.text = XlsxCodec.stripSpreadsheetExtension(chosen.trim());

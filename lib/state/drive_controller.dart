@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -76,6 +77,11 @@ class DriveController extends ChangeNotifier {
   int _autoPushRetries = 0;
   Timer? _autoPushTimer;
   Timer? _periodicSyncTimer;
+  Timer? _searchDebounce;
+  Timer? _reloadDebounce;
+  Timer? _transferProgressThrottle;
+  bool _pendingProgressTick = false;
+  DateTime _lastProgressEmit = DateTime.fromMillisecondsSinceEpoch(0);
   ThemeMode _themeMode = ThemeMode.dark;
   bool _gridView = false;
   bool _encryptByDefault = false;
@@ -101,6 +107,13 @@ class DriveController extends ChangeNotifier {
   StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
 
   final List<TransferTask> _transfers = [];
+  /// Fires at most every ~120 ms during active transfers so progress bars and
+  /// speed readouts update smoothly without rebuilding the entire file grid.
+  final ValueNotifier<int> transfersTick = ValueNotifier<int>(0);
+  int _maxConcurrentTransfers = 4;
+  int _runningTransfers = 0;
+  final Queue<Completer<void>> _transferWaiters = Queue<Completer<void>>();
+  Future<void>? _connectingFuture;
 
   // Thumbnail cache (in-memory lookup + disk cache + max 2 concurrent fetches).
   final Map<String, File?> _thumbnailCache = {};
@@ -144,6 +157,40 @@ class DriveController extends ChangeNotifier {
 
   List<TransferTask> get transfers => List.unmodifiable(_transfers);
   int get activeTransferCount => _transfers.where((t) => t.isActive).length;
+  int get maxConcurrentTransfers => _maxConcurrentTransfers;
+
+  Future<void> setMaxConcurrentTransfers(int value) async {
+    final clamped = value.clamp(1, 6);
+    if (_maxConcurrentTransfers == clamped) return;
+    _maxConcurrentTransfers = clamped;
+    await _prefs.saveMaxConcurrentTransfers(clamped);
+    _wakeTransferWaiters();
+    notifyListeners();
+  }
+
+  void _wakeTransferWaiters() {
+    while (_runningTransfers < _maxConcurrentTransfers &&
+        _transferWaiters.isNotEmpty) {
+      final waiter = _transferWaiters.removeFirst();
+      _runningTransfers++;
+      if (!waiter.isCompleted) waiter.complete();
+    }
+  }
+
+  Future<void> _acquireTransferSlot() async {
+    if (_runningTransfers < _maxConcurrentTransfers) {
+      _runningTransfers++;
+      return;
+    }
+    final completer = Completer<void>();
+    _transferWaiters.add(completer);
+    await completer.future;
+  }
+
+  void _releaseTransferSlot() {
+    if (_runningTransfers > 0) _runningTransfers--;
+    _wakeTransferWaiters();
+  }
 
   Future<void> initialize() async {
     _initializing = true;
@@ -151,6 +198,7 @@ class DriveController extends ChangeNotifier {
     try {
       _themeMode = await _prefs.loadThemeMode();
       _gridView = await _prefs.loadGridView();
+      _maxConcurrentTransfers = await _prefs.loadMaxConcurrentTransfers();
       _encryptByDefault = await _prefs.loadEncryptByDefault();
       _passphrase = await _prefs.loadPassphrase();
       _session = await _prefs.loadSession();
@@ -180,7 +228,10 @@ class DriveController extends ChangeNotifier {
     _periodicSyncTimer?.cancel();
     // Lightweight fallback poll every 15s (and retries any stuck pending push).
     _periodicSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (_authStep != AuthStep.ready || activeTransferCount > 0 || _syncing) {
+      if (_authStep != AuthStep.ready ||
+          activeTransferCount > 0 ||
+          _syncing ||
+          _streamServer.hasActiveStreams) {
         return;
       }
       if (_pendingAutoPush) {
@@ -436,13 +487,28 @@ class DriveController extends ChangeNotifier {
 
   Future<void> _ensureConnected() async {
     if (_telegram.isConnected) return;
+    final existing = _connectingFuture;
+    if (existing != null) {
+      await existing;
+      return;
+    }
     final s = _session;
     if (s == null || !s.isAuthorized) {
       throw TelegramAuthException('Not signed in to Telegram.');
     }
-    final updated = await _telegram.connect(s);
-    _session = updated;
-    await _prefs.saveSession(updated);
+    late final Future<void> future;
+    future = () async {
+      final updated = await _telegram.connect(s);
+      _session = updated;
+      await _prefs.saveSession(updated);
+    }()
+        .whenComplete(() {
+      if (identical(_connectingFuture, future)) {
+        _connectingFuture = null;
+      }
+    });
+    _connectingFuture = future;
+    await future;
   }
 
   void clearError() {
@@ -689,7 +755,40 @@ class DriveController extends ChangeNotifier {
 
   // -------------------- NAVIGATION & INDEX --------------------
 
-  Future<void> _reloadItems() async {
+  void _notifyTransferProgress() {
+    final now = DateTime.now();
+    final elapsedMs = now.difference(_lastProgressEmit).inMilliseconds;
+    if (elapsedMs >= 120) {
+      _lastProgressEmit = now;
+      _pendingProgressTick = false;
+      transfersTick.value++;
+      return;
+    }
+    if (_pendingProgressTick) return;
+    _pendingProgressTick = true;
+    _transferProgressThrottle?.cancel();
+    _transferProgressThrottle = Timer(
+      Duration(milliseconds: 120 - elapsedMs),
+      () {
+        _pendingProgressTick = false;
+        _lastProgressEmit = DateTime.now();
+        transfersTick.value++;
+      },
+    );
+  }
+
+  /// Synchronous check used by tiles so rebuilds don't queue duplicate
+  /// post-frame thumbnail callbacks for items already checked or queued.
+  bool isThumbnailChecked(DriveItem item) => _thumbnailChecked.contains(item.id);
+
+  void _scheduleReloadItems({Duration delay = const Duration(milliseconds: 280)}) {
+    _reloadDebounce?.cancel();
+    _reloadDebounce = Timer(delay, () {
+      _reloadItems();
+    });
+  }
+
+  Future<void> _reloadItems({bool refreshStats = true}) async {
     if (_viewingTrash) {
       _items = await _db.listTrashedTopLevel(query: _searchQuery);
     } else if (_searchQuery.trim().isNotEmpty) {
@@ -697,38 +796,43 @@ class DriveController extends ChangeNotifier {
     } else {
       _items = await _db.listChildren(_currentFolderId);
     }
-    final activeFiles = await _db.listActiveFiles();
-    _storageBreakdown = StorageBreakdown.fromFiles(activeFiles);
-    _totalBytes = _storageBreakdown.totalBytes;
-    _trashCount = await _db.trashCount();
+    if (refreshStats) {
+      final activeFiles = await _db.listActiveFilesForStats();
+      _storageBreakdown = StorageBreakdown.fromFiles(activeFiles);
+      _totalBytes = _storageBreakdown.totalBytes;
+      _trashCount = await _db.trashCount();
+    }
     notifyListeners();
   }
 
   Future<void> openMyDrive() async {
     _viewingTrash = false;
+    _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = null;
     _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
-    await _reloadItems();
+    await _reloadItems(refreshStats: false);
   }
 
   Future<void> openTrash() async {
     _viewingTrash = true;
+    _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = null;
     _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'Trash')];
-    await _reloadItems();
+    await _reloadItems(refreshStats: false);
   }
 
   Future<void> openFolder(DriveItem folder) async {
     if (!folder.isFolder || _viewingTrash) return;
+    _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = folder.id;
     _breadcrumbs = [
       ..._breadcrumbs,
       BreadcrumbEntry(id: folder.id, name: folder.name),
     ];
-    await _reloadItems();
+    await _reloadItems(refreshStats: false);
   }
 
   Future<void> navigateToBreadcrumb(int index) async {
@@ -736,15 +840,23 @@ class DriveController extends ChangeNotifier {
       await openTrash();
       return;
     }
+    _searchDebounce?.cancel();
     _searchQuery = '';
     _breadcrumbs = _breadcrumbs.sublist(0, index + 1);
     _currentFolderId = _breadcrumbs.last.id;
-    await _reloadItems();
+    await _reloadItems(refreshStats: false);
   }
 
   Future<void> setSearchQuery(String query) async {
     _searchQuery = query;
-    await _reloadItems();
+    _searchDebounce?.cancel();
+    if (query.trim().isEmpty) {
+      await _reloadItems(refreshStats: false);
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 200), () {
+      _reloadItems(refreshStats: false);
+    });
   }
 
   Future<List<DriveItem>> listAllFolders() => _db.listFolders();
@@ -1078,25 +1190,239 @@ class DriveController extends ChangeNotifier {
       }
     }
 
-    final fileSize = await file.length();
-    final shouldEncrypt = _encryptByDefault && hasPassphrase;
-    final mimeType = lookupMimeType(filePath) ?? 'application/octet-stream';
-
-    final task = TransferTask(
-      id: _uuid.v4(),
-      fileName: effectiveName,
-      direction: TransferDirection.upload,
-      totalBytes: fileSize,
-      status: TransferStatus.running,
-      detail: shouldEncrypt ? 'Encrypting & uploading…' : 'Connecting…',
+    return _uploadPreparedFile(
+      filePath,
+      effectiveName: effectiveName,
+      targetParentId: targetParentId,
+      itemToReplace: itemToReplace,
+      emitStatus: emitStatus,
     );
-    _transfers.insert(0, task);
+  }
+
+  /// Uploads a batch of local files concurrently (bounded by
+  /// [maxConcurrentTransfers]). Conflict prompts run sequentially up front so
+  /// dialogs never stack on top of each other, while approved uploads stream in
+  /// parallel immediately.
+  Future<({int succeeded, int failed, int skipped})> uploadLocalFiles(
+    List<String> filePaths, {
+    String? parentId,
+    bool useCurrentFolder = true,
+    bool emitStatus = true,
+    DuplicateConflictResolver? onConflict,
+  }) async {
+    if (filePaths.isEmpty) return (succeeded: 0, failed: 0, skipped: 0);
+    if (filePaths.length == 1) {
+      final ok = await uploadLocalFile(
+        filePaths.first,
+        parentId: parentId,
+        useCurrentFolder: useCurrentFolder,
+        emitStatus: emitStatus,
+        onConflict: onConflict,
+      );
+      return (succeeded: ok ? 1 : 0, failed: ok ? 0 : 1, skipped: 0);
+    }
+
+    final targetParentId = useCurrentFolder ? _currentFolderId : parentId;
+    final prepared =
+        <({String path, String effectiveName, DriveItem? replaceItem})>[];
+    // Load existing folder children ONCE into a map instead of running N SQLite
+    // queries when dropping dozens or hundreds of files.
+    final existingChildren = await _db.listChildren(targetParentId);
+    final existingByLower = <String, DriveItem>{
+      for (final child in existingChildren) child.name.toLowerCase(): child,
+    };
+    final takenLower = Set<String>.from(existingByLower.keys);
+    String? cachedFolderLabel;
+    var skipped = 0;
+
+    String pickUniqueLocal(String desiredName) {
+      if (!takenLower.contains(desiredName.toLowerCase())) return desiredName;
+      final dot = desiredName.lastIndexOf('.');
+      final stem = dot > 0 ? desiredName.substring(0, dot) : desiredName;
+      final ext = dot > 0 ? desiredName.substring(dot) : '';
+      var counter = 1;
+      while (true) {
+        final candidate = '$stem ($counter)$ext';
+        if (!takenLower.contains(candidate.toLowerCase())) return candidate;
+        counter++;
+      }
+    }
+
+    for (final filePath in filePaths) {
+      final originalName = p.basename(filePath);
+      final lower = originalName.toLowerCase();
+      final existing = existingByLower[lower];
+      if (existing != null) {
+        if (onConflict != null) {
+          final suggested = pickUniqueLocal(originalName);
+          cachedFolderLabel ??= await _folderLabel(targetParentId);
+          final resolution =
+              await onConflict(existing, suggested, cachedFolderLabel);
+          switch (resolution) {
+            case DuplicateResolution.skip:
+              skipped++;
+              continue;
+            case DuplicateResolution.rename:
+              takenLower.add(suggested.toLowerCase());
+              prepared.add((
+                path: filePath,
+                effectiveName: suggested,
+                replaceItem: null,
+              ));
+            case DuplicateResolution.overwrite:
+              takenLower.add(lower);
+              prepared.add((
+                path: filePath,
+                effectiveName: originalName,
+                replaceItem: existing,
+              ));
+          }
+        } else {
+          final unique = pickUniqueLocal(originalName);
+          takenLower.add(unique.toLowerCase());
+          prepared.add((
+            path: filePath,
+            effectiveName: unique,
+            replaceItem: null,
+          ));
+        }
+      } else {
+        final effectiveName = pickUniqueLocal(originalName);
+        takenLower.add(effectiveName.toLowerCase());
+        prepared.add((
+          path: filePath,
+          effectiveName: effectiveName,
+          replaceItem: null,
+        ));
+      }
+    }
+
+    if (prepared.isEmpty) {
+      if (emitStatus && skipped > 0) {
+        _statusMessage =
+            'Skipped $skipped ${skipped == 1 ? 'file' : 'files'}';
+        notifyListeners();
+      }
+      return (succeeded: 0, failed: 0, skipped: skipped);
+    }
+
+    // Pre-create all queued TransferTasks in a single batch so dropping 69+
+    // files triggers exactly ONE notifyListeners() and ONE foreground-service update.
+    final tasks = <TransferTask>[];
+    for (final entry in prepared) {
+      tasks.add(
+        TransferTask(
+          id: _uuid.v4(),
+          fileName: entry.effectiveName,
+          direction: TransferDirection.upload,
+          totalBytes: 0,
+          status: TransferStatus.queued,
+          detail: 'Queued…',
+        ),
+      );
+    }
+    _transfers.insertAll(0, tasks.reversed);
     _syncBackgroundService(force: true);
     notifyListeners();
 
+    final futures = <Future<bool>>[];
+    for (var i = 0; i < prepared.length; i++) {
+      final entry = prepared[i];
+      futures.add(
+        _uploadPreparedFile(
+          entry.path,
+          effectiveName: entry.effectiveName,
+          targetParentId: targetParentId,
+          itemToReplace: entry.replaceItem,
+          existingTask: tasks[i],
+          emitStatus: false,
+          coalesceReload: true,
+        ),
+      );
+    }
+    final results = await Future.wait(futures);
+    final succeeded = results.where((ok) => ok).length;
+    final failed = results.length - succeeded;
+
+    _reloadDebounce?.cancel();
+    await _reloadItems();
+
+    if (emitStatus) {
+      if (failed == 0 && skipped == 0) {
+        _statusMessage =
+            'Uploaded $succeeded ${succeeded == 1 ? 'file' : 'files'}';
+      } else {
+        final parts = <String>['$succeeded uploaded'];
+        if (failed > 0) parts.add('$failed failed/cancelled');
+        if (skipped > 0) parts.add('$skipped skipped');
+        _statusMessage = parts.join(', ');
+      }
+      notifyListeners();
+    }
+    return (succeeded: succeeded, failed: failed, skipped: skipped);
+  }
+
+  Future<bool> _uploadPreparedFile(
+    String filePath, {
+    required String effectiveName,
+    required String? targetParentId,
+    DriveItem? itemToReplace,
+    TransferTask? existingTask,
+    bool emitStatus = true,
+    bool coalesceReload = false,
+  }) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      if (existingTask != null) {
+        existingTask.status = TransferStatus.failed;
+        existingTask.detail = 'No channel selected';
+      }
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return false;
+    }
+
+    final shouldEncrypt = _encryptByDefault && hasPassphrase;
+    final mimeType = lookupMimeType(filePath) ?? 'application/octet-stream';
+
+    final task = existingTask ??
+        TransferTask(
+          id: _uuid.v4(),
+          fileName: effectiveName,
+          direction: TransferDirection.upload,
+          totalBytes: 0,
+          status: TransferStatus.queued,
+          detail: 'Queued…',
+        );
+    if (existingTask == null) {
+      _transfers.insert(0, task);
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    }
+
+    await _acquireTransferSlot();
     final uploadedMessageIds = <int>[];
 
     try {
+      if (task.control.isCancelled) {
+        throw const TransferCancelledException();
+      }
+      final file = File(filePath);
+      if (!await file.exists()) {
+        task.status = TransferStatus.failed;
+        task.error = 'File does not exist.';
+        task.detail = 'Missing';
+        _error = 'Selected file does not exist: $effectiveName';
+        _notifyTransferProgress();
+        return false;
+      }
+      final fileSize = await file.length();
+      task.totalBytes = fileSize;
+      task.status = TransferStatus.running;
+      task.detail = shouldEncrypt ? 'Encrypting & uploading…' : 'Connecting…';
+      _syncBackgroundService();
+      _notifyTransferProgress();
+
       await _ensureConnected();
 
       final chunks = <FileChunk>[];
@@ -1120,7 +1446,7 @@ class DriveController extends ChangeNotifier {
           var payload = rawBytes;
           if (shouldEncrypt) {
             task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
-            notifyListeners();
+            _notifyTransferProgress();
             payload = await _crypto.encrypt(rawBytes, _passphrase!);
           }
 
@@ -1133,7 +1459,7 @@ class DriveController extends ChangeNotifier {
           task.detail = totalChunks == 1
               ? 'Uploading…'
               : 'Uploading chunk ${i + 1}/$totalChunks…';
-          notifyListeners();
+          _notifyTransferProgress();
 
           final uploaded = await _telegram.uploadBytesToChannel(
             channel: channel,
@@ -1150,12 +1476,12 @@ class DriveController extends ChangeNotifier {
                   : (rawLength * sent / total).round();
               task.updateProgress(uploadedRawTotal + chunkProgress);
               _syncBackgroundService();
-              notifyListeners();
+              _notifyTransferProgress();
             },
             onFloodWait: (seconds) {
               if (task.control.isCancelled) return;
               task.detail = 'Rate limited — waiting ${seconds}s…';
-              notifyListeners();
+              _notifyTransferProgress();
             },
             checkpoint: task.control.checkpoint,
           );
@@ -1172,7 +1498,7 @@ class DriveController extends ChangeNotifier {
           );
           uploadedRawTotal += rawLength;
           task.transferredBytes = uploadedRawTotal;
-          notifyListeners();
+          _notifyTransferProgress();
         }
       } finally {
         await raf.close();
@@ -1238,7 +1564,11 @@ class DriveController extends ChangeNotifier {
         } catch (_) {}
       }
 
-      await _reloadItems();
+      if (coalesceReload) {
+        _scheduleReloadItems();
+      } else {
+        await _reloadItems();
+      }
 
       task.status = TransferStatus.completed;
       task.transferredBytes = fileSize;
@@ -1251,8 +1581,12 @@ class DriveController extends ChangeNotifier {
             : 'Uploaded "$effectiveName"';
       }
       _scheduleAutoPush();
-      _syncBackgroundService(force: true);
-      notifyListeners();
+      _syncBackgroundService();
+      if (coalesceReload) {
+        _notifyTransferProgress();
+      } else {
+        notifyListeners();
+      }
       return true;
     } on TransferCancelledException {
       // Clean up any chunks already committed before cancellation.
@@ -1284,6 +1618,8 @@ class DriveController extends ChangeNotifier {
       _syncBackgroundService(force: true);
       notifyListeners();
       return false;
+    } finally {
+      _releaseTransferSlot();
     }
   }
 
@@ -1408,7 +1744,7 @@ class DriveController extends ChangeNotifier {
                 : (rawLength * sent / total).round();
             task.updateProgress(uploadedRawTotal + chunkProgress);
             _syncBackgroundService();
-            notifyListeners();
+            _notifyTransferProgress();
           },
           onFloodWait: (seconds) {
             if (task.control.isCancelled) return;
@@ -1641,23 +1977,30 @@ class DriveController extends ChangeNotifier {
 
     await _reloadItems();
 
-    var succeeded = 0;
-    var failed = 0;
+    // Group files by parent folder so duplicate checks stay safe, then upload
+    // every approved file concurrently through the bounded transfer pool.
+    final filesByParent = <String, List<String>>{};
     for (final file in files) {
       final normParent = p.normalize(file.parent.path);
       final parentId = folderIdsByPath[normParent] ?? rootId;
-      final ok = await uploadLocalFile(
-        file.path,
-        parentId: parentId,
+      filesByParent.putIfAbsent(parentId, () => []).add(file.path);
+    }
+
+    final batchFutures = filesByParent.entries.map(
+      (entry) => uploadLocalFiles(
+        entry.value,
+        parentId: entry.key,
         useCurrentFolder: false,
         emitStatus: false,
         onConflict: onConflict,
-      );
-      if (ok) {
-        succeeded++;
-      } else {
-        failed++;
-      }
+      ),
+    );
+    final batchResults = await Future.wait(batchFutures);
+    var succeeded = 0;
+    var failed = 0;
+    for (final r in batchResults) {
+      succeeded += r.succeeded;
+      failed += r.failed;
     }
 
     await _reloadItems();
@@ -1674,19 +2017,54 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> downloadItem(DriveItem item, String savePath) async {
+  /// Downloads multiple files concurrently (bounded by [maxConcurrentTransfers]),
+  /// emitting one clean summary status when the batch completes.
+  Future<({int succeeded, int failed})> downloadItems(
+    List<({DriveItem item, String savePath})> entries,
+  ) async {
+    if (entries.isEmpty) return (succeeded: 0, failed: 0);
+    if (entries.length == 1) {
+      final ok = await downloadItem(
+        entries.first.item,
+        entries.first.savePath,
+      );
+      return (succeeded: ok ? 1 : 0, failed: ok ? 0 : 1);
+    }
+
+    final results = await Future.wait(
+      entries.map(
+        (e) => downloadItem(e.item, e.savePath, emitStatus: false),
+      ),
+    );
+    final succeeded = results.where((ok) => ok).length;
+    final failed = results.length - succeeded;
+    if (failed == 0) {
+      _statusMessage =
+          'Downloaded $succeeded ${succeeded == 1 ? 'file' : 'files'}';
+    } else {
+      _statusMessage = '$succeeded downloaded, $failed failed/cancelled';
+    }
+    notifyListeners();
+    return (succeeded: succeeded, failed: failed);
+  }
+
+  Future<bool> downloadItem(
+    DriveItem item,
+    String savePath, {
+    bool emitStatus = true,
+  }) async {
     final channel = _session?.channel;
     if (channel == null) {
       _error = 'No Telegram storage channel selected.';
       notifyListeners();
-      return;
+      return false;
     }
 
     if (item.encrypted && !hasPassphrase) {
       _error =
           'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.';
       notifyListeners();
-      return;
+      return false;
     }
 
     final task = TransferTask(
@@ -1694,14 +2072,24 @@ class DriveController extends ChangeNotifier {
       fileName: item.name,
       direction: TransferDirection.download,
       totalBytes: item.size,
-      status: TransferStatus.running,
-      detail: 'Connecting…',
+      status: TransferStatus.queued,
+      detail: 'Queued…',
     );
     _transfers.insert(0, task);
     _syncBackgroundService(force: true);
     notifyListeners();
 
+    await _acquireTransferSlot();
+
     try {
+      if (task.control.isCancelled) {
+        throw const TransferCancelledException();
+      }
+      task.status = TransferStatus.running;
+      task.detail = 'Connecting…';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+
       await _ensureConnected();
 
       final outFile = File(savePath);
@@ -1727,7 +2115,7 @@ class DriveController extends ChangeNotifier {
               if (task.control.isCancelled) return;
               task.updateProgress(totalReceived + received);
               _syncBackgroundService();
-              notifyListeners();
+              _notifyTransferProgress();
             },
             onFloodWait: (seconds) {
               if (task.control.isCancelled) return;
@@ -1762,9 +2150,12 @@ class DriveController extends ChangeNotifier {
 
       task.status = TransferStatus.completed;
       task.detail = 'Saved to $savePath';
-      _statusMessage = 'Downloaded "${item.name}"';
+      if (emitStatus) {
+        _statusMessage = 'Downloaded "${item.name}"';
+      }
       _syncBackgroundService(force: true);
       notifyListeners();
+      return true;
     } on TransferCancelledException {
       try {
         final partial = File(savePath);
@@ -1774,6 +2165,7 @@ class DriveController extends ChangeNotifier {
       task.detail = 'Cancelled';
       _syncBackgroundService(force: true);
       notifyListeners();
+      return false;
     } catch (e) {
       if (task.control.isCancelled) {
         try {
@@ -1784,7 +2176,7 @@ class DriveController extends ChangeNotifier {
         task.detail = 'Cancelled';
         _syncBackgroundService(force: true);
         notifyListeners();
-        return;
+        return false;
       }
       task.status = TransferStatus.failed;
       task.error = e.toString();
@@ -1792,6 +2184,9 @@ class DriveController extends ChangeNotifier {
       _error = 'Download failed: $e';
       _syncBackgroundService(force: true);
       notifyListeners();
+      return false;
+    } finally {
+      _releaseTransferSlot();
     }
   }
 
@@ -2286,6 +2681,10 @@ class DriveController extends ChangeNotifier {
   void dispose() {
     _autoPushTimer?.cancel();
     _periodicSyncTimer?.cancel();
+    _searchDebounce?.cancel();
+    _reloadDebounce?.cancel();
+    _transferProgressThrottle?.cancel();
+    transfersTick.dispose();
     _streamServer.dispose();
     _background.stop();
     _telegram.disconnect();

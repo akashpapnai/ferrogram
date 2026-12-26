@@ -115,12 +115,17 @@ class DriveItem {
 
   factory DriveItem.fromDbMap(Map<String, Object?> map) {
     final rawChunks = map['chunks_json'] as String?;
-    final parsedChunks = rawChunks == null || rawChunks.isEmpty
-        ? const <FileChunk>[]
-        : (jsonDecode(rawChunks) as List<dynamic>)
-            .map((e) => FileChunk.fromJson(e as Map<String, dynamic>))
-            .toList()
-          ..sort((a, b) => a.index.compareTo(b.index));
+    final List<FileChunk> parsedChunks;
+    if (rawChunks == null || rawChunks.isEmpty) {
+      parsedChunks = const <FileChunk>[];
+    } else {
+      parsedChunks = (jsonDecode(rawChunks) as List<dynamic>)
+          .map((e) => FileChunk.fromJson(e as Map<String, dynamic>))
+          .toList();
+      if (parsedChunks.length > 1) {
+        parsedChunks.sort((a, b) => a.index.compareTo(b.index));
+      }
+    }
 
     final deletedMs = map['deleted_at'] as int?;
 

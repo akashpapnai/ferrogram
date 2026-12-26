@@ -16,6 +16,7 @@ import 'package:ferrogram/services/spreadsheet_parser.dart';
 import 'package:ferrogram/services/telegram_socket.dart';
 import 'package:ferrogram/widgets/context_menu.dart';
 import 'package:ferrogram/widgets/styled_paragraph_controller.dart';
+import 'package:ferrogram/widgets/text_input_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -310,6 +311,12 @@ void main() {
     expect((await db.listChildren('folder1')).map((e) => e.id), ['file1']);
     expect(await db.totalBytesUsed(), 2048);
     expect(await db.trashCount(), 0);
+
+    final statsFiles = await db.listActiveFilesForStats();
+    expect(statsFiles.length, 1);
+    expect(statsFiles.first.size, 2048);
+    expect(statsFiles.first.name, 'notes.pdf');
+    expect(statsFiles.first.chunks, isEmpty);
 
     await db.close();
   });
@@ -753,5 +760,41 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(result, 'new_docx');
+  });
+
+  testWidgets('showFerroTextInputDialog disposes controller safely after close animation',
+      (tester) async {
+    String? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () async {
+                result = await showFerroTextInputDialog(
+                  context: context,
+                  title: 'New folder',
+                  labelText: 'Folder name',
+                  confirmLabel: 'Create',
+                );
+              },
+              child: const Text('Open Dialog'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open Dialog'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), 'Photos');
+    await tester.tap(find.text('Create'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pumpAndSettle();
+
+    expect(result, 'Photos');
+    expect(tester.takeException(), isNull);
   });
 }

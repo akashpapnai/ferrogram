@@ -22,6 +22,7 @@ import '../state/drive_controller.dart';
 import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/text_input_dialog.dart';
 import 'docx_editor_screen.dart';
 import 'media_viewer_screen.dart';
 import 'pptx_editor_screen.dart';
@@ -209,13 +210,15 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         if (controller.viewingTrash || !activeRoute) return;
         final rawPaths = call.arguments;
         if (rawPaths is List) {
-          for (final entry in rawPaths) {
-            if (entry is String && entry.isNotEmpty) {
-              await controller.uploadLocalFile(
-                entry,
-                onConflict: _promptDuplicateConflict,
-              );
-            }
+          final paths = rawPaths
+              .whereType<String>()
+              .where((s) => s.isNotEmpty)
+              .toList();
+          if (paths.isNotEmpty) {
+            await controller.uploadLocalFiles(
+              paths,
+              onConflict: _promptDuplicateConflict,
+            );
           }
         }
     }
@@ -267,6 +270,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       await ReceiveSharingIntent.instance.reset();
       if (!mounted || destination == null || !destination.confirmed) return;
 
+      final looseFiles = <String>[];
       for (final filePath in filePaths) {
         final type = await FileSystemEntity.type(filePath, followLinks: false);
         if (type == FileSystemEntityType.directory) {
@@ -275,13 +279,16 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             onConflict: _promptDuplicateConflict,
           );
         } else if (type == FileSystemEntityType.file) {
-          await controller.uploadLocalFile(
-            filePath,
-            parentId: destination.folderId,
-            useCurrentFolder: false,
-            onConflict: _promptDuplicateConflict,
-          );
+          looseFiles.add(filePath);
         }
+      }
+      if (looseFiles.isNotEmpty) {
+        await controller.uploadLocalFiles(
+          looseFiles,
+          parentId: destination.folderId,
+          useCurrentFolder: false,
+          onConflict: _promptDuplicateConflict,
+        );
       }
     } finally {
       _handlingShare = false;
@@ -374,33 +381,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           ),
           OutlinedButton.icon(
             onPressed: () async {
-              final nameCtrl = TextEditingController();
-              final newName = await showDialog<String>(
+              final newName = await showFerroTextInputDialog(
                 context: ctx,
-                builder: (createCtx) => AlertDialog(
-                  title: const Text('New folder'),
-                  content: TextField(
-                    controller: nameCtrl,
-                    autofocus: true,
-                    decoration: const InputDecoration(
-                      labelText: 'Folder name',
-                      hintText: 'e.g. Shared',
-                    ),
-                    onSubmitted: (v) => Navigator.pop(createCtx, v),
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(createCtx),
-                      child: const Text('Cancel'),
-                    ),
-                    FilledButton(
-                      onPressed: () => Navigator.pop(createCtx, nameCtrl.text),
-                      child: const Text('Create & upload'),
-                    ),
-                  ],
-                ),
+                title: 'New folder',
+                labelText: 'Folder name',
+                hintText: 'e.g. Shared',
+                confirmLabel: 'Create & upload',
               );
-              nameCtrl.dispose();
               if (newName != null && newName.trim().isNotEmpty) {
                 final created = await controller.createFolder(
                   newName,
@@ -489,16 +476,16 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Future<void> _handleUpload(DriveController controller) async {
     final files = await FilePicker.pickFiles();
     if (files.isEmpty) return;
-    for (final f in files) {
-      final path = f.path;
-      if (path != null && path.isNotEmpty) {
-        // Queue uploads sequentially to be gentle on Telegram FloodWait limits.
-        await controller.uploadLocalFile(
-          path,
-          onConflict: _promptDuplicateConflict,
-        );
-      }
-    }
+    final paths = files
+        .map((f) => f.path)
+        .whereType<String>()
+        .where((path) => path.isNotEmpty)
+        .toList();
+    if (paths.isEmpty) return;
+    await controller.uploadLocalFiles(
+      paths,
+      onConflict: _promptDuplicateConflict,
+    );
   }
 
   Future<void> _handleUploadFolder(DriveController controller) async {
@@ -700,6 +687,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   ) async {
     if (items.isEmpty) return;
 
+    final looseFiles = <String>[];
     for (final item in items) {
       final path = item.path;
       if (path.isEmpty) continue;
@@ -711,11 +699,14 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           onConflict: _promptDuplicateConflict,
         );
       } else if (type == FileSystemEntityType.file) {
-        await controller.uploadLocalFile(
-          path,
-          onConflict: _promptDuplicateConflict,
-        );
+        looseFiles.add(path);
       }
+    }
+    if (looseFiles.isNotEmpty) {
+      await controller.uploadLocalFiles(
+        looseFiles,
+        onConflict: _promptDuplicateConflict,
+      );
     }
   }
 
@@ -768,40 +759,21 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
     if (_selectionMode) _clearSelection();
 
-    for (final file in files) {
-      final savePath = p.join(targetDir, file.name);
-      await controller.downloadItem(file, savePath);
-    }
+    final entries = [
+      for (final file in files)
+        (item: file, savePath: p.join(targetDir, file.name)),
+    ];
+    await controller.downloadItems(entries);
   }
 
   Future<void> _showNewFolderDialog(DriveController controller) async {
-    final textCtrl = TextEditingController();
-    final name = await showDialog<String>(
+    final name = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('New folder'),
-        content: TextField(
-          controller: textCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Folder name',
-            hintText: 'e.g. Photos',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, textCtrl.text),
-            child: const Text('Create'),
-          ),
-        ],
-      ),
+      title: 'New folder',
+      labelText: 'Folder name',
+      hintText: 'e.g. Photos',
+      confirmLabel: 'Create',
     );
-    textCtrl.dispose();
     if (name != null && name.trim().isNotEmpty) {
       await controller.createFolder(name);
     }
@@ -811,30 +783,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     DriveController controller,
     DriveItem item,
   ) async {
-    final textCtrl = TextEditingController(text: item.name);
-    final name = await showDialog<String>(
+    final name = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('Rename ${item.isFolder ? 'folder' : 'file'}'),
-        content: TextField(
-          controller: textCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'New name'),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, textCtrl.text),
-            child: const Text('Rename'),
-          ),
-        ],
-      ),
+      title: 'Rename ${item.isFolder ? 'folder' : 'file'}',
+      labelText: 'New name',
+      initialValue: item.name,
+      confirmLabel: 'Rename',
     );
-    textCtrl.dispose();
     if (name != null && name.trim().isNotEmpty) {
       await controller.renameItem(item, name);
     }
@@ -1534,10 +1489,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     required bool isWide,
     required bool selectionActive,
   }) {
-    final active = controller.transfers.where((t) => t.isActive).toList();
-    final isDark = theme.brightness == Brightness.dark;
+    return ValueListenableBuilder<int>(
+      valueListenable: controller.transfersTick,
+      builder: (context, _, _) {
+        final active = controller.transfers.where((t) => t.isActive).toList();
+        final isDark = theme.brightness == Brightness.dark;
 
-    if (active.isEmpty) return const SizedBox.shrink();
+        if (active.isEmpty) return const SizedBox.shrink();
 
     final current = active.firstWhere(
       (t) => t.status == TransferStatus.running,
@@ -1751,6 +1709,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           ),
         ),
       ),
+    );
+      },
     );
   }
 
@@ -3045,6 +3005,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         ? GridView.builder(
             controller: _itemsScrollCtrl,
             physics: const AlwaysScrollableScrollPhysics(),
+            addAutomaticKeepAlives: false,
             padding: EdgeInsets.fromLTRB(
               isWide ? 16 : 14,
               isWide ? 16 : 8,
@@ -3064,6 +3025,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         : ListView.builder(
             controller: _itemsScrollCtrl,
             physics: const AlwaysScrollableScrollPhysics(),
+            addAutomaticKeepAlives: false,
             padding: EdgeInsets.fromLTRB(
               isWide ? 16 : 14,
               isWide ? 10 : 6,
@@ -3344,6 +3306,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Widget _buildTile(DriveController controller, DriveItem item) {
     final thumb = controller.getCachedThumbnail(item);
     if (thumb == null &&
+        !controller.isThumbnailChecked(item) &&
         MediaViewerScreen.canPreview(item) &&
         !MediaViewerScreen.isSpreadsheet(item)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {

@@ -41,7 +41,6 @@ class TelegramIoSocket extends tg.SocketAbstraction {
   final void Function()? onDisconnected;
   late final StreamController<Uint8List> _controller;
   late final StreamSubscription<Uint8List> _subscription;
-  Future<void> _sendQueue = Future.value();
   bool _closed = false;
   bool _notified = false;
 
@@ -59,14 +58,15 @@ class TelegramIoSocket extends tg.SocketAbstraction {
     if (_closed) {
       return Future.error(StateError('Telegram socket is closed.'));
     }
-    final next = _sendQueue.then((_) async {
-      if (_closed) return;
+    try {
+      // Queue directly onto the dart:io Socket without awaiting flush() per
+      // packet so parallel MTProto requests pipeline over TCP instead of
+      // head-of-line stalling behind each flush completion.
       _socket.add(data);
-      await _socket.flush();
-    });
-    // Keep the chain alive even if one write fails.
-    _sendQueue = next.catchError((Object _) {});
-    return next;
+      return Future.value();
+    } catch (error, stackTrace) {
+      return Future.error(error, stackTrace);
+    }
   }
 
   Future<void> close() async {

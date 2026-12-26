@@ -167,8 +167,17 @@ class DatabaseService {
   }
 
   Future<int> trashCount() async {
-    final items = await listTrashedTopLevel();
-    return items.length;
+    final db = await _database();
+    final result = await db.rawQuery('''
+      SELECT COUNT(*) AS cnt
+      FROM $_table
+      WHERE deleted_at IS NOT NULL
+        AND (
+          parent_id IS NULL
+          OR parent_id NOT IN (SELECT id FROM $_table WHERE deleted_at IS NOT NULL)
+        )
+    ''');
+    return (result.first['cnt'] as int?) ?? 0;
   }
 
   Future<List<DriveItem>> listAll() async {
@@ -357,6 +366,28 @@ class DatabaseService {
   Future<void> clearAll() async {
     final db = await _database();
     await db.delete(_table);
+  }
+
+  /// Lightweight projection for storage breakdown calculations — skips
+  /// `chunks_json` decoding so large drives stay fast.
+  Future<List<DriveItem>> listActiveFilesForStats() async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      columns: const [
+        'id',
+        'parent_id',
+        'name',
+        'type',
+        'size',
+        'mime_type',
+        'created_at',
+        'updated_at',
+      ],
+      where: "type = 'file' AND deleted_at IS NULL",
+      orderBy: 'size DESC',
+    );
+    return rows.map(DriveItem.fromDbMap).toList();
   }
 
   Future<List<DriveItem>> listActiveFiles() async {

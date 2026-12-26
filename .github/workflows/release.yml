@@ -79,11 +79,6 @@ jobs:
             cmd: flutter build apk --release --split-per-abi --target-platform android-x64
             src: build/app/outputs/flutter-apk/app-x86_64-release.apk
             dest: android-x86_64.apk
-          - id: aab
-            label: App Bundle
-            cmd: flutter build appbundle --release
-            src: build/app/outputs/bundle/release/app-release.aab
-            dest: android.aab
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -265,18 +260,10 @@ jobs:
       - name: Build Windows release
         run: flutter build windows --release
 
-      - name: Package Windows zip
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          $ver = "${{ needs.prepare.outputs.version }}"
-          $zipPath = "out/ferrogram-$ver-windows-x64.zip"
-          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath $zipPath -Force
-          Get-ChildItem out/
-
       - name: Build Windows Setup EXE (Inno Setup)
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
           $ver = "${{ needs.prepare.outputs.version }}"
           $numVer = ($ver.TrimStart('v') -split '[-+]')[0]
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
@@ -412,10 +399,8 @@ jobs:
             | **Android (arm64)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-arm64-v8a.apk` | Smaller APK for modern 64-bit phones |
             | **Android (armv7)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-armeabi-v7a.apk` | Older 32-bit Android devices |
             | **Android (x86_64)** | `ferrogram-${{ needs.prepare.outputs.version }}-android-x86_64.apk` | Emulators / x86 devices |
-            | **Android Bundle** | `ferrogram-${{ needs.prepare.outputs.version }}-android.aab` | Play Store bundle format |
             | **Linux (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-x64.tar.gz` | Extract and run `./ferrogram/ferrogram` |
             | **Linux (DEB)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-amd64.deb` | Debian / Ubuntu package (`sudo apt install ./ferrogram-*.deb`) |
-            | **Windows (x64)** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.zip` | Portable — extract all files and run `ferrogram.exe` |
             | **Windows Setup** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe` | Unsigned installer (Inno Setup) |
             | **Windows MSI** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.msi` | Unsigned MSI package (WiX) |
             | **macOS** | `ferrogram-${{ needs.prepare.outputs.version }}-macos.dmg` | Ad-hoc signed; right-click → Open or remove quarantine if Gatekeeper warns |

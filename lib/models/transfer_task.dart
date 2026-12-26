@@ -76,7 +76,7 @@ class TransferTask {
   final String id;
   final String fileName;
   final TransferDirection direction;
-  final int totalBytes;
+  int totalBytes;
   int transferredBytes;
   TransferStatus status;
   String? detail;

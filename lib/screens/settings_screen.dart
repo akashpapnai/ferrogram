@@ -42,6 +42,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final encryptionCard =
                     _buildEncryptionSection(controller, theme);
                 final syncCard = _buildSyncSection(controller, theme);
+                final transfersCard = _buildTransfersSection(controller, theme);
                 final appearanceCard =
                     _buildAppearanceSection(controller, theme);
                 final logoutButton = _buildLogoutButton(controller);
@@ -72,6 +73,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           const SizedBox(height: 24),
                                           syncCard,
                                           const SizedBox(height: 24),
+                                          transfersCard,
+                                          const SizedBox(height: 24),
                                           appearanceCard,
                                         ],
                                       ),
@@ -100,6 +103,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 encryptionCard,
                                 const SizedBox(height: 22),
                                 syncCard,
+                                const SizedBox(height: 22),
+                                transfersCard,
                                 const SizedBox(height: 22),
                                 appearanceCard,
                                 const SizedBox(height: 26),
@@ -303,6 +308,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     controller.busy ? null : controller.pullIndexFromTelegram,
               ),
             ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTransfersSection(DriveController controller, ThemeData theme) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionLabel(theme, 'PARALLEL TRANSFERS'),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Concurrent uploads & downloads',
+                  style: theme.textTheme.bodyLarge?.copyWith(
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Higher values speed up large batches (like 200+ files). Lower it if Telegram rate-limits your account.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                SegmentedButton<int>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment<int>(value: 1, label: Text('1')),
+                    ButtonSegment<int>(value: 2, label: Text('2')),
+                    ButtonSegment<int>(value: 3, label: Text('3')),
+                    ButtonSegment<int>(value: 4, label: Text('4')),
+                    ButtonSegment<int>(value: 6, label: Text('6')),
+                  ],
+                  selected: {
+                    const [1, 2, 3, 4, 6]
+                            .contains(controller.maxConcurrentTransfers)
+                        ? controller.maxConcurrentTransfers
+                        : 4,
+                  },
+                  onSelectionChanged: (selection) {
+                    if (selection.isNotEmpty) {
+                      controller.setMaxConcurrentTransfers(selection.first);
+                    }
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ],

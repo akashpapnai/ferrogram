@@ -12,25 +12,28 @@ class TransfersSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<DriveController>();
-    final transfers = controller.transfers;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
 
-    final activeTasks = transfers.where((t) => t.isActive).toList();
-    final finishedTasks = transfers.where((t) => t.isFinished).toList();
+    return ValueListenableBuilder<int>(
+      valueListenable: controller.transfersTick,
+      builder: (context, _, _) {
+        final transfers = controller.transfers;
+        final activeTasks = transfers.where((t) => t.isActive).toList();
+        final finishedTasks = transfers.where((t) => t.isFinished).toList();
 
-    final totalActiveBytes =
-        activeTasks.fold<int>(0, (sum, t) => sum + t.totalBytes);
-    final doneActiveBytes =
-        activeTasks.fold<int>(0, (sum, t) => sum + t.transferredBytes);
-    final overallProgress = totalActiveBytes > 0
-        ? (doneActiveBytes / totalActiveBytes).clamp(0.0, 1.0)
-        : 0.0;
-    final combinedSpeed = activeTasks
-        .where((t) => t.status == TransferStatus.running)
-        .fold<double>(0, (sum, t) => sum + t.bytesPerSecond);
+        final totalActiveBytes =
+            activeTasks.fold<int>(0, (sum, t) => sum + t.totalBytes);
+        final doneActiveBytes =
+            activeTasks.fold<int>(0, (sum, t) => sum + t.transferredBytes);
+        final overallProgress = totalActiveBytes > 0
+            ? (doneActiveBytes / totalActiveBytes).clamp(0.0, 1.0)
+            : 0.0;
+        final combinedSpeed = activeTasks
+            .where((t) => t.status == TransferStatus.running)
+            .fold<double>(0, (sum, t) => sum + t.bytesPerSecond);
 
-    return SafeArea(
+        return SafeArea(
       child: DraggableScrollableSheet(
         initialChildSize: 0.56,
         minChildSize: 0.36,
@@ -180,35 +183,55 @@ class TransfersSheet extends StatelessWidget {
                         subtitle:
                             'Upload or download files to track live progress here.',
                       )
-                    : ListView(
-                        controller: scrollController,
-                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
-                        children: [
-                          if (activeTasks.isNotEmpty) ...[
-                            if (finishedTasks.isNotEmpty)
-                              _sectionLabel(theme, 'IN PROGRESS'),
-                            for (final task in activeTasks) ...[
-                              _TransferCard(task: task),
-                              const SizedBox(height: 10),
-                            ],
-                          ],
-                          if (finishedTasks.isNotEmpty) ...[
-                            if (activeTasks.isNotEmpty) ...[
-                              const SizedBox(height: 6),
-                              _sectionLabel(theme, 'RECENT'),
-                            ],
-                            for (final task in finishedTasks) ...[
-                              _TransferCard(task: task),
-                              const SizedBox(height: 10),
-                            ],
-                          ],
-                        ],
+                    : Builder(
+                        builder: (context) {
+                          // Build a flat virtualized item list so queues with
+                          // 69–500+ transfers only instantiate visible cards.
+                          final rows = <Object>[];
+                          if (activeTasks.isNotEmpty) {
+                            if (finishedTasks.isNotEmpty) {
+                              rows.add('IN PROGRESS');
+                            }
+                            rows.addAll(activeTasks);
+                          }
+                          if (finishedTasks.isNotEmpty) {
+                            if (activeTasks.isNotEmpty) {
+                              rows.add('RECENT');
+                            }
+                            rows.addAll(finishedTasks);
+                          }
+                          return ListView.builder(
+                            controller: scrollController,
+                            addAutomaticKeepAlives: false,
+                            padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+                            itemCount: rows.length,
+                            itemBuilder: (_, index) {
+                              final entry = rows[index];
+                              if (entry is String) {
+                                return Padding(
+                                  padding: EdgeInsets.only(
+                                    top: index == 0 ? 0 : 6,
+                                  ),
+                                  child: _sectionLabel(theme, entry),
+                                );
+                              }
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: _TransferCard(
+                                  task: entry as TransferTask,
+                                ),
+                              );
+                            },
+                          );
+                        },
                       ),
               ),
             ],
           );
         },
       ),
+    );
+      },
     );
   }
 

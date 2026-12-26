@@ -58,6 +58,15 @@ class TelegramService {
   /// Telegram MTProto upload/download part size (512 KB, divisible by 4096).
   static const int partSize = 512 * 1024;
 
+  /// Telegram MTProto `upload.getFile` supports up to 1 MB on 1 MB-aligned offsets.
+  static const int downloadPartSize = 1024 * 1024;
+
+  /// Number of concurrent 512 KB parts pipelined per uploaded file.
+  static const int uploadPartConcurrency = 6;
+
+  /// Number of concurrent 1 MB parts pipelined per downloaded file.
+  static const int downloadPartConcurrency = 6;
+
   /// Telegram requires `saveBigFilePart` for files > 10 MB.
   static const int bigFileThreshold = 10 * 1024 * 1024;
 
@@ -836,42 +845,74 @@ class TelegramService {
     final totalParts = (totalBytes / partSize).ceil().clamp(1, 4000);
     final isBig = totalBytes > bigFileThreshold;
 
+    // For non-big files (<= 10 MB), overlap MD5 hashing with part uploads.
+    final md5Future = isBig ? null : CryptoService.md5HexAsync(data);
+    md5Future?.ignore();
+
     var sentBytes = 0;
-    for (var part = 0; part < totalParts; part++) {
-      await checkpoint?.call();
+    var nextPart = 0;
+    Object? firstError;
+    StackTrace? firstStackTrace;
 
-      final start = part * partSize;
-      final end = min(start + partSize, totalBytes);
-      final chunk = totalBytes == 0
-          ? Uint8List(0)
-          : Uint8List.sublistView(data, start, end);
+    final workerCount = min(uploadPartConcurrency, totalParts);
+    Future<void> runUploadWorker() async {
+      while (firstError == null) {
+        final part = nextPart++;
+        if (part >= totalParts) return;
 
-      final res = await _callWithRetry(
-        (c) => isBig
-            ? c.upload.saveBigFilePart(
-                fileId: fileId,
-                filePart: part,
-                fileTotalParts: totalParts,
-                bytes: chunk,
-              )
-            : c.upload.saveFilePart(
-                fileId: fileId,
-                filePart: part,
-                bytes: chunk,
-              ),
-        onFloodWait: onFloodWait,
-      );
+        try {
+          await checkpoint?.call();
+          if (firstError != null) return;
 
-      if (res.error != null) {
-        throw TelegramAuthException(
-          'Upload failed on part ${part + 1}/$totalParts: ${res.error!.errorMessage}',
-          code: res.error!.errorCode,
-          rawMessage: res.error!.errorMessage,
-        );
+          final start = part * partSize;
+          final end = min(start + partSize, totalBytes);
+          final chunk = totalBytes == 0
+              ? Uint8List(0)
+              : Uint8List.sublistView(data, start, end);
+
+          final res = await _callWithRetry(
+            (c) => isBig
+                ? c.upload.saveBigFilePart(
+                    fileId: fileId,
+                    filePart: part,
+                    fileTotalParts: totalParts,
+                    bytes: chunk,
+                  )
+                : c.upload.saveFilePart(
+                    fileId: fileId,
+                    filePart: part,
+                    bytes: chunk,
+                  ),
+            onFloodWait: onFloodWait,
+          );
+
+          if (res.error != null) {
+            throw TelegramAuthException(
+              'Upload failed on part ${part + 1}/$totalParts: ${res.error!.errorMessage}',
+              code: res.error!.errorCode,
+              rawMessage: res.error!.errorMessage,
+            );
+          }
+
+          sentBytes += chunk.length;
+          if (firstError == null) {
+            onProgress?.call(sentBytes, totalBytes);
+          }
+        } catch (error, stackTrace) {
+          if (firstError == null) {
+            firstError = error;
+            firstStackTrace = stackTrace;
+          }
+          return;
+        }
       }
+    }
 
-      sentBytes += chunk.length;
-      onProgress?.call(sentBytes, totalBytes);
+    await Future.wait(
+      List.generate(workerCount, (_) => runUploadWorker(), growable: false),
+    );
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStackTrace!);
     }
 
     await checkpoint?.call();
@@ -882,7 +923,7 @@ class TelegramService {
             id: fileId,
             parts: totalParts,
             name: fileName,
-            md5Checksum: CryptoService.md5Hex(data),
+            md5Checksum: await md5Future!,
           );
 
     final mediaRes = await _callWithRetry(
@@ -1023,45 +1064,136 @@ class TelegramService {
     );
 
     final total = doc.size;
-    final builder = BytesBuilder(copy: false);
-    var offset = 0;
+    if (total <= 0) return Uint8List(0);
 
-    while (offset < total) {
-      await checkpoint?.call();
+    final totalParts = (total / downloadPartSize).ceil();
+    final parts = List<Uint8List?>.filled(totalParts, null);
+    var receivedBytes = 0;
+    var nextPart = 0;
+    Object? firstError;
+    StackTrace? firstStackTrace;
 
-      final res = await _callWithRetry(
-        (c) => c.upload.getFile(
-          precise: true,
-          cdnSupported: false,
-          location: location,
-          offset: offset,
-          limit: partSize,
-        ),
-        onFloodWait: onFloodWait,
-      );
+    final workerCount = min(downloadPartConcurrency, totalParts);
+    Future<void> runDownloadWorker() async {
+      while (firstError == null) {
+        final part = nextPart++;
+        if (part >= totalParts) return;
 
-      if (res.error != null) {
-        final err = res.error!;
-        throw TelegramAuthException(
-          'Download failed at byte $offset: ${err.errorMessage}',
-          code: err.errorCode,
-          rawMessage: err.errorMessage,
-        );
+        final start = part * downloadPartSize;
+        final partEnd = min(start + downloadPartSize, total);
+        final expectedLen = partEnd - start;
+
+        try {
+          await checkpoint?.call();
+          if (firstError != null) return;
+
+          final firstLimit =
+              expectedLen <= partSize ? partSize : downloadPartSize;
+          final firstRes = await _callWithRetry(
+            (c) => c.upload.getFile(
+              precise: true,
+              cdnSupported: false,
+              location: location,
+              offset: start,
+              limit: firstLimit,
+            ),
+            onFloodWait: onFloodWait,
+          );
+
+          if (firstRes.error != null) {
+            final err = firstRes.error!;
+            throw TelegramAuthException(
+              'Download failed at byte $start: ${err.errorMessage}',
+              code: err.errorCode,
+              rawMessage: err.errorMessage,
+            );
+          }
+
+          final firstFile = firstRes.result;
+          if (firstFile is! t.UploadFile) {
+            throw TelegramAuthException(
+              'Unexpected download response type: ${firstFile.runtimeType}',
+            );
+          }
+
+          final firstBytes = firstFile.bytes;
+          receivedBytes += firstBytes.length;
+          if (firstError == null && firstBytes.isNotEmpty) {
+            onProgress?.call(min(receivedBytes, total), total);
+          }
+
+          if (firstBytes.length >= expectedLen || firstBytes.isEmpty) {
+            parts[part] = firstBytes;
+          } else {
+            // Handle rare short responses by reading the remainder of this
+            // 1 MB slot with 512 KB parts before assembling strictly in order.
+            final partBuilder = BytesBuilder(copy: false)..add(firstBytes);
+            var partOffset = start + firstBytes.length;
+            while (partOffset < partEnd) {
+              await checkpoint?.call();
+              if (firstError != null) return;
+
+              final res = await _callWithRetry(
+                (c) => c.upload.getFile(
+                  precise: true,
+                  cdnSupported: false,
+                  location: location,
+                  offset: partOffset,
+                  limit: partSize,
+                ),
+                onFloodWait: onFloodWait,
+              );
+
+              if (res.error != null) {
+                final err = res.error!;
+                throw TelegramAuthException(
+                  'Download failed at byte $partOffset: ${err.errorMessage}',
+                  code: err.errorCode,
+                  rawMessage: err.errorMessage,
+                );
+              }
+
+              final file = res.result;
+              if (file is! t.UploadFile) {
+                throw TelegramAuthException(
+                  'Unexpected download response type: ${file.runtimeType}',
+                );
+              }
+              if (file.bytes.isEmpty) break;
+
+              partBuilder.add(file.bytes);
+              partOffset += file.bytes.length;
+              receivedBytes += file.bytes.length;
+              if (firstError == null) {
+                onProgress?.call(min(receivedBytes, total), total);
+              }
+            }
+            parts[part] = partBuilder.toBytes();
+          }
+        } catch (error, stackTrace) {
+          if (firstError == null) {
+            firstError = error;
+            firstStackTrace = stackTrace;
+          }
+          return;
+        }
       }
-
-      final file = res.result;
-      if (file is! t.UploadFile) {
-        throw TelegramAuthException(
-          'Unexpected download response type: ${file.runtimeType}',
-        );
-      }
-      if (file.bytes.isEmpty) break;
-
-      builder.add(file.bytes);
-      offset += file.bytes.length;
-      onProgress?.call(min(offset, total), total);
     }
 
+    await Future.wait(
+      List.generate(workerCount, (_) => runDownloadWorker(), growable: false),
+    );
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError!, firstStackTrace!);
+    }
+
+    final builder = BytesBuilder(copy: false);
+    for (var i = 0; i < totalParts; i++) {
+      final chunk = parts[i];
+      if (chunk != null && chunk.isNotEmpty) {
+        builder.add(chunk);
+      }
+    }
     return builder.toBytes();
   }
 
@@ -1258,6 +1390,8 @@ class TelegramService {
           offset: offset,
           limit: partSize,
         ),
+        maxRetries: 2,
+        timeout: const Duration(seconds: 15),
       );
 
       final err = res.error;

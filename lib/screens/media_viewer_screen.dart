@@ -266,8 +266,28 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
   }
 
+  bool _lastVideoPlaying = false;
+  bool _lastVideoBuffering = false;
+  bool _lastVideoMuted = false;
+  bool _lastVideoInitialized = false;
+
   void _onVideoTick() {
-    if (mounted) setState(() {});
+    final vp = _videoCtrl;
+    if (!mounted || vp == null) return;
+    final v = vp.value;
+    final muted = v.volume == 0;
+    // Avoid rebuilding the entire MediaViewerScreen on every position tick;
+    // only rebuild when playback state changes (progress bar updates locally).
+    if (v.isPlaying != _lastVideoPlaying ||
+        v.isBuffering != _lastVideoBuffering ||
+        muted != _lastVideoMuted ||
+        v.isInitialized != _lastVideoInitialized) {
+      _lastVideoPlaying = v.isPlaying;
+      _lastVideoBuffering = v.isBuffering;
+      _lastVideoMuted = muted;
+      _lastVideoInitialized = v.isInitialized;
+      setState(() {});
+    }
   }
 
   Future<void> _openInSystemPlayer() async {
@@ -957,11 +977,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                       const SizedBox(height: 6),
                       Row(
                         children: [
-                          Text(
-                            '${_formatDuration(position)} / ${_formatDuration(duration)}',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
+                          ValueListenableBuilder<VideoPlayerValue>(
+                            valueListenable: vp,
+                            builder: (_, v, _) => Text(
+                              '${_formatDuration(v.position)} / ${_formatDuration(v.duration)}',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                              ),
                             ),
                           ),
                           const Spacer(),

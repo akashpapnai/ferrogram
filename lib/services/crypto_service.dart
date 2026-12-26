@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -24,12 +25,6 @@ class CryptoService {
   static const int _headerLength = 4 + 1 + _saltLength + _nonceLength + _macLength;
   static const int _pbkdf2Iterations = 100000;
 
-  final AesGcm _aesGcm = AesGcm.with256bits();
-  final Pbkdf2 _pbkdf2 = Pbkdf2(
-    macAlgorithm: Hmac.sha256(),
-    iterations: _pbkdf2Iterations,
-    bits: 256,
-  );
   final Random _random = Random.secure();
 
   Uint8List _randomBytes(int length) {
@@ -40,13 +35,6 @@ class CryptoService {
     return out;
   }
 
-  Future<SecretKey> _deriveKey(String passphrase, List<int> salt) {
-    return _pbkdf2.deriveKey(
-      secretKey: SecretKey(utf8.encode(passphrase)),
-      nonce: salt,
-    );
-  }
-
   bool isEncryptedBlob(Uint8List data) {
     if (data.length < _headerLength) return false;
     for (var i = 0; i < _magic.length; i++) {
@@ -55,12 +43,30 @@ class CryptoService {
     return data[4] == _version;
   }
 
-  Future<Uint8List> encrypt(Uint8List plaintext, String passphrase) async {
+  Future<Uint8List> encrypt(Uint8List plaintext, String passphrase) {
+    // Run PBKDF2 (100k iterations) + AES-256-GCM off the UI isolate so bulk
+    // encrypted uploads never drop frames or freeze the app.
     final salt = _randomBytes(_saltLength);
     final nonce = _randomBytes(_nonceLength);
-    final key = await _deriveKey(passphrase, salt);
+    return Isolate.run(() => _encryptInIsolate(plaintext, passphrase, salt, nonce));
+  }
 
-    final box = await _aesGcm.encrypt(
+  static Future<Uint8List> _encryptInIsolate(
+    Uint8List plaintext,
+    String passphrase,
+    Uint8List salt,
+    Uint8List nonce,
+  ) async {
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: _pbkdf2Iterations,
+      bits: 256,
+    );
+    final key = await pbkdf2.deriveKey(
+      secretKey: SecretKey(utf8.encode(passphrase)),
+      nonce: salt,
+    );
+    final box = await AesGcm.with256bits().encrypt(
       plaintext,
       secretKey: key,
       nonce: nonce,
@@ -76,10 +82,17 @@ class CryptoService {
     return out.toBytes();
   }
 
-  Future<Uint8List> decrypt(Uint8List envelope, String passphrase) async {
+  Future<Uint8List> decrypt(Uint8List envelope, String passphrase) {
     if (!isEncryptedBlob(envelope)) {
       throw const FormatException('Not a valid FerroGram encrypted payload.');
     }
+    return Isolate.run(() => _decryptInIsolate(envelope, passphrase));
+  }
+
+  static Future<Uint8List> _decryptInIsolate(
+    Uint8List envelope,
+    String passphrase,
+  ) async {
     final saltStart = 5;
     final nonceStart = saltStart + _saltLength;
     final macStart = nonceStart + _nonceLength;
@@ -90,13 +103,21 @@ class CryptoService {
     final macBytes = envelope.sublist(macStart, cipherStart);
     final cipherText = envelope.sublist(cipherStart);
 
-    final key = await _deriveKey(passphrase, salt);
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: _pbkdf2Iterations,
+      bits: 256,
+    );
+    final key = await pbkdf2.deriveKey(
+      secretKey: SecretKey(utf8.encode(passphrase)),
+      nonce: salt,
+    );
     final secretBox = SecretBox(
       cipherText,
       nonce: nonce,
       mac: Mac(macBytes),
     );
-    final clear = await _aesGcm.decrypt(secretBox, secretKey: key);
+    final clear = await AesGcm.with256bits().decrypt(secretBox, secretKey: key);
     return Uint8List.fromList(clear);
   }
 
@@ -106,5 +127,12 @@ class CryptoService {
 
   static String md5Hex(List<int> bytes) {
     return crypto.md5.convert(bytes).toString();
+  }
+
+  static Future<String> md5HexAsync(Uint8List bytes) {
+    if (bytes.length < 256 * 1024) {
+      return Future.value(md5Hex(bytes));
+    }
+    return Isolate.run(() => crypto.md5.convert(bytes).toString());
   }
 }

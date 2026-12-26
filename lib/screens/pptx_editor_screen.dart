@@ -9,6 +9,7 @@ import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../services/pptx_codec.dart';
 import '../state/drive_controller.dart';
+import '../widgets/text_input_dialog.dart';
 
 class PptxEditorScreen extends StatefulWidget {
   const PptxEditorScreen({
@@ -404,66 +405,28 @@ class _PptxEditorScreenState extends State<PptxEditorScreen> {
     final current = PptxCodec.stripPptxExtension(
       PptxCodec.ensurePptxExtension(_titleCtrl.text),
     );
-    final ctrl = TextEditingController(text: '$current (copy)');
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Save a copy in Drive'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Presentation name',
-            suffixText: '.pptx',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Save copy'),
-          ),
-        ],
-      ),
+      title: 'Save a copy in Drive',
+      labelText: 'Presentation name',
+      initialValue: '$current (copy)',
+      suffixText: '.pptx',
+      confirmLabel: 'Save copy',
     );
-    ctrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       await _savePresentation(overrideFileName: chosen, saveAsCopy: true);
     }
   }
 
   Future<void> _showRenameDialog() async {
-    final ctrl = TextEditingController(text: _titleCtrl.text);
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename presentation'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Presentation name',
-            suffixText: '.pptx',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text),
-            child: const Text('Apply'),
-          ),
-        ],
-      ),
+      title: 'Rename presentation',
+      labelText: 'Presentation name',
+      initialValue: _titleCtrl.text,
+      suffixText: '.pptx',
+      confirmLabel: 'Apply',
     );
-    ctrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       setState(() {
         _titleCtrl.text = PptxCodec.stripPptxExtension(chosen.trim());

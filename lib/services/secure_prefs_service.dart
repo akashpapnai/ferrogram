@@ -12,6 +12,7 @@ class SecurePrefsService {
   static const _darkModeKey = 'ferrogram_dark_mode_v1';
   static const _themeModeKey = 'ferrogram_theme_mode_v1';
   static const _gridViewKey = 'ferrogram_grid_view_v1';
+  static const _maxConcurrentTransfersKey = 'ferrogram_max_concurrent_transfers_v1';
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
@@ -85,6 +86,20 @@ class SecurePrefsService {
     return _storage.write(
       key: _gridViewKey,
       value: isGrid ? 'true' : 'false',
+    );
+  }
+
+  Future<int> loadMaxConcurrentTransfers() async {
+    final raw = await _storage.read(key: _maxConcurrentTransfersKey);
+    final parsed = raw == null ? null : int.tryParse(raw);
+    if (parsed == null) return 4;
+    return parsed.clamp(1, 6);
+  }
+
+  Future<void> saveMaxConcurrentTransfers(int value) {
+    return _storage.write(
+      key: _maxConcurrentTransfersKey,
+      value: value.clamp(1, 6).toString(),
     );
   }
 }

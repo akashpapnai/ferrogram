@@ -15,6 +15,7 @@ import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../state/drive_controller.dart';
 import '../widgets/styled_paragraph_controller.dart';
+import '../widgets/text_input_dialog.dart';
 
 class _EditorBlock {
   _EditorBlock({
@@ -755,66 +756,28 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
 
   Future<void> _showSaveAsCopyDialog() async {
     final suggested = '${DocxCodec.stripDocxExtension(DocxCodec.ensureDocxExtension(_titleCtrl.text))} (copy)';
-    final textCtrl = TextEditingController(text: suggested);
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Save a copy in Drive'),
-        content: TextField(
-          controller: textCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Document name',
-            suffixText: '.docx',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, textCtrl.text),
-            child: const Text('Save copy'),
-          ),
-        ],
-      ),
+      title: 'Save a copy in Drive',
+      labelText: 'Document name',
+      initialValue: suggested,
+      suffixText: '.docx',
+      confirmLabel: 'Save copy',
     );
-    textCtrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       await _saveDocument(overrideFileName: chosen, saveAsCopy: true);
     }
   }
 
   Future<void> _showRenameDialog() async {
-    final textCtrl = TextEditingController(text: _titleCtrl.text);
-    final chosen = await showDialog<String>(
+    final chosen = await showFerroTextInputDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename document'),
-        content: TextField(
-          controller: textCtrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Document name',
-            suffixText: '.docx',
-          ),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, textCtrl.text),
-            child: const Text('Apply'),
-          ),
-        ],
-      ),
+      title: 'Rename document',
+      labelText: 'Document name',
+      initialValue: _titleCtrl.text,
+      suffixText: '.docx',
+      confirmLabel: 'Apply',
     );
-    textCtrl.dispose();
     if (chosen != null && chosen.trim().isNotEmpty) {
       setState(() {
         _titleCtrl.text = DocxCodec.stripDocxExtension(chosen.trim());
