@@ -487,11 +487,14 @@ class DriveController extends ChangeNotifier {
     required int apiId,
     required String apiHash,
   }) {
+    final trimmedHash = apiHash.trim();
     _pendingApiId = apiId;
-    _pendingApiHash = apiHash.trim();
+    _pendingApiHash = trimmedHash;
     _error = null;
     _authStep = AuthStep.phone;
     notifyListeners();
+    // Pre-connect and run the DH handshake while the user types their phone number.
+    _telegram.prewarmForLogin(apiId: apiId, apiHash: trimmedHash);
   }
 
   void backToCredentials() {
@@ -517,11 +520,12 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
 
     try {
+      final initialDc = TelegramService.inferDcForPhone(phoneNumber);
       final baseSession = TelegramSessionData(
         apiId: apiId,
         apiHash: apiHash,
-        dcId: 2,
-        dcIp: TelegramService.defaultDcIps[2]!,
+        dcId: initialDc,
+        dcIp: TelegramService.defaultDcIps[initialDc]!,
         dcPort: 443,
       );
       _session = await _telegram.sendLoginCode(

@@ -302,43 +302,264 @@ class TelegramService {
     throw TelegramAuthException('Exceeded retry attempts on Telegram API.');
   }
 
+  final Map<String, String> _loginAuthKeyCache = {};
+  Future<TelegramSessionData?>? _prewarmFuture;
+  String? _prewarmKey;
+  int _prewarmGeneration = 0;
+
+  /// Picks a likely initial Telegram DC from the device timezone offset so
+  /// prewarming usually lands on the user's home DC without a redirect.
+  static int inferDcFromTimezone() {
+    final offsetHours = DateTime.now().timeZoneOffset.inMinutes / 60.0;
+    if (offsetHours >= 5.0 && offsetHours <= 12.0) return 5; // Asia / Oceania
+    if (offsetHours <= -3.0 && offsetHours >= -10.0) return 1; // Americas
+    return 2; // Europe / Africa / Middle East
+  }
+
+  /// Picks a likely initial Telegram DC from an international phone number.
+  /// Telegram still redirects transparently via `PHONE_MIGRATE_X` if needed.
+  static int inferDcForPhone(String phone, {int? fallbackDc}) {
+    final digits = phone.replaceAll(RegExp(r'[^0-9]'), '');
+    if (digits.isNotEmpty) {
+      const asiaPrefixes = [
+        '880', '886', '852', '853', '855', '856', '977', '976', '975', '960',
+        '91', '60', '61', '62', '63', '64', '65', '66', '81', '82', '84', '86',
+        '92', '94', '95',
+      ];
+      for (final prefix in asiaPrefixes) {
+        if (digits.startsWith(prefix)) return 5;
+      }
+      if (digits.startsWith('1')) return 1;
+    }
+    return fallbackDc ?? inferDcFromTimezone();
+  }
+
+  /// Starts TCP + DH authorization in the background while the user is typing
+  /// their phone number so tapping "Send Code" avoids waiting for the handshake.
+  void prewarmForLogin({
+    required int apiId,
+    required String apiHash,
+    int? dcId,
+  }) {
+    final targetDc = dcId ?? inferDcFromTimezone();
+    final key = '$apiId:$apiHash:$targetDc';
+    if (_client != null &&
+        _session?.apiId == apiId &&
+        _session?.apiHash == apiHash &&
+        _session?.dcId == targetDc) {
+      return;
+    }
+    if (_prewarmKey == key && _prewarmFuture != null) return;
+
+    final cachedKey = _loginAuthKeyCache['$apiId:$targetDc'];
+    final session = TelegramSessionData(
+      apiId: apiId,
+      apiHash: apiHash,
+      dcId: targetDc,
+      dcIp: _resolveDcIp(targetDc),
+      dcPort: _resolveDcPort(targetDc),
+      authKeyJson: cachedKey,
+    );
+
+    _prewarmKey = key;
+    final gen = ++_prewarmGeneration;
+    late final Future<TelegramSessionData?> future;
+    future = _connectWithInitQuery<t.Config>(
+      session: session,
+      query: const t.HelpGetConfig(),
+      abortIf: () => gen != _prewarmGeneration,
+    ).then<TelegramSessionData?>((res) {
+      if (gen != _prewarmGeneration) return null;
+      final config = res.result.result;
+      if (config != null) {
+        _dcOptions
+          ..clear()
+          ..addAll(config.dcOptions.whereType<t.DcOption>());
+      }
+      return res.session;
+    }).catchError((Object _) {
+      return null;
+    });
+    future.whenComplete(() {
+      if (identical(_prewarmFuture, future)) {
+        _prewarmFuture = null;
+        _prewarmKey = null;
+      }
+    });
+    _prewarmFuture = future;
+  }
+
+  /// Connects (or reuses an existing live session) and executes [query]
+  /// directly inside `initConnection` to save an extra round-trip.
+  Future<({TelegramSessionData session, t.Result<T> result})>
+      _connectWithInitQuery<T extends t.TlObject>({
+    required TelegramSessionData session,
+    required t.TlMethod query,
+    bool Function()? abortIf,
+  }) async {
+    if (abortIf?.call() ?? false) {
+      throw StateError('Connection attempt superseded.');
+    }
+    await disconnect();
+    if (abortIf?.call() ?? false) {
+      throw StateError('Connection attempt superseded.');
+    }
+    _session = session;
+
+    final rawSocket = await Socket.connect(
+      session.dcIp,
+      session.dcPort,
+      timeout: const Duration(seconds: 20),
+    );
+    if (abortIf?.call() ?? false) {
+      rawSocket.destroy();
+      throw StateError('Connection attempt superseded.');
+    }
+    try {
+      rawSocket.setOption(SocketOption.tcpNoDelay, true);
+    } catch (_) {}
+
+    late final TelegramIoSocket ioSocket;
+    ioSocket = TelegramIoSocket(
+      rawSocket,
+      onDisconnected: () {
+        if (identical(_socket, ioSocket)) {
+          _socket = null;
+          _client = null;
+        }
+      },
+    );
+    _socket = ioSocket;
+
+    final obfuscation = tg.Obfuscation.random(false, session.dcId);
+    final idGenerator = tg.MessageIdGenerator();
+    await ioSocket.send(obfuscation.preamble);
+
+    final cacheKey = '${session.apiId}:${session.dcId}';
+    final authKeyStr = session.authKeyJson ?? _loginAuthKeyCache[cacheKey];
+    tg.AuthorizationKey authKey;
+    if (authKeyStr != null && authKeyStr.isNotEmpty) {
+      authKey = tg.AuthorizationKey.fromJson(
+        jsonDecode(authKeyStr) as Map<String, dynamic>,
+      );
+    } else {
+      authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
+          .timeout(const Duration(seconds: 25));
+      _loginAuthKeyCache[cacheKey] = authKey.toString();
+    }
+    if (abortIf?.call() ?? false) {
+      await ioSocket.close();
+      throw StateError('Connection attempt superseded.');
+    }
+
+    final client = tg.Client(
+      socket: ioSocket,
+      obfuscation: obfuscation,
+      authorizationKey: authKey,
+      idGenerator: idGenerator,
+    );
+    _client = client;
+    _listenToRealtimeUpdates(client);
+
+    final initResult = await client
+        .initConnection<T>(
+          apiId: session.apiId,
+          deviceModel: Platform.operatingSystem,
+          systemVersion: Platform.operatingSystemVersion,
+          appVersion: '0.1.0',
+          systemLangCode: 'en',
+          langPack: '',
+          langCode: 'en',
+          query: query,
+        )
+        .timeout(const Duration(seconds: 25));
+
+    final updated = session.copyWith(authKeyJson: authKey.toString());
+    _session = updated;
+    return (session: updated, result: initResult);
+  }
+
   /// Step 1 of Telegram login: sends an OTP code to [phoneNumber].
-  /// Handles DC migration (`PHONE_MIGRATE_X` / `NETWORK_MIGRATE_X`) transparently.
+  /// Reuses a prewarmed DC connection when available and combines
+  /// `initConnection` + `auth.sendCode` on fresh/migrated DCs to save RTTs.
   Future<TelegramSessionData> sendLoginCode({
     required TelegramSessionData session,
     required String phoneNumber,
   }) async {
-    var activeSession = await connect(session);
     final normalizedPhone = phoneNumber.trim();
+    final initialDc = inferDcForPhone(
+      normalizedPhone,
+      fallbackDc: session.dcId,
+    );
+    final prewarmKey = '${session.apiId}:${session.apiHash}:$initialDc';
+
+    if (_prewarmFuture != null && _prewarmKey == prewarmKey) {
+      await _prewarmFuture;
+    } else {
+      // Cancel any in-flight prewarm for a different DC so it cannot replace
+      // the active login connection.
+      _prewarmGeneration++;
+      _prewarmFuture = null;
+      _prewarmKey = null;
+    }
+
+    var activeSession = session.copyWith(
+      dcId: initialDc,
+      dcIp: _resolveDcIp(initialDc),
+      dcPort: _resolveDcPort(initialDc),
+      authKeyJson: _loginAuthKeyCache['${session.apiId}:$initialDc'] ??
+          (initialDc == session.dcId ? session.authKeyJson : null),
+    );
+
+    final sendCodeQuery = t.AuthSendCode(
+      phoneNumber: normalizedPhone,
+      apiId: activeSession.apiId,
+      apiHash: activeSession.apiHash,
+      settings: const t.CodeSettings(
+        allowFlashcall: false,
+        currentNumber: false,
+        allowAppHash: false,
+        allowMissedCall: false,
+        allowFirebase: false,
+        unknownNumber: false,
+      ),
+    );
 
     for (var hop = 0; hop < 3; hop++) {
-      final res = await _callWithRetry(
-        (c) => c.auth.sendCode(
-          phoneNumber: normalizedPhone,
-          apiId: activeSession.apiId,
-          apiHash: activeSession.apiHash,
-          settings: const t.CodeSettings(
-            allowFlashcall: false,
-            currentNumber: false,
-            allowAppHash: false,
-            allowMissedCall: false,
-            allowFirebase: false,
-            unknownNumber: false,
+      t.Result<t.AuthSentCodeBase> res;
+      final canReuse = _client != null &&
+          _session?.apiId == activeSession.apiId &&
+          _session?.apiHash == activeSession.apiHash &&
+          _session?.dcId == activeSession.dcId;
+
+      if (canReuse) {
+        res = await _callWithRetry(
+          (c) => c.auth.sendCode(
+            phoneNumber: normalizedPhone,
+            apiId: activeSession.apiId,
+            apiHash: activeSession.apiHash,
+            settings: sendCodeQuery.settings,
           ),
-        ),
-      );
+        );
+      } else {
+        final combined = await _connectWithInitQuery<t.AuthSentCodeBase>(
+          session: activeSession,
+          query: sendCodeQuery,
+        );
+        activeSession = combined.session;
+        res = combined.result;
+      }
 
       final err = res.error;
       if (err != null) {
         final targetDc = _extractMigrationDc(err.errorMessage);
         if (targetDc != null && targetDc != activeSession.dcId) {
-          final migrated = activeSession.copyWith(
+          activeSession = activeSession.copyWith(
             dcId: targetDc,
             dcIp: _resolveDcIp(targetDc),
             dcPort: _resolveDcPort(targetDc),
             clearAuthKey: true,
           );
-          activeSession = await connect(migrated);
           continue;
         }
         throw TelegramAuthException(

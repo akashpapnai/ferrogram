@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../models/country_dial_code.dart';
 import '../state/drive_controller.dart';
 
 class OnboardingScreen extends StatefulWidget {
@@ -22,6 +23,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   final _phoneCtrl = TextEditingController();
   final _codeCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
+  CountryDialCode _selectedCountry = CountryDialCode.detectDefault();
   bool _obscurePassword = true;
 
   @override
@@ -393,6 +395,46 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     );
   }
 
+  String _buildFullPhoneNumber() {
+    final raw = _phoneCtrl.text.trim();
+    final parsed = CountryDialCode.tryParseInternational(raw);
+    if (parsed != null) {
+      return '+${parsed.country.dialCode}${parsed.nationalDigits}';
+    }
+    final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
+    return '+${_selectedCountry.dialCode}$digits';
+  }
+
+  void _onPhoneChanged(String value) {
+    final parsed = CountryDialCode.tryParseInternational(value);
+    if (parsed != null && parsed.nationalDigits.isNotEmpty) {
+      setState(() {
+        _selectedCountry = parsed.country;
+        _phoneCtrl.value = TextEditingValue(
+          text: parsed.nationalDigits,
+          selection: TextSelection.collapsed(
+            offset: parsed.nationalDigits.length,
+          ),
+        );
+      });
+    }
+  }
+
+  Future<void> _showCountryPicker() async {
+    final picked = await showDialog<CountryDialCode>(
+      context: context,
+      builder: (ctx) => _CountryPickerDialog(selected: _selectedCountry),
+    );
+    if (picked != null && mounted) {
+      setState(() => _selectedCountry = picked);
+    }
+  }
+
+  void _submitPhoneLogin(DriveController controller) {
+    if (controller.busy || !_phoneFormKey.currentState!.validate()) return;
+    controller.startPhoneLogin(phoneNumber: _buildFullPhoneNumber());
+  }
+
   Widget _buildPhoneStep(DriveController controller) {
     final theme = Theme.of(context);
     return Form(
@@ -408,44 +450,80 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            'Enter the phone number associated with your Telegram account (including country code).',
+            'Select your country and enter the phone number associated with your Telegram account.',
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
             ),
           ),
           const SizedBox(height: 18),
-          TextFormField(
-            controller: _phoneCtrl,
-            keyboardType: TextInputType.phone,
-            autofocus: true,
-            decoration: const InputDecoration(
-              labelText: 'Phone Number',
-              hintText: '+1 555 000 0000',
-              prefixIcon: Icon(Icons.phone_outlined),
-            ),
-            validator: (v) {
-              if (v == null || v.trim().length < 7) {
-                return 'Enter your phone number with country code';
-              }
-              return null;
-            },
-            onFieldSubmitted: (_) {
-              if (controller.busy || !_phoneFormKey.currentState!.validate()) {
-                return;
-              }
-              controller.startPhoneLogin(phoneNumber: _phoneCtrl.text.trim());
-            },
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Tooltip(
+                message: 'Select country (${_selectedCountry.name})',
+                child: InkWell(
+                  onTap: controller.busy ? null : _showCountryPicker,
+                  borderRadius: BorderRadius.circular(12),
+                  child: InputDecorator(
+                    decoration: const InputDecoration(
+                      labelText: 'Country',
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 14,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _selectedCountry.flag,
+                          style: const TextStyle(fontSize: 18),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _selectedCountry.displayDialCode,
+                          style: theme.textTheme.bodyLarge?.copyWith(
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        const Icon(Icons.arrow_drop_down_rounded, size: 22),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextFormField(
+                  controller: _phoneCtrl,
+                  keyboardType: TextInputType.phone,
+                  autofocus: true,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'[0-9\s\-()+]')),
+                  ],
+                  decoration: const InputDecoration(
+                    labelText: 'Phone Number',
+                    hintText: '555 000 0000',
+                    prefixIcon: Icon(Icons.phone_outlined),
+                  ),
+                  onChanged: _onPhoneChanged,
+                  validator: (v) {
+                    final digits = (v ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+                    final totalLength = _selectedCountry.dialCode.length + digits.length;
+                    if (digits.length < 5 || totalLength > 15) {
+                      return 'Enter a valid phone number';
+                    }
+                    return null;
+                  },
+                  onFieldSubmitted: (_) => _submitPhoneLogin(controller),
+                ),
+              ),
+            ],
           ),
           const SizedBox(height: 20),
           FilledButton.icon(
-            onPressed: controller.busy
-                ? null
-                : () {
-                    if (!_phoneFormKey.currentState!.validate()) return;
-                    controller.startPhoneLogin(
-                      phoneNumber: _phoneCtrl.text.trim(),
-                    );
-                  },
+            onPressed: controller.busy ? null : () => _submitPhoneLogin(controller),
             icon: controller.busy
                 ? const SizedBox(
                     width: 18,
@@ -628,6 +706,147 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
         else
           const Center(child: CircularProgressIndicator()),
       ],
+    );
+  }
+}
+
+class _CountryPickerDialog extends StatefulWidget {
+  const _CountryPickerDialog({required this.selected});
+
+  final CountryDialCode selected;
+
+  @override
+  State<_CountryPickerDialog> createState() => _CountryPickerDialogState();
+}
+
+class _CountryPickerDialogState extends State<_CountryPickerDialog> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final normalized = _query.trim().toLowerCase();
+    final filtered = normalized.isEmpty
+        ? CountryDialCode.all
+        : CountryDialCode.all.where((c) {
+            return c.name.toLowerCase().contains(normalized) ||
+                c.isoCode.toLowerCase().contains(normalized) ||
+                c.dialCode.contains(normalized.replaceFirst('+', ''));
+          }).toList();
+
+    return Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420, maxHeight: 540),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Select country',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _searchCtrl,
+                autofocus: true,
+                decoration: InputDecoration(
+                  hintText: 'Search country or code (e.g. India, +91)',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  isDense: true,
+                  suffixIcon: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.clear_rounded, size: 18),
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _query = '');
+                          },
+                        ),
+                ),
+                onChanged: (v) => setState(() => _query = v),
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: filtered.isEmpty
+                    ? Center(
+                        child: Text(
+                          'No matching countries',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurface
+                                .withValues(alpha: 0.6),
+                          ),
+                        ),
+                      )
+                    : ListView.builder(
+                        itemCount: filtered.length,
+                        itemBuilder: (ctx, i) {
+                          final country = filtered[i];
+                          final isSelected =
+                              country.isoCode == widget.selected.isoCode;
+                          return ListTile(
+                            dense: true,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            selected: isSelected,
+                            leading: Text(
+                              country.flag,
+                              style: const TextStyle(fontSize: 22),
+                            ),
+                            title: Text(country.name),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  country.displayDialCode,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: isSelected
+                                        ? theme.colorScheme.primary
+                                        : theme.colorScheme.onSurface
+                                            .withValues(alpha: 0.7),
+                                  ),
+                                ),
+                                if (isSelected) ...[
+                                  const SizedBox(width: 6),
+                                  Icon(
+                                    Icons.check_rounded,
+                                    size: 18,
+                                    color: theme.colorScheme.primary,
+                                  ),
+                                ],
+                              ],
+                            ),
+                            onTap: () => Navigator.pop(context, country),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
