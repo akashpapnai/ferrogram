@@ -10,9 +10,13 @@ import 'package:ferrogram/models/telegram_session.dart';
 import 'package:ferrogram/models/transfer_task.dart';
 import 'package:ferrogram/services/crypto_service.dart';
 import 'package:ferrogram/services/database_service.dart';
+import 'package:ferrogram/services/docx_codec.dart';
 import 'package:ferrogram/services/format_utils.dart';
 import 'package:ferrogram/services/spreadsheet_parser.dart';
 import 'package:ferrogram/services/telegram_socket.dart';
+import 'package:ferrogram/widgets/context_menu.dart';
+import 'package:ferrogram/widgets/styled_paragraph_controller.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -526,5 +530,228 @@ void main() {
       expect(sheet.rows.first, ['Index', 'Value']);
       expect(sheet.rows.last, ['499', 'row_499']);
     });
+  });
+
+  group('DocxCodec', () {
+    test('round-trips rich paragraphs, inline styles, lists, quotes, and alignment',
+        () {
+      const original = DocxDocument(
+        title: 'Project Spec',
+        paragraphs: [
+          DocxParagraph(
+            type: DocxBlockType.heading1,
+            align: DocxAlign.center,
+            runs: [DocxRun(text: 'Project Spec')],
+          ),
+          DocxParagraph(
+            type: DocxBlockType.paragraph,
+            align: DocxAlign.justify,
+            runs: [
+              DocxRun(text: 'Hello '),
+              DocxRun(
+                text: 'bold',
+                style: DocxRunStyle(bold: true),
+              ),
+              DocxRun(text: ' and '),
+              DocxRun(
+                text: 'styled',
+                style: DocxRunStyle(
+                  italic: true,
+                  underline: true,
+                  strikethrough: true,
+                  colorArgb: 0xFF2563EB,
+                ),
+              ),
+              DocxRun(text: '!'),
+            ],
+          ),
+          DocxParagraph(
+            type: DocxBlockType.bulletList,
+            runs: [DocxRun(text: 'First bullet')],
+          ),
+          DocxParagraph(
+            type: DocxBlockType.numberedList,
+            runs: [DocxRun(text: 'Step one\twith tab\nand break')],
+          ),
+          DocxParagraph(
+            type: DocxBlockType.quote,
+            runs: [DocxRun(text: 'A wise quote')],
+          ),
+        ],
+      );
+
+      final encoded = DocxCodec.encode(original);
+      final parsed = DocxCodec.parseBytes(encoded);
+
+      expect(parsed.title, 'Project Spec');
+      expect(parsed.paragraphs.length, 5);
+
+      expect(parsed.paragraphs[0].type, DocxBlockType.heading1);
+      expect(parsed.paragraphs[0].align, DocxAlign.center);
+      expect(parsed.paragraphs[0].plainText, 'Project Spec');
+
+      expect(parsed.paragraphs[1].type, DocxBlockType.paragraph);
+      expect(parsed.paragraphs[1].align, DocxAlign.justify);
+      expect(parsed.paragraphs[1].plainText, 'Hello bold and styled!');
+      expect(parsed.paragraphs[1].runs[1].style.bold, isTrue);
+      expect(parsed.paragraphs[1].runs[3].style.italic, isTrue);
+      expect(parsed.paragraphs[1].runs[3].style.underline, isTrue);
+      expect(parsed.paragraphs[1].runs[3].style.strikethrough, isTrue);
+      expect(parsed.paragraphs[1].runs[3].style.colorArgb, 0xFF2563EB);
+
+      expect(parsed.paragraphs[2].type, DocxBlockType.bulletList);
+      expect(parsed.paragraphs[2].plainText, 'First bullet');
+
+      expect(parsed.paragraphs[3].type, DocxBlockType.numberedList);
+      expect(parsed.paragraphs[3].plainText, 'Step one\twith tab\nand break');
+
+      expect(parsed.paragraphs[4].type, DocxBlockType.quote);
+      expect(parsed.paragraphs[4].plainText, 'A wise quote');
+    });
+
+    test('parses Word-style XML with hyperlinks, xml:space, and w:val="0" overrides',
+        () {
+      final archive = Archive();
+      void addXml(String path, String xml) {
+        final b = utf8.encode(xml);
+        archive.addFile(ArchiveFile(path, b.length, b));
+      }
+
+      addXml(
+        'word/document.xml',
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body>'
+        '<w:p>'
+        '<w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t xml:space="preserve">Normal </w:t></w:r>'
+        '<w:hyperlink><w:r><w:rPr><w:u w:val="single"/><w:color w:val="0000FF"/></w:rPr>'
+        '<w:t>Link</w:t></w:r></w:hyperlink>'
+        '</w:p>'
+        '</w:body></w:document>',
+      );
+      final bytes = ZipEncoder().encode(archive);
+      final doc = DocxCodec.parseBytes(bytes);
+
+      expect(doc.paragraphs.length, 1);
+      expect(doc.paragraphs.first.plainText, 'Normal Link');
+      expect(doc.paragraphs.first.runs[0].style.bold, isFalse);
+      expect(doc.paragraphs.first.runs[1].style.underline, isTrue);
+      expect(doc.paragraphs.first.runs[1].style.colorArgb, 0xFF0000FF);
+    });
+
+    test('extension helpers and size guard behave properly', () {
+      expect(DocxCodec.ensureDocxExtension('Notes'), 'Notes.docx');
+      expect(DocxCodec.ensureDocxExtension('Notes.DOCX'), 'Notes.docx');
+      expect(DocxCodec.ensureDocxExtension('  '), 'Untitled document.docx');
+      expect(DocxCodec.stripDocxExtension('Report.docx'), 'Report');
+      expect(
+        DocxCodec.isDocxMimeOrName(fileName: 'memo.docx'),
+        isTrue,
+      );
+      expect(
+        DocxCodec.isDocxMimeOrName(
+          mimeType: DocxCodec.docxMimeType,
+          fileName: 'file_without_ext',
+        ),
+        isTrue,
+      );
+      expect(
+        () => DocxCodec.checkSizeLimit(
+          'huge.docx',
+          DocxCodec.maxFileBytes + 1,
+        ),
+        throwsA(isA<DocxTooLargeException>()),
+      );
+    });
+
+    test('StyledParagraphController handles selection toggles, edits, and splits',
+        () {
+      final ctrl = StyledParagraphController(
+        runs: const [DocxRun(text: 'Hello world')],
+      );
+      ctrl.selection = const TextSelection(baseOffset: 6, extentOffset: 11);
+      ctrl.toggleAttribute(bold: true);
+      expect(ctrl.runs.length, 2);
+      expect(ctrl.runs[0].text, 'Hello ');
+      expect(ctrl.runs[0].style.bold, isFalse);
+      expect(ctrl.runs[1].text, 'world');
+      expect(ctrl.runs[1].style.bold, isTrue);
+
+      // Typing at end inherits bold.
+      ctrl.value = const TextEditingValue(
+        text: 'Hello world!',
+        selection: TextSelection.collapsed(offset: 12),
+      );
+      expect(ctrl.runs.length, 2);
+      expect(ctrl.runs[1].text, 'world!');
+      expect(ctrl.runs[1].style.bold, isTrue);
+
+      // Split preserves styles on both sides.
+      final (before, after) = ctrl.splitAt(8);
+      expect(before.map((r) => r.text).join(), 'Hello wo');
+      expect(after.map((r) => r.text).join(), 'rld!');
+      expect(after.first.style.bold, isTrue);
+
+      ctrl.dispose();
+    });
+  });
+
+  testWidgets('showFerroContextMenu opens Templates submenu and returns child value',
+      (tester) async {
+    String? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => ElevatedButton(
+              onPressed: () async {
+                result = await showFerroContextMenu<String>(
+                  context: context,
+                  globalPosition: const Offset(100, 100),
+                  header: 'My Drive',
+                  entries: const [
+                    FerroMenuEntry(
+                      value: 'new_folder',
+                      icon: Icons.create_new_folder_outlined,
+                      label: 'New folder',
+                    ),
+                    FerroMenuEntry(
+                      value: 'templates',
+                      icon: Icons.description_outlined,
+                      label: 'Templates',
+                      children: [
+                        FerroMenuEntry(
+                          value: 'new_docx',
+                          icon: Icons.article_rounded,
+                          iconColor: Color(0xFF2B7CD3),
+                          label: 'Word Document',
+                        ),
+                      ],
+                    ),
+                  ],
+                );
+              },
+              child: const Text('Open Menu'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open Menu'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Templates'), findsOneWidget);
+    expect(find.text('Word Document'), findsNothing);
+
+    await tester.tap(find.text('Templates'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Word Document'), findsOneWidget);
+
+    await tester.tap(find.text('Word Document'));
+    await tester.pumpAndSettle();
+
+    expect(result, 'new_docx');
   });
 }

@@ -4,7 +4,10 @@ import 'package:flutter/material.dart';
 
 import '../models/drive_item.dart';
 import '../models/storage_breakdown.dart';
+import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
+import '../services/pptx_codec.dart';
+import '../services/xlsx_codec.dart';
 import 'context_menu.dart';
 
 enum DriveItemAction {
@@ -27,10 +30,15 @@ Future<void> showDriveItemContextMenu({
   bool inTrash = false,
   bool showSelect = true,
 }) async {
-  final icon = FormatUtils.iconForMime(item.mimeType, isFolder: item.isFolder);
+  final icon = FormatUtils.iconForMime(
+    item.mimeType,
+    isFolder: item.isFolder,
+    fileName: item.name,
+  );
   final iconColor = FormatUtils.colorForMime(
     item.mimeType,
     isFolder: item.isFolder,
+    fileName: item.name,
   );
   final cat = StorageCategory.classify(
     mimeType: item.mimeType,
@@ -38,20 +46,20 @@ Future<void> showDriveItemContextMenu({
   );
   final lowerName = item.name.toLowerCase();
   final lowerMime = (item.mimeType ?? '').toLowerCase();
+  final isWordDoc = item.isFile &&
+      DocxCodec.isDocxMimeOrName(mimeType: item.mimeType, fileName: item.name);
+  final isExcelDoc = item.isFile &&
+      XlsxCodec.isSpreadsheetMimeOrName(
+        mimeType: item.mimeType,
+        fileName: item.name,
+      );
+  final isPowerPointDoc = item.isFile &&
+      PptxCodec.isPptxMimeOrName(mimeType: item.mimeType, fileName: item.name);
+  final isOfficeEditable = isWordDoc || isExcelDoc || isPowerPointDoc;
   final isPdf = item.isFile &&
       (lowerMime == 'application/pdf' || lowerName.endsWith('.pdf'));
-  final isSpreadsheet = item.isFile &&
-      (lowerName.endsWith('.xlsx') ||
-          lowerName.endsWith('.xlsm') ||
-          lowerName.endsWith('.csv') ||
-          lowerName.endsWith('.tsv') ||
-          lowerMime ==
-              'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
-          lowerMime == 'text/csv' ||
-          lowerMime == 'text/tab-separated-values');
   final canPreview = item.isFile &&
       (isPdf ||
-          isSpreadsheet ||
           cat == StorageCategory.images ||
           cat == StorageCategory.videos);
 
@@ -93,6 +101,12 @@ Future<void> showDriveItemContextMenu({
                 value: DriveItemAction.open,
                 icon: Icons.folder_open_rounded,
                 label: 'Open',
+              ),
+            if (isOfficeEditable)
+              const FerroMenuEntry(
+                value: DriveItemAction.open,
+                icon: Icons.edit_document,
+                label: 'Open & edit',
               ),
             if (canPreview)
               const FerroMenuEntry(
@@ -293,10 +307,15 @@ class _DriveItemTileState extends State<DriveItemTile> {
     final item = widget.item;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final icon = FormatUtils.iconForMime(item.mimeType, isFolder: item.isFolder);
+    final icon = FormatUtils.iconForMime(
+      item.mimeType,
+      isFolder: item.isFolder,
+      fileName: item.name,
+    );
     final iconColor = FormatUtils.colorForMime(
       item.mimeType,
       isFolder: item.isFolder,
+      fileName: item.name,
     );
     final thumb = widget.thumbnailFile;
     final selected = widget.selected;

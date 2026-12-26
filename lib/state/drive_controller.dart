@@ -1293,6 +1293,238 @@ class DriveController extends ChangeNotifier {
     return folder?.name ?? 'this folder';
   }
 
+  /// Creates or replaces a Drive file directly from in-memory [bytes]
+  /// (used by the in-app Word document editor for Save / Save As).
+  ///
+  /// When [existingItem] is provided, replaces its Telegram chunk(s) in-place,
+  /// preserving its `id`, `parentId`, and `createdAt`, updating the local media
+  /// cache immediately, and deleting old remote chunks only after the upload
+  /// succeeds.
+  Future<DriveItem?> saveDocumentBytes({
+    required String fileName,
+    required Uint8List bytes,
+    required String mimeType,
+    DriveItem? existingItem,
+    String? parentId,
+    bool useCurrentFolder = true,
+  }) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return null;
+    }
+
+    final targetParentId = existingItem != null
+        ? existingItem.parentId
+        : (useCurrentFolder ? _currentFolderId : parentId);
+    final sanitizedName = fileName.trim();
+    var effectiveName = sanitizedName;
+
+    if (existingItem == null) {
+      effectiveName = await _db.generateUniqueName(
+        targetParentId,
+        sanitizedName,
+        isFolder: false,
+      );
+    }
+
+    final wantsEncrypt = existingItem != null
+        ? (existingItem.encrypted || (_encryptByDefault && hasPassphrase))
+        : (_encryptByDefault && hasPassphrase);
+    if (wantsEncrypt && !hasPassphrase) {
+      _error =
+          'This document is AES-256-GCM encrypted. Set your passphrase in Settings before saving.';
+      notifyListeners();
+      return null;
+    }
+
+    final fileSize = bytes.length;
+    final task = TransferTask(
+      id: _uuid.v4(),
+      fileName: effectiveName,
+      direction: TransferDirection.upload,
+      totalBytes: fileSize,
+      status: TransferStatus.running,
+      detail: wantsEncrypt ? 'Encrypting & saving…' : 'Saving document…',
+    );
+    _transfers.insert(0, task);
+    _syncBackgroundService(force: true);
+    notifyListeners();
+
+    final uploadedMessageIds = <int>[];
+    try {
+      await _ensureConnected();
+
+      final chunks = <FileChunk>[];
+      final totalChunks = max(
+        1,
+        (fileSize / TelegramService.defaultChunkSize).ceil(),
+      );
+      var uploadedRawTotal = 0;
+
+      for (var i = 0; i < totalChunks; i++) {
+        await task.control.checkpoint();
+
+        final end = min(
+          uploadedRawTotal + TelegramService.defaultChunkSize,
+          fileSize,
+        );
+        final rawSlice = fileSize == 0
+            ? Uint8List(0)
+            : Uint8List.sublistView(bytes, uploadedRawTotal, end);
+        final rawLength = rawSlice.length;
+
+        var payload = rawSlice;
+        if (wantsEncrypt) {
+          task.detail = 'Encrypting chunk ${i + 1}/$totalChunks…';
+          notifyListeners();
+          payload = await _crypto.encrypt(rawSlice, _passphrase!);
+        }
+
+        await task.control.checkpoint();
+
+        final tgFileName = totalChunks == 1
+            ? (wantsEncrypt ? '$effectiveName.fgem' : effectiveName)
+            : '$effectiveName.part${(i + 1).toString().padLeft(3, '0')}${wantsEncrypt ? '.fgem' : ''}';
+
+        task.detail = totalChunks == 1
+            ? 'Saving…'
+            : 'Saving chunk ${i + 1}/$totalChunks…';
+        notifyListeners();
+
+        final uploaded = await _telegram.uploadBytesToChannel(
+          channel: channel,
+          data: payload,
+          fileName: tgFileName,
+          mimeType: wantsEncrypt ? 'application/octet-stream' : mimeType,
+          caption: 'FerroGram: $effectiveName'
+              '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
+              '${wantsEncrypt ? ' [AES-256-GCM]' : ''}',
+          onProgress: (sent, total) {
+            if (task.control.isCancelled) return;
+            final chunkProgress = total == 0
+                ? rawLength
+                : (rawLength * sent / total).round();
+            task.updateProgress(uploadedRawTotal + chunkProgress);
+            _syncBackgroundService();
+            notifyListeners();
+          },
+          onFloodWait: (seconds) {
+            if (task.control.isCancelled) return;
+            task.detail = 'Rate limited — waiting ${seconds}s…';
+            notifyListeners();
+          },
+          checkpoint: task.control.checkpoint,
+        );
+
+        uploadedMessageIds.add(uploaded.messageId);
+        chunks.add(
+          FileChunk(
+            index: i,
+            messageId: uploaded.messageId,
+            size: uploaded.size,
+            encrypted: wantsEncrypt,
+          ),
+        );
+        uploadedRawTotal += rawLength;
+        task.transferredBytes = uploadedRawTotal;
+        notifyListeners();
+      }
+
+      if (task.control.isCancelled) {
+        throw const TransferCancelledException();
+      }
+
+      final now = DateTime.now().toUtc();
+      final item = DriveItem(
+        id: existingItem?.id ?? _uuid.v4(),
+        parentId: targetParentId,
+        name: effectiveName,
+        type: DriveItemType.file,
+        size: fileSize,
+        mimeType: mimeType,
+        encrypted: wantsEncrypt,
+        chunks: chunks,
+        createdAt: existingItem?.createdAt ?? now,
+        updatedAt: now,
+      );
+      await _db.upsert(item);
+
+      // Delete old Telegram chunk(s) only AFTER the new version is indexed.
+      if (existingItem != null) {
+        final oldMsgIds = existingItem.chunks.map((c) => c.messageId).toList();
+        if (oldMsgIds.isNotEmpty) {
+          try {
+            await _telegram.deleteChannelMessages(
+              channel: channel,
+              messageIds: oldMsgIds,
+            );
+          } catch (_) {
+            // Non-fatal: new version is already safely indexed.
+          }
+        }
+      }
+
+      // Immediately refresh local media cache (and remove stale cache file if renamed).
+      try {
+        final tempDir = await getTemporaryDirectory();
+        final cacheDir =
+            Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+        await cacheDir.create(recursive: true);
+        if (existingItem != null && existingItem.name != effectiveName) {
+          final oldSafeName =
+              existingItem.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+          final oldCache =
+              File(p.join(cacheDir.path, '${existingItem.id}_$oldSafeName'));
+          if (await oldCache.exists()) {
+            await oldCache.delete();
+          }
+        }
+        final safeName =
+            effectiveName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+        final cacheFile =
+            File(p.join(cacheDir.path, '${item.id}_$safeName'));
+        await cacheFile.writeAsBytes(bytes, flush: true);
+      } catch (_) {}
+
+      await _reloadItems();
+
+      task.status = TransferStatus.completed;
+      task.transferredBytes = fileSize;
+      task.detail = existingItem != null ? 'Saved changes' : 'Created document';
+      _statusMessage = existingItem != null
+          ? 'Saved "$effectiveName"'
+          : 'Created "$effectiveName"';
+      _scheduleAutoPush();
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return item;
+    } on TransferCancelledException {
+      if (uploadedMessageIds.isNotEmpty) {
+        try {
+          await _telegram.deleteChannelMessages(
+            channel: channel,
+            messageIds: uploadedMessageIds,
+          );
+        } catch (_) {}
+      }
+      task.status = TransferStatus.cancelled;
+      task.detail = 'Cancelled';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      task.status = TransferStatus.failed;
+      task.error = e.toString();
+      task.detail = 'Failed';
+      _error = 'Save failed: $e';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return null;
+    }
+  }
+
   /// Recursively uploads a local directory and all nested subfolders/files,
   /// preserving the full folder hierarchy in the local SQLite index.
   Future<void> uploadLocalFolder(

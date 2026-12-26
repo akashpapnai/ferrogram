@@ -47,8 +47,47 @@ class FormatUtils {
     return DateFormat('MMM d, y').format(local);
   }
 
-  static IconData iconForMime(String? mimeType, {required bool isFolder}) {
+  static bool _isWordDoc(String? mimeType, String? fileName) {
+    final mime = (mimeType ?? '').toLowerCase();
+    final name = (fileName ?? '').toLowerCase();
+    return name.endsWith('.docx') ||
+        name.endsWith('.doc') ||
+        mime.contains('wordprocessingml') ||
+        mime == 'application/msword';
+  }
+
+  static bool _isExcelDoc(String? mimeType, String? fileName) {
+    final mime = (mimeType ?? '').toLowerCase();
+    final name = (fileName ?? '').toLowerCase();
+    return name.endsWith('.xlsx') ||
+        name.endsWith('.xlsm') ||
+        name.endsWith('.xls') ||
+        name.endsWith('.csv') ||
+        name.endsWith('.tsv') ||
+        mime.contains('spreadsheetml') ||
+        mime == 'application/vnd.ms-excel' ||
+        mime == 'text/csv' ||
+        mime == 'text/tab-separated-values';
+  }
+
+  static bool _isPowerPointDoc(String? mimeType, String? fileName) {
+    final mime = (mimeType ?? '').toLowerCase();
+    final name = (fileName ?? '').toLowerCase();
+    return name.endsWith('.pptx') ||
+        name.endsWith('.ppt') ||
+        mime.contains('presentationml') ||
+        mime == 'application/vnd.ms-powerpoint';
+  }
+
+  static IconData iconForMime(
+    String? mimeType, {
+    required bool isFolder,
+    String? fileName,
+  }) {
     if (isFolder) return Icons.folder_rounded;
+    if (_isWordDoc(mimeType, fileName)) return Icons.article_rounded;
+    if (_isExcelDoc(mimeType, fileName)) return Icons.table_chart_rounded;
+    if (_isPowerPointDoc(mimeType, fileName)) return Icons.slideshow_rounded;
     if (mimeType == null) return Icons.insert_drive_file_rounded;
     if (mimeType.startsWith('image/')) return Icons.image_rounded;
     if (mimeType.startsWith('video/')) return Icons.movie_rounded;
@@ -70,8 +109,15 @@ class FormatUtils {
     return Icons.insert_drive_file_rounded;
   }
 
-  static Color colorForMime(String? mimeType, {required bool isFolder}) {
+  static Color colorForMime(
+    String? mimeType, {
+    required bool isFolder,
+    String? fileName,
+  }) {
     if (isFolder) return const Color(0xFFE07A3F);
+    if (_isWordDoc(mimeType, fileName)) return const Color(0xFF2B7CD3);
+    if (_isExcelDoc(mimeType, fileName)) return const Color(0xFF1D6F42);
+    if (_isPowerPointDoc(mimeType, fileName)) return const Color(0xFFD24726);
     if (mimeType == null) return const Color(0xFF8B949E);
     if (mimeType.startsWith('image/')) return const Color(0xFF3FB950);
     if (mimeType.startsWith('video/')) return const Color(0xFFA371F7);

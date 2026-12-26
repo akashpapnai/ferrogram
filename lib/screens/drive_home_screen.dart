@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -12,15 +13,22 @@ import 'package:provider/provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 
 import '../models/drive_item.dart';
+import '../models/transfer_task.dart';
+import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
+import '../services/pptx_codec.dart';
+import '../services/xlsx_codec.dart';
 import '../state/drive_controller.dart';
 import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
+import 'docx_editor_screen.dart';
 import 'media_viewer_screen.dart';
+import 'pptx_editor_screen.dart';
 import 'settings_screen.dart';
 import 'storage_screen.dart';
 import 'transfers_sheet.dart';
+import 'xlsx_editor_screen.dart';
 
 class DriveHomeScreen extends StatefulWidget {
   const DriveHomeScreen({super.key});
@@ -37,11 +45,29 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _keyboardFocusNode = FocusNode();
+  final _itemsScrollCtrl = ScrollController();
+  final _itemsAreaKey = GlobalKey();
+  final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
   final Set<String> _selectedIds = <String>{};
   String? _selectionAnchorId;
   bool _isDragging = false;
   bool _handlingShare = false;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
+
+  // Rubber-band (marquee) mouse selection state (Windows Explorer / Google Drive style).
+  int? _marqueePointerId;
+  Offset? _marqueeDownLocal;
+  Offset? _marqueeStartContent;
+  Offset? _marqueeCurrentLocal;
+  Rect? _marqueeRect;
+  bool _marqueeActive = false;
+  bool _marqueeSuppressTap = false;
+  bool _marqueeAdditive = false;
+  Set<String> _marqueeBaseSelection = <String>{};
+  final Map<String, Rect> _marqueeItemRects = <String, Rect>{};
+  Timer? _marqueeAutoScrollTimer;
+  static const double _marqueeDragThreshold = 6.0;
+  static const double _autoScrollEdgePx = 48.0;
 
   bool get _selectionMode => _selectedIds.isNotEmpty;
 
@@ -401,6 +427,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       _androidDropChannel.setMethodCallHandler(null);
     }
     _shareSub?.cancel();
+    _marqueeAutoScrollTimer?.cancel();
+    _itemsScrollCtrl.dispose();
     _searchCtrl.dispose();
     _searchFocusNode.dispose();
     _keyboardFocusNode.dispose();
@@ -554,7 +582,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       },
                     ),
                   ),
-                  const SizedBox(width: 12),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
                   Expanded(
                     child: _buildSheetActionTile(
                       theme: theme,
@@ -564,6 +596,49 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       onTap: () {
                         Navigator.pop(ctx);
                         _showNewFolderDialog(controller);
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _buildSheetActionTile(
+                      theme: theme,
+                      icon: Icons.article_rounded,
+                      label: 'Word doc',
+                      color: const Color(0xFF2B7CD3),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _openNewWordDocument();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: _buildSheetActionTile(
+                      theme: theme,
+                      icon: Icons.table_chart_rounded,
+                      label: 'Excel sheet',
+                      color: const Color(0xFF1D6F42),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _openNewSpreadsheet();
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: _buildSheetActionTile(
+                      theme: theme,
+                      icon: Icons.slideshow_rounded,
+                      label: 'PowerPoint',
+                      color: const Color(0xFFD24726),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _openNewPresentation();
                       },
                     ),
                   ),
@@ -1019,6 +1094,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 680),
       builder: (_) => const TransfersSheet(),
     );
   }
@@ -1318,6 +1394,30 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                                             label: const Text('Upload folder'),
                                           ),
                                           OutlinedButton.icon(
+                                            onPressed: _openNewWordDocument,
+                                            icon: const Icon(
+                                              Icons.article_rounded,
+                                              color: Color(0xFF2B7CD3),
+                                            ),
+                                            label: const Text('Word'),
+                                          ),
+                                          OutlinedButton.icon(
+                                            onPressed: _openNewSpreadsheet,
+                                            icon: const Icon(
+                                              Icons.table_chart_rounded,
+                                              color: Color(0xFF1D6F42),
+                                            ),
+                                            label: const Text('Excel'),
+                                          ),
+                                          OutlinedButton.icon(
+                                            onPressed: _openNewPresentation,
+                                            icon: const Icon(
+                                              Icons.slideshow_rounded,
+                                              color: Color(0xFFD24726),
+                                            ),
+                                            label: const Text('PowerPoint'),
+                                          ),
+                                          OutlinedButton.icon(
                                             onPressed: () =>
                                                 _showNewFolderDialog(
                                               controller,
@@ -1404,6 +1504,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   ),
                 ),
               ),
+            _buildFloatingTransferOverlay(
+              controller,
+              theme,
+              isWide: isWide,
+              selectionActive: selectionActive,
+            ),
           ],
         ),
       ),
@@ -1417,6 +1523,232 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               icon: const Icon(Icons.add_rounded),
               label: const Text('New'),
             ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFloatingTransferOverlay(
+    DriveController controller,
+    ThemeData theme, {
+    required bool isWide,
+    required bool selectionActive,
+  }) {
+    final active = controller.transfers.where((t) => t.isActive).toList();
+    final isDark = theme.brightness == Brightness.dark;
+
+    if (active.isEmpty) return const SizedBox.shrink();
+
+    final current = active.firstWhere(
+      (t) => t.status == TransferStatus.running,
+      orElse: () => active.first,
+    );
+    final isUpload = current.direction == TransferDirection.upload;
+    final isPaused = current.status == TransferStatus.paused;
+    final isConnecting =
+        current.status == TransferStatus.queued ||
+        (current.status == TransferStatus.running &&
+            current.transferredBytes == 0 &&
+            current.totalBytes > 0);
+    final accent = isPaused
+        ? Colors.amber
+        : (isUpload ? theme.colorScheme.primary : theme.colorScheme.secondary);
+    final pct = (current.progress * 100).toStringAsFixed(0);
+
+    final speedText = current.status == TransferStatus.running
+        ? FormatUtils.formatSpeed(current.bytesPerSecond)
+        : '';
+    final etaText = current.status == TransferStatus.running
+        ? FormatUtils.formatEta(
+            current.totalBytes - current.transferredBytes,
+            current.bytesPerSecond,
+          )
+        : '';
+    final sizeText = current.totalBytes > 0
+        ? '${FormatUtils.formatBytes(current.transferredBytes)} / ${FormatUtils.formatBytes(current.totalBytes)}'
+        : (current.transferredBytes > 0
+            ? FormatUtils.formatBytes(current.transferredBytes)
+            : '');
+    final subtitleParts = <String>[
+      if (current.detail != null && current.detail!.isNotEmpty)
+        current.detail!
+      else if (isPaused)
+        'Paused'
+      else if (isUpload)
+        'Uploading…'
+      else
+        'Downloading…',
+      if (sizeText.isNotEmpty) sizeText,
+      if (speedText.isNotEmpty) speedText,
+      if (etaText.isNotEmpty) etaText,
+    ];
+
+    final heading = active.length == 1
+        ? '${isUpload ? 'Uploading' : 'Downloading'} ${current.fileName}'
+        : '${isUpload ? 'Uploading' : 'Downloading'} ${active.length} files';
+
+    final cardBg = isDark
+        ? Color.alphaBlend(
+            accent.withValues(alpha: 0.08),
+            const Color(0xFF151C28),
+          )
+        : Colors.white;
+
+    return Positioned(
+      right: isWide ? 20 : 12,
+      left: isWide ? null : 12,
+      bottom: isWide
+          ? 20
+          : ((controller.viewingTrash || selectionActive) ? 16 : 84),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: isWide ? 372 : double.infinity),
+        child: Material(
+          color: cardBg,
+          elevation: 12,
+          shadowColor: Colors.black.withValues(alpha: isDark ? 0.55 : 0.16),
+          borderRadius: BorderRadius.circular(18),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: accent.withValues(alpha: isDark ? 0.42 : 0.34),
+                width: 1.2,
+              ),
+            ),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(18),
+              onTap: _openTransfers,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 11, 8, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(11),
+                          ),
+                          child: Icon(
+                            isPaused
+                                ? Icons.pause_rounded
+                                : (isUpload
+                                    ? Icons.cloud_upload_rounded
+                                    : Icons.cloud_download_rounded),
+                            color: accent,
+                            size: 20,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                heading,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              const SizedBox(height: 1),
+                              Text(
+                                subtitleParts.join(' · '),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontSize: 12,
+                                  color: theme.colorScheme.onSurface
+                                      .withValues(alpha: 0.64),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '$pct%',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: accent,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: isPaused ? 'Resume' : 'Pause',
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
+                          ),
+                          icon: Icon(
+                            isPaused
+                                ? Icons.play_arrow_rounded
+                                : Icons.pause_rounded,
+                            size: 19,
+                          ),
+                          onPressed: () {
+                            if (isPaused) {
+                              controller.resumeTransfer(current.id);
+                            } else {
+                              controller.pauseTransfer(current.id);
+                            }
+                          },
+                        ),
+                        IconButton(
+                          tooltip: 'Cancel',
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(
+                            minWidth: 32,
+                            minHeight: 32,
+                          ),
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            size: 18,
+                            color: Color(0xFFF85149),
+                          ),
+                          onPressed: () =>
+                              controller.cancelTransfer(current.id),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 9),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(6),
+                        child: LinearProgressIndicator(
+                          value: isConnecting ? null : current.progress,
+                          minHeight: 5,
+                          color: accent,
+                          backgroundColor: accent.withValues(alpha: 0.16),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1617,83 +1949,313 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     required bool isWide,
   }) {
     final isDark = theme.brightness == Brightness.dark;
-    final hasFiles = selectedItems.any((i) => i.isFile);
+    final filesCount = selectedItems.where((i) => i.isFile).length;
+    final foldersCount = selectedItems.length - filesCount;
+    final hasFiles = filesCount > 0;
     final count = selectedItems.length;
-    final barBg = Color.alphaBlend(
-      theme.colorScheme.primary.withValues(alpha: isDark ? 0.22 : 0.12),
-      theme.colorScheme.surface,
-    );
+    final totalBytes = selectedItems
+        .where((i) => i.isFile)
+        .fold<int>(0, (sum, i) => sum + i.size);
 
-    return AppBar(
-      backgroundColor: barBg,
-      leading: IconButton(
-        tooltip: 'Clear selection (Esc)',
-        onPressed: _clearSelection,
-        icon: const Icon(Icons.close_rounded),
-      ),
-      title: Text(
-        '$count selected',
-        style: const TextStyle(fontWeight: FontWeight.w700),
-      ),
-      actions: [
-        IconButton(
-          tooltip: allSelected ? 'Deselect all' : 'Select all (Ctrl+A)',
-          onPressed: () => _selectAll(controller),
-          icon: Icon(
-            allSelected ? Icons.deselect_rounded : Icons.select_all_rounded,
+    final summaryParts = <String>[];
+    if (filesCount > 0) {
+      summaryParts.add('$filesCount ${filesCount == 1 ? 'file' : 'files'}');
+    }
+    if (foldersCount > 0) {
+      summaryParts
+          .add('$foldersCount ${foldersCount == 1 ? 'folder' : 'folders'}');
+    }
+    if (totalBytes > 0) {
+      summaryParts.add(FormatUtils.formatBytes(totalBytes));
+    }
+    final summaryText = summaryParts.join(' · ');
+
+    final pillBg = isDark
+        ? Color.alphaBlend(
+            theme.colorScheme.primary.withValues(alpha: 0.12),
+            const Color(0xFF151C28),
+          )
+        : Colors.white;
+    final borderColor = theme.colorScheme.primary.withValues(
+      alpha: isDark ? 0.36 : 0.28,
+    );
+    const dangerColor = Color(0xFFF85149);
+    const tealAccent = Color(0xFF2AB7A9);
+
+    return PreferredSize(
+      preferredSize: const Size.fromHeight(72),
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            isWide ? 18 : 12,
+            10,
+            isWide ? 18 : 12,
+            6,
+          ),
+          child: Container(
+            height: 54,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              color: pillBg,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: borderColor, width: 1.2),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: isDark ? 0.42 : 0.08),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Tooltip(
+                  message: 'Clear selection (Esc)',
+                  child: Material(
+                    color: theme.colorScheme.onSurface
+                        .withValues(alpha: isDark ? 0.08 : 0.06),
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: _clearSelection,
+                      child: const SizedBox(
+                        width: 36,
+                        height: 36,
+                        child: Icon(Icons.close_rounded, size: 19),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (isWide)
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.primary.withValues(
+                              alpha: isDark ? 0.22 : 0.12,
+                            ),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            '$count selected',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              color: theme.colorScheme.primary,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                        ),
+                        if (summaryText.isNotEmpty) ...[
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              summaryText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontSize: 13,
+                                color: theme.colorScheme.onSurface
+                                    .withValues(alpha: 0.62),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  )
+                else
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.primary.withValues(
+                            alpha: isDark ? 0.22 : 0.12,
+                          ),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          '$count selected',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: theme.colorScheme.primary,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(width: 6),
+                _buildSelectionPillAction(
+                  theme: theme,
+                  icon: allSelected
+                      ? Icons.deselect_rounded
+                      : Icons.select_all_rounded,
+                  label: allSelected ? 'Deselect' : 'Select all',
+                  tooltip:
+                      allSelected ? 'Deselect all' : 'Select all (Ctrl+A)',
+                  showLabel: isWide,
+                  onPressed: () => _selectAll(controller),
+                ),
+                if (isWide)
+                  Container(
+                    width: 1,
+                    height: 22,
+                    margin: const EdgeInsets.symmetric(horizontal: 6),
+                    color: theme.colorScheme.outline.withValues(alpha: 0.8),
+                  )
+                else
+                  const SizedBox(width: 4),
+                if (controller.viewingTrash) ...[
+                  _buildSelectionPillAction(
+                    theme: theme,
+                    icon: Icons.restore_from_trash_rounded,
+                    label: 'Restore',
+                    tooltip: 'Restore selected',
+                    accentColor: tealAccent,
+                    tinted: true,
+                    showLabel: isWide,
+                    onPressed: controller.busy
+                        ? null
+                        : () async {
+                            await controller.restoreItems(selectedItems);
+                            if (mounted) _clearSelection();
+                          },
+                  ),
+                  SizedBox(width: isWide ? 6 : 4),
+                  _buildSelectionPillAction(
+                    theme: theme,
+                    icon: Icons.delete_forever_rounded,
+                    label: 'Delete forever',
+                    tooltip: 'Delete forever',
+                    accentColor: dangerColor,
+                    tinted: true,
+                    showLabel: isWide,
+                    onPressed: controller.busy
+                        ? null
+                        : () => _confirmDeleteMultipleForever(
+                              controller,
+                              selectedItems,
+                            ),
+                  ),
+                ] else ...[
+                  if (hasFiles) ...[
+                    _buildSelectionPillAction(
+                      theme: theme,
+                      icon: Icons.download_rounded,
+                      label: 'Download',
+                      tooltip: 'Download selected files',
+                      accentColor: tealAccent,
+                      tinted: true,
+                      showLabel: isWide,
+                      onPressed: () =>
+                          _handleDownloadMultiple(controller, selectedItems),
+                    ),
+                    SizedBox(width: isWide ? 6 : 4),
+                  ],
+                  _buildSelectionPillAction(
+                    theme: theme,
+                    icon: Icons.drive_file_move_outlined,
+                    label: 'Move',
+                    tooltip: 'Move selected',
+                    showLabel: isWide,
+                    onPressed: controller.busy
+                        ? null
+                        : () =>
+                            _showMoveMultipleDialog(controller, selectedItems),
+                  ),
+                  SizedBox(width: isWide ? 6 : 4),
+                  _buildSelectionPillAction(
+                    theme: theme,
+                    icon: Icons.delete_outline_rounded,
+                    label: 'Trash',
+                    tooltip: 'Move to Trash (Delete)',
+                    accentColor: dangerColor,
+                    tinted: true,
+                    showLabel: isWide,
+                    onPressed: controller.busy
+                        ? null
+                        : () => _confirmMoveMultipleToTrash(
+                              controller,
+                              selectedItems,
+                            ),
+                  ),
+                ],
+                const SizedBox(width: 2),
+              ],
+            ),
           ),
         ),
-        if (controller.viewingTrash) ...[
-          IconButton(
-            tooltip: 'Restore selected',
-            onPressed: controller.busy
-                ? null
-                : () async {
-                    await controller.restoreItems(selectedItems);
-                    if (mounted) _clearSelection();
-                  },
-            icon: const Icon(Icons.restore_from_trash_rounded),
-          ),
-          IconButton(
-            tooltip: 'Delete forever',
-            color: Colors.redAccent,
-            onPressed: controller.busy
-                ? null
-                : () => _confirmDeleteMultipleForever(
-                      controller,
-                      selectedItems,
+      ),
+    );
+  }
+
+  Widget _buildSelectionPillAction({
+    required ThemeData theme,
+    required IconData icon,
+    required String label,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    Color? accentColor,
+    bool tinted = false,
+    bool showLabel = true,
+  }) {
+    final isDark = theme.brightness == Brightness.dark;
+    final enabled = onPressed != null;
+    final fg = accentColor ?? theme.colorScheme.onSurface;
+    final bg = tinted
+        ? fg.withValues(alpha: isDark ? 0.16 : 0.11)
+        : theme.colorScheme.onSurface.withValues(alpha: isDark ? 0.06 : 0.05);
+
+    return Tooltip(
+      message: tooltip,
+      child: Opacity(
+        opacity: enabled ? 1.0 : 0.42,
+        child: Material(
+          color: bg,
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: onPressed,
+            child: Container(
+              height: 36,
+              padding: EdgeInsets.symmetric(horizontal: showLabel ? 12 : 9),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 18, color: fg),
+                  if (showLabel) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: fg,
+                      ),
                     ),
-            icon: const Icon(Icons.delete_forever_outlined),
-          ),
-        ] else ...[
-          if (hasFiles)
-            IconButton(
-              tooltip: 'Download selected files',
-              onPressed: () =>
-                  _handleDownloadMultiple(controller, selectedItems),
-              icon: const Icon(Icons.download_rounded),
+                  ],
+                ],
+              ),
             ),
-          IconButton(
-            tooltip: 'Move selected',
-            onPressed: controller.busy
-                ? null
-                : () => _showMoveMultipleDialog(controller, selectedItems),
-            icon: const Icon(Icons.drive_file_move_outlined),
           ),
-          IconButton(
-            tooltip: 'Move to Trash (Delete)',
-            color: Colors.redAccent,
-            onPressed: controller.busy
-                ? null
-                : () => _confirmMoveMultipleToTrash(
-                      controller,
-                      selectedItems,
-                    ),
-            icon: const Icon(Icons.delete_outline_rounded),
-          ),
-        ],
-        const SizedBox(width: 6),
-      ],
+        ),
+      ),
     );
   }
 
@@ -2151,6 +2713,31 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           icon: Icons.create_new_folder_outlined,
           label: 'New folder',
         ),
+        const FerroMenuEntry(
+          value: 'templates',
+          icon: Icons.description_outlined,
+          label: 'Templates',
+          children: [
+            FerroMenuEntry(
+              value: 'new_docx',
+              icon: Icons.article_rounded,
+              iconColor: Color(0xFF2B7CD3),
+              label: 'Word Document',
+            ),
+            FerroMenuEntry(
+              value: 'new_xlsx',
+              icon: Icons.table_chart_rounded,
+              iconColor: Color(0xFF1D6F42),
+              label: 'Excel Spreadsheet',
+            ),
+            FerroMenuEntry(
+              value: 'new_pptx',
+              icon: Icons.slideshow_rounded,
+              iconColor: Color(0xFFD24726),
+              label: 'PowerPoint Presentation',
+            ),
+          ],
+        ),
         if (controller.items.isNotEmpty)
           const FerroMenuEntry(
             value: 'select_all',
@@ -2166,11 +2753,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           label: controller.gridView ? 'List view' : 'Grid view',
           dividerBefore: controller.items.isEmpty,
         ),
-        const FerroMenuEntry(
-          value: 'sync',
-          icon: Icons.cloud_sync_outlined,
-          label: 'Backup index',
-        ),
       ],
     );
 
@@ -2180,22 +2762,288 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         await _handleUpload(controller);
       case 'upload_folder':
         await _handleUploadFolder(controller);
+      case 'new_docx':
+        _openNewWordDocument();
+      case 'new_xlsx':
+        _openNewSpreadsheet();
+      case 'new_pptx':
+        _openNewPresentation();
       case 'new_folder':
         await _showNewFolderDialog(controller);
       case 'select_all':
         _selectAll(controller);
       case 'toggle_view':
         controller.toggleViewMode();
-      case 'sync':
-        await controller.pushIndexToTelegram();
+    }
+  }
+
+  void _stopMarqueeAutoScroll() {
+    _marqueeAutoScrollTimer?.cancel();
+    _marqueeAutoScrollTimer = null;
+  }
+
+  double get _currentItemsScrollOffset =>
+      _itemsScrollCtrl.hasClients ? _itemsScrollCtrl.offset : 0.0;
+
+  GlobalKey _keyForItem(String id) =>
+      _itemKeys.putIfAbsent(id, () => GlobalKey());
+
+  void _syncItemKeys(List<DriveItem> items) {
+    final visibleIds = items.map((i) => i.id).toSet();
+    _itemKeys.removeWhere((id, _) => !visibleIds.contains(id));
+  }
+
+  void _captureVisibleItemRects(List<DriveItem> items) {
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    if (containerBox == null || !containerBox.hasSize) return;
+    final scrollOffset = _currentItemsScrollOffset;
+
+    for (final item in items) {
+      final key = _itemKeys[item.id];
+      final box = key?.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) continue;
+      final topLeftGlobal = box.localToGlobal(Offset.zero);
+      final topLeftLocal = containerBox.globalToLocal(topLeftGlobal);
+      _marqueeItemRects[item.id] = Rect.fromLTWH(
+        topLeftLocal.dx,
+        topLeftLocal.dy + scrollOffset,
+        box.size.width,
+        box.size.height,
+      );
+    }
+  }
+
+  bool _pointHitsAnyVisibleItem(Offset localPos, List<DriveItem> items) {
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    if (containerBox == null || !containerBox.hasSize) return false;
+    final globalPos = containerBox.localToGlobal(localPos);
+
+    for (final item in items) {
+      final box = _itemKeys[item.id]?.currentContext?.findRenderObject()
+          as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) continue;
+      final rect = box.localToGlobal(Offset.zero) & box.size;
+      if (rect.contains(globalPos)) return true;
+    }
+    return false;
+  }
+
+  void _updateMarqueeSelection(DriveController controller) {
+    final startContent = _marqueeStartContent;
+    final currentLocal = _marqueeCurrentLocal;
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    if (startContent == null ||
+        currentLocal == null ||
+        containerBox == null ||
+        !containerBox.hasSize) {
+      return;
+    }
+
+    final size = containerBox.size;
+    final scrollOffset = _currentItemsScrollOffset;
+
+    final clampedCurrentLocal = Offset(
+      currentLocal.dx.clamp(0.0, size.width),
+      currentLocal.dy.clamp(0.0, size.height),
+    );
+    final currentContent = Offset(
+      clampedCurrentLocal.dx,
+      clampedCurrentLocal.dy + scrollOffset,
+    );
+
+    final startLocal = Offset(
+      startContent.dx.clamp(0.0, size.width),
+      (startContent.dy - scrollOffset).clamp(0.0, size.height),
+    );
+
+    final visualRect = Rect.fromPoints(startLocal, clampedCurrentLocal);
+    final contentRect = Rect.fromPoints(startContent, currentContent);
+
+    _captureVisibleItemRects(controller.items);
+
+    final nextSelected = _marqueeAdditive
+        ? Set<String>.from(_marqueeBaseSelection)
+        : <String>{};
+    final visibleIds = controller.items.map((e) => e.id).toSet();
+    for (final entry in _marqueeItemRects.entries) {
+      if (!visibleIds.contains(entry.key)) continue;
+      if (entry.value.overlaps(contentRect)) {
+        nextSelected.add(entry.key);
+      }
+    }
+
+    setState(() {
+      _marqueeRect = visualRect;
+      _selectedIds
+        ..clear()
+        ..addAll(nextSelected);
+      if (nextSelected.isNotEmpty) {
+        _selectionAnchorId ??= nextSelected.first;
+      } else {
+        _selectionAnchorId = null;
+      }
+    });
+  }
+
+  void _syncMarqueeAutoScroll(DriveController controller) {
+    final currentLocal = _marqueeCurrentLocal;
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    if (!_marqueeActive ||
+        currentLocal == null ||
+        containerBox == null ||
+        !containerBox.hasSize ||
+        !_itemsScrollCtrl.hasClients) {
+      _stopMarqueeAutoScroll();
+      return;
+    }
+
+    final height = containerBox.size.height;
+    final nearTop = currentLocal.dy < _autoScrollEdgePx;
+    final nearBottom = currentLocal.dy > height - _autoScrollEdgePx;
+    if (!nearTop && !nearBottom) {
+      _stopMarqueeAutoScroll();
+      return;
+    }
+
+    _marqueeAutoScrollTimer ??= Timer.periodic(
+      const Duration(milliseconds: 16),
+      (_) {
+        if (!mounted || !_marqueeActive || !_itemsScrollCtrl.hasClients) {
+          _stopMarqueeAutoScroll();
+          return;
+        }
+        final box =
+            _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+        final cur = _marqueeCurrentLocal;
+        if (box == null || !box.hasSize || cur == null) return;
+
+        final h = box.size.height;
+        double delta = 0;
+        if (cur.dy < _autoScrollEdgePx) {
+          final intensity =
+              ((_autoScrollEdgePx - cur.dy) / _autoScrollEdgePx).clamp(0.1, 1.5);
+          delta = -14.0 * intensity;
+        } else if (cur.dy > h - _autoScrollEdgePx) {
+          final intensity =
+              ((cur.dy - (h - _autoScrollEdgePx)) / _autoScrollEdgePx)
+                  .clamp(0.1, 1.5);
+          delta = 14.0 * intensity;
+        }
+        if (delta == 0) {
+          _stopMarqueeAutoScroll();
+          return;
+        }
+
+        final pos = _itemsScrollCtrl.position;
+        final target =
+            (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        if (target != pos.pixels) {
+          _itemsScrollCtrl.jumpTo(target);
+          _updateMarqueeSelection(controller);
+        }
+      },
+    );
+  }
+
+  void _handleMarqueePointerDown(
+    DriveController controller,
+    PointerDownEvent event,
+  ) {
+    if (event.kind != PointerDeviceKind.mouse ||
+        (event.buttons & kPrimaryMouseButton) == 0) {
+      return;
+    }
+    final hw = HardwareKeyboard.instance;
+    _marqueePointerId = event.pointer;
+    _marqueeDownLocal = event.localPosition;
+    _marqueeCurrentLocal = event.localPosition;
+    _marqueeStartContent = Offset(
+      event.localPosition.dx,
+      event.localPosition.dy + _currentItemsScrollOffset,
+    );
+    _marqueeAdditive =
+        hw.isControlPressed || hw.isMetaPressed || hw.isShiftPressed;
+    _marqueeBaseSelection = _marqueeAdditive
+        ? Set<String>.from(_selectedIds)
+        : <String>{};
+    _marqueeItemRects.clear();
+    _marqueeActive = false;
+    _marqueeRect = null;
+    _marqueeSuppressTap = false;
+  }
+
+  void _handleMarqueePointerMove(
+    DriveController controller,
+    PointerMoveEvent event,
+  ) {
+    if (event.pointer != _marqueePointerId || _marqueeDownLocal == null) {
+      return;
+    }
+    if ((event.buttons & kPrimaryMouseButton) == 0) {
+      _handleMarqueePointerEnd(controller, event.pointer, event.localPosition);
+      return;
+    }
+
+    _marqueeCurrentLocal = event.localPosition;
+    if (!_marqueeActive) {
+      final distance = (event.localPosition - _marqueeDownLocal!).distance;
+      if (distance < _marqueeDragThreshold) return;
+      _marqueeActive = true;
+      _marqueeSuppressTap = true;
+      _keyboardFocusNode.requestFocus();
+    }
+
+    _updateMarqueeSelection(controller);
+    _syncMarqueeAutoScroll(controller);
+  }
+
+  void _handleMarqueePointerEnd(
+    DriveController controller,
+    int pointerId,
+    Offset localPosition,
+  ) {
+    if (pointerId != _marqueePointerId) return;
+    _stopMarqueeAutoScroll();
+
+    final wasActive = _marqueeActive;
+    final hitItem = !wasActive &&
+        _pointHitsAnyVisibleItem(localPosition, controller.items);
+    final additive = _marqueeAdditive;
+
+    _marqueePointerId = null;
+    _marqueeDownLocal = null;
+    _marqueeStartContent = null;
+    _marqueeCurrentLocal = null;
+    _marqueeAdditive = false;
+    _marqueeBaseSelection = <String>{};
+    _marqueeItemRects.clear();
+
+    if (wasActive) {
+      setState(() {
+        _marqueeActive = false;
+        _marqueeRect = null;
+      });
+      // Prevent trailing onTap from opening a folder or toggling an item right after dragging.
+      Future.delayed(const Duration(milliseconds: 60), () {
+        _marqueeSuppressTap = false;
+      });
+    } else if (!hitItem && !additive && _selectionMode) {
+      // Clicking empty space without dragging clears selection (Windows Explorer / Google Drive behavior).
+      _clearSelection();
     }
   }
 
   Widget _buildItemsView(DriveController controller) {
     final items = controller.items;
+    _syncItemKeys(items);
     final isWide = MediaQuery.of(context).size.width >= 820;
     final view = controller.gridView
         ? GridView.builder(
+            controller: _itemsScrollCtrl,
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.fromLTRB(
               isWide ? 16 : 14,
@@ -2214,6 +3062,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 _buildTile(controller, items[index]),
           )
         : ListView.builder(
+            controller: _itemsScrollCtrl,
             physics: const AlwaysScrollableScrollPhysics(),
             padding: EdgeInsets.fromLTRB(
               isWide ? 16 : 14,
@@ -2226,9 +3075,103 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 _buildTile(controller, items[index]),
           );
 
-    return RefreshIndicator(
-      onRefresh: () => controller.syncFromTelegramIfNewer(manual: true),
-      child: view,
+    final primary = Theme.of(context).colorScheme.primary;
+    return Listener(
+      key: _itemsAreaKey,
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) => _handleMarqueePointerDown(controller, e),
+      onPointerMove: (e) => _handleMarqueePointerMove(controller, e),
+      onPointerUp: (e) =>
+          _handleMarqueePointerEnd(controller, e.pointer, e.localPosition),
+      onPointerCancel: (e) =>
+          _handleMarqueePointerEnd(controller, e.pointer, e.localPosition),
+      child: Stack(
+        children: [
+          RefreshIndicator(
+            onRefresh: () => controller.syncFromTelegramIfNewer(manual: true),
+            child: view,
+          ),
+          if (_marqueeActive && _marqueeRect != null)
+            Positioned.fromRect(
+              rect: _marqueeRect!,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: primary.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(
+                      color: primary.withValues(alpha: 0.85),
+                      width: 1.5,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _openNewWordDocument() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const DocxEditorScreen(),
+      ),
+    );
+  }
+
+  void _openWordDocument(DriveItem item, {bool readOnly = false}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => DocxEditorScreen(
+          existingItem: item,
+          readOnly: readOnly,
+        ),
+      ),
+    );
+  }
+
+  void _openNewSpreadsheet() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const XlsxEditorScreen(),
+      ),
+    );
+  }
+
+  void _openSpreadsheet(DriveItem item, {bool readOnly = false}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => XlsxEditorScreen(
+          existingItem: item,
+          readOnly: readOnly,
+        ),
+      ),
+    );
+  }
+
+  void _openNewPresentation() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => const PptxEditorScreen(),
+      ),
+    );
+  }
+
+  void _openPresentation(DriveItem item, {bool readOnly = false}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => PptxEditorScreen(
+          existingItem: item,
+          readOnly: readOnly,
+        ),
+      ),
     );
   }
 
@@ -2361,6 +3304,21 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         if (item.isFolder) {
           _clearSelection();
           controller.openFolder(item);
+        } else if (DocxCodec.isDocxMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openWordDocument(item, readOnly: controller.viewingTrash);
+        } else if (XlsxCodec.isSpreadsheetMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openSpreadsheet(item, readOnly: controller.viewingTrash);
+        } else if (PptxCodec.isPptxMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openPresentation(item, readOnly: controller.viewingTrash);
         } else if (MediaViewerScreen.canPreview(item)) {
           _openMediaPreview(controller, item);
         }
@@ -2396,7 +3354,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     final selectedItems = _selectedItems(controller);
     final inSelectionMode = selectedItems.isNotEmpty;
 
-    return DriveItemTile(
+    return KeyedSubtree(
+      key: _keyForItem(item.id),
+      child: DriveItemTile(
       item: item,
       gridMode: controller.gridView,
       inTrash: controller.viewingTrash,
@@ -2426,6 +3386,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         }
       },
       onTap: () {
+        if (_marqueeSuppressTap) return;
         final ctrlPressed = HardwareKeyboard.instance.isControlPressed ||
             HardwareKeyboard.instance.isMetaPressed;
         final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
@@ -2440,10 +3401,45 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         }
 
         if (controller.viewingTrash) {
-          _showDetailsDialog(item);
+          if (item.isFile &&
+              DocxCodec.isDocxMimeOrName(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              )) {
+            _openWordDocument(item, readOnly: true);
+          } else if (item.isFile &&
+              XlsxCodec.isSpreadsheetMimeOrName(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              )) {
+            _openSpreadsheet(item, readOnly: true);
+          } else if (item.isFile &&
+              PptxCodec.isPptxMimeOrName(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              )) {
+            _openPresentation(item, readOnly: true);
+          } else {
+            _showDetailsDialog(item);
+          }
         } else if (item.isFolder) {
           _clearSelection();
           controller.openFolder(item);
+        } else if (DocxCodec.isDocxMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openWordDocument(item);
+        } else if (XlsxCodec.isSpreadsheetMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openSpreadsheet(item);
+        } else if (PptxCodec.isPptxMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openPresentation(item);
         } else if (MediaViewerScreen.canPreview(item)) {
           _openMediaPreview(controller, item);
         } else {
@@ -2451,6 +3447,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         }
       },
       onAction: (action) => _handleItemAction(controller, item, action),
+    ),
     );
   }
 }

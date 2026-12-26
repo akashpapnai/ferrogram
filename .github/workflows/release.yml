@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   FLUTTER_VERSION: '3.47.7'
@@ -316,10 +316,11 @@ jobs:
           path: out/*
           if-no-files-found: error
 
-  macos:
-    name: Build macOS (DMG)
+  apple:
+    name: Build macOS & iOS
     needs: prepare
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -351,38 +352,8 @@ jobs:
           cp -R build/macos/Build/Products/Release/ferrogram.app dmg_stage/
           ln -s /Applications dmg_stage/Applications
           hdiutil create -volname "FerroGram" -srcfolder dmg_stage -ov -format UDZO "out/ferrogram-${VER}-macos.dmg"
+          rm -rf dmg_stage
           ls -lh out/
-
-      - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-release
-          path: out/*
-          if-no-files-found: error
-
-  ios:
-    name: Build iOS (unsigned IPA)
-    needs: prepare
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-
-      - name: Cache Pub packages
-        uses: actions/cache@v4
-        with:
-          path: ~/.pub-cache
-          key: pub-macos-${{ hashFiles('pubspec.lock') }}
-          restore-keys: pub-macos-
-
-      - name: Install dependencies
-        run: flutter pub get
 
       - name: Build iOS release (unsigned)
         run: flutter build ios --release --no-codesign
@@ -397,16 +368,16 @@ jobs:
           rm -rf Payload
           ls -lh out/
 
-      - name: Upload iOS artifact
+      - name: Upload macOS & iOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ios-release
+          name: apple-release
           path: out/*
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
-    needs: [prepare, android, linux, windows, macos, ios]
+    needs: [prepare, android, linux, windows, apple]
     if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
     runs-on: ubuntu-latest
     steps:
