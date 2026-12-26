@@ -61,13 +61,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK 37
         shell: bash
         run: |
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          (set +o pipefail; yes | "${SDKMANAGER}" --licenses >/dev/null)
+          "${SDKMANAGER}" "platforms;android-37.0" "build-tools;37.0.0"
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
