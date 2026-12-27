@@ -46,8 +46,9 @@ class MediaStreamServer {
   });
 
   static const int _blockSize = TelegramService.partSize; // 512 KB
-  static const int _maxBlocksInMemory = 96; // ~48 MB LRU cache
-  static const int _parallelBlocks = 6; // Concurrent MTProto getFile calls (3 MB window)
+  // Keep smaller LRU & parallel window on Android to leave RAM for MediaCodec.
+  static final int _maxBlocksInMemory = Platform.isAndroid ? 32 : 96; // 16 MB / 48 MB
+  static final int _parallelBlocks = Platform.isAndroid ? 4 : 6; // Concurrent getFile calls
   static const int _prewarmHeadBlocks = 4; // 2 MB head prewarm on open
   static const int _maxBlockRetries = 2;
 

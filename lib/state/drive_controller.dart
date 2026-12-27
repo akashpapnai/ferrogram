@@ -113,7 +113,9 @@ class DriveController extends ChangeNotifier {
   bool _disposed = false;
   int _sessionGeneration = 0;
   int _reloadGeneration = 0;
-  bool _pdfrxInitialized = false;
+  Future<void>? _pdfrxInitFuture;
+  Future<void> _pdfRenderQueue = Future.value();
+  int _viewerActiveCount = 0;
   final Map<String, Future<File>> _cacheInFlight = {};
   int _maxConcurrentTransfers = 4;
   int _runningTransfers = 0;
@@ -163,14 +165,63 @@ class DriveController extends ChangeNotifier {
     return completer.future;
   }
 
-  // Thumbnail cache (in-memory lookup + disk cache + max 2 concurrent fetches).
+  // Thumbnail cache (in-memory lookup + disk cache + serialized PDFium renders).
   final Map<String, File?> _thumbnailCache = {};
   final Set<String> _thumbnailChecked = {};
   final List<DriveItem> _thumbnailQueue = [];
   int _activeThumbFetches = 0;
-  static const int _maxConcurrentThumbs = 2;
-  static const int _maxAutoImageThumbBytes = 15 * 1024 * 1024;
-  static const int _maxAutoPdfThumbBytes = 20 * 1024 * 1024;
+  // On Android, limit thumbnail downloads to 1 at a time to prevent OOM when
+  // opening folders with dozens of large PDFs (e.g., 41+ books).
+  static final int _maxConcurrentThumbs = Platform.isAndroid ? 1 : 2;
+  static final int _maxAutoImageThumbBytes =
+      (Platform.isAndroid ? 10 : 15) * 1024 * 1024;
+  static final int _maxAutoPdfThumbBytes =
+      (Platform.isAndroid ? 12 : 20) * 1024 * 1024;
+
+  /// Pauses background thumbnail downloads and PDFium renders while a full-screen
+  /// viewer (video player / PDF reader) is open so it never competes for memory,
+  /// bandwidth, or PDFium access on mobile.
+  void pauseBackgroundThumbnails() {
+    _viewerActiveCount++;
+  }
+
+  void resumeBackgroundThumbnails() {
+    if (_viewerActiveCount > 0) _viewerActiveCount--;
+    if (_viewerActiveCount == 0 && !_disposed) {
+      _drainThumbnailQueue();
+    }
+  }
+
+  /// Completes once any currently running background PDFium thumbnail render finishes.
+  Future<void> waitForIdlePdfRender() => _pdfRenderQueue;
+
+  Future<void> _ensurePdfrxInitialized() {
+    return _pdfrxInitFuture ??= pdfrxFlutterInitialize().catchError((Object e) {
+      _pdfrxInitFuture = null;
+      throw e;
+    });
+  }
+
+  Future<T> _runSerializedPdfRender<T>(Future<T> Function() task) {
+    final completer = Completer<T>();
+    final next = _pdfRenderQueue.then((_) async {
+      try {
+        completer.complete(await task());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    _pdfRenderQueue = next.catchError((Object _) {});
+    return completer.future;
+  }
+
+  void _clearPendingThumbnailQueue() {
+    if (_thumbnailQueue.isEmpty) return;
+    for (final queued in _thumbnailQueue) {
+      _thumbnailChecked.remove(queued.id);
+    }
+    _thumbnailQueue.clear();
+  }
 
   static bool _isPdfItem(DriveItem item) {
     final mime = (item.mimeType ?? '').toLowerCase();
@@ -915,6 +966,7 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> openMyDrive() async {
+    _clearPendingThumbnailQueue();
     _viewingTrash = false;
     _searchDebounce?.cancel();
     _searchQuery = '';
@@ -924,6 +976,7 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> openTrash() async {
+    _clearPendingThumbnailQueue();
     _viewingTrash = true;
     _searchDebounce?.cancel();
     _searchQuery = '';
@@ -934,6 +987,7 @@ class DriveController extends ChangeNotifier {
 
   Future<void> openFolder(DriveItem folder) async {
     if (!folder.isFolder || _viewingTrash) return;
+    _clearPendingThumbnailQueue();
     _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = folder.id;
@@ -952,6 +1006,7 @@ class DriveController extends ChangeNotifier {
     if (_breadcrumbs.isEmpty || index < 0 || index >= _breadcrumbs.length) {
       return;
     }
+    _clearPendingThumbnailQueue();
     _searchDebounce?.cancel();
     _searchQuery = '';
     _breadcrumbs = _breadcrumbs.sublist(0, index + 1);
@@ -2662,13 +2717,18 @@ class DriveController extends ChangeNotifier {
   }
 
   void _drainThumbnailQueue() {
+    if (_disposed || _viewerActiveCount > 0) return;
     while (_activeThumbFetches < _maxConcurrentThumbs &&
-        _thumbnailQueue.isNotEmpty) {
+        _thumbnailQueue.isNotEmpty &&
+        _viewerActiveCount == 0 &&
+        !_disposed) {
       final item = _thumbnailQueue.removeAt(0);
       _activeThumbFetches++;
       _fetchThumbnailFor(item).whenComplete(() {
         _activeThumbFetches--;
-        _drainThumbnailQueue();
+        if (!_disposed && _viewerActiveCount == 0) {
+          _drainThumbnailQueue();
+        }
       });
     }
   }
@@ -2676,58 +2736,63 @@ class DriveController extends ChangeNotifier {
   Future<File?> _renderPdfFirstPageThumbnail(
     File pdfFile,
     File outputPng,
-  ) async {
-    PdfDocument? doc;
-    try {
-      if (!_pdfrxInitialized) {
-        await pdfrxFlutterInitialize();
-        _pdfrxInitialized = true;
-      }
-      doc = await PdfDocument.openFile(pdfFile.path);
-      if (doc.pages.isEmpty) return null;
-      final page = doc.pages.first;
-      const targetWidth = 360.0;
-      final rawAspect = page.width > 0 ? (page.height / page.width) : 1.414;
-      final aspect = (rawAspect.isFinite && rawAspect > 0) ? rawAspect : 1.414;
-      final targetHeight = (targetWidth * aspect).clamp(120.0, 720.0);
-
-      final rendered = await page.render(
-        fullWidth: targetWidth,
-        fullHeight: targetHeight,
-        backgroundColor: 0xFFFFFFFF,
-      );
-      if (rendered == null) return null;
+  ) {
+    return _runSerializedPdfRender(() async {
+      if (_disposed || _viewerActiveCount > 0) return null;
+      PdfDocument? doc;
       try {
-        final image = await rendered.createImage();
+        await _ensurePdfrxInitialized();
+        if (_disposed || _viewerActiveCount > 0) return null;
+        doc = await PdfDocument.openFile(pdfFile.path);
+        if (doc.pages.isEmpty) return null;
+        final page = doc.pages.first;
+        final targetWidth = Platform.isAndroid ? 280.0 : 360.0;
+        final rawAspect = page.width > 0 ? (page.height / page.width) : 1.414;
+        final aspect = (rawAspect.isFinite && rawAspect > 0) ? rawAspect : 1.414;
+        final targetHeight = (targetWidth * aspect).clamp(120.0, 640.0);
+
+        final rendered = await page.render(
+          fullWidth: targetWidth,
+          fullHeight: targetHeight,
+          backgroundColor: 0xFFFFFFFF,
+        );
+        if (rendered == null) return null;
         try {
-          final byteData =
-              await image.toByteData(format: ui.ImageByteFormat.png);
-          if (byteData == null) return null;
-          await outputPng.parent.create(recursive: true);
-          await outputPng.writeAsBytes(
-            byteData.buffer.asUint8List(
-              byteData.offsetInBytes,
-              byteData.lengthInBytes,
-            ),
-            flush: true,
-          );
-          return outputPng;
+          final image = await rendered.createImage();
+          try {
+            final byteData =
+                await image.toByteData(format: ui.ImageByteFormat.png);
+            if (byteData == null) return null;
+            await outputPng.parent.create(recursive: true);
+            await outputPng.writeAsBytes(
+              byteData.buffer.asUint8List(
+                byteData.offsetInBytes,
+                byteData.lengthInBytes,
+              ),
+              flush: true,
+            );
+            return outputPng;
+          } finally {
+            image.dispose();
+          }
         } finally {
-          image.dispose();
+          rendered.dispose();
         }
+      } catch (e) {
+        debugPrint('[FerroGram] PDF thumbnail failed: $e');
+        return null;
       } finally {
-        rendered.dispose();
+        await doc?.dispose();
       }
-    } catch (e) {
-      debugPrint('[FerroGram] PDF thumbnail failed: $e');
-      return null;
-    } finally {
-      await doc?.dispose();
-    }
+    });
   }
 
   Future<void> _fetchThumbnailFor(DriveItem item) async {
     try {
+      if (_disposed || _viewerActiveCount > 0) {
+        _thumbnailChecked.remove(item.id);
+        return;
+      }
       final cat = StorageCategory.classify(
         mimeType: item.mimeType,
         fileName: item.name,
@@ -2764,10 +2829,18 @@ class DriveController extends ChangeNotifier {
 
       // 3. Render PDF thumbnail directly if PDF is already in local media cache.
       if (isPdf && await mediaFile.exists()) {
+        if (_viewerActiveCount > 0) {
+          _thumbnailChecked.remove(item.id);
+          return;
+        }
         final rendered = await _renderPdfFirstPageThumbnail(
           mediaFile,
           pdfThumbFile,
         );
+        if (_viewerActiveCount > 0 && rendered == null) {
+          _thumbnailChecked.remove(item.id);
+          return;
+        }
         _thumbnailCache[item.id] = rendered;
         if (rendered != null) notifyListeners();
         return;
@@ -2775,8 +2848,17 @@ class DriveController extends ChangeNotifier {
 
       final channel = _session?.channel;
       final gen = _sessionGeneration;
-      if (channel == null || !_telegram.isConnected || activeTransferCount > 0) {
-        // Allow retrying later once connected / idle (never compete with uploads).
+      if (channel == null ||
+          !_telegram.isConnected ||
+          activeTransferCount > 0 ||
+          _viewerActiveCount > 0) {
+        // Allow retrying later once connected / idle (never compete with uploads or viewer).
+        _thumbnailChecked.remove(item.id);
+        return;
+      }
+
+      // Skip network download if the user already navigated out of this folder.
+      if (_searchQuery.trim().isEmpty && item.parentId != _currentFolderId) {
         _thumbnailChecked.remove(item.id);
         return;
       }
@@ -2788,6 +2870,10 @@ class DriveController extends ChangeNotifier {
           return;
         }
         final cachedPdf = await downloadItemToCache(item);
+        if (_disposed || gen != _sessionGeneration || _viewerActiveCount > 0) {
+          _thumbnailChecked.remove(item.id);
+          return;
+        }
         final rendered = await _renderPdfFirstPageThumbnail(
           cachedPdf,
           pdfThumbFile,

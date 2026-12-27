@@ -89,6 +89,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   Uri? _streamUri;
   SpreadsheetWorkbook? _workbook;
   VideoPlayerController? _videoCtrl;
+  Future<void>? _disposingVideo;
+  DriveController? _driveController;
   bool _loading = true;
   bool _isStreaming = false;
   bool _showControls = true;
@@ -120,6 +122,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         ? 0
         : widget.initialIndex.clamp(0, widget.items.length - 1);
     _zoomCtrl.addListener(_onZoomChanged);
+    _driveController = context.read<DriveController>()
+      ..pauseBackgroundThumbnails();
     if (widget.items.isNotEmpty) {
       _loadCurrentItem();
     }
@@ -142,7 +146,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     final prevVideo = _videoCtrl;
     _videoCtrl = null;
     if (prevVideo != null) {
-      unawaited(prevVideo.dispose().catchError((Object _) {}));
+      final priorDispose = _disposingVideo;
+      _disposingVideo = () async {
+        await priorDispose;
+        try {
+          await prevVideo.pause();
+        } catch (_) {}
+        try {
+          await prevVideo.dispose();
+        } catch (_) {}
+      }();
     }
     _lastVideoPlaying = false;
     _lastVideoBuffering = false;
@@ -199,6 +212,11 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         _isStreaming = true;
 
         if (_supportsInlineVideo) {
+          // Wait for any previous MediaCodec decoder to release before opening
+          // a new one (prevents native decoder exhaustion crashes on Android).
+          await _disposingVideo;
+          if (!mounted || token != _loadToken) return;
+
           final vp = VideoPlayerController.networkUrl(uri);
           try {
             await vp.initialize();
@@ -254,7 +272,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           _workbook = parsed;
           _loading = false;
         });
+      } else if (_isPdf) {
+        await controller.waitForIdlePdfRender();
+        if (!mounted || token != _loadToken) return;
+        setState(() => _loading = false);
       } else if (_isVideo && _supportsInlineVideo) {
+        await _disposingVideo;
+        if (!mounted || token != _loadToken) return;
+
         setState(() => _stage = 'Opening video…');
         final vp = VideoPlayerController.file(file);
         try {
@@ -314,6 +339,17 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     final vp = _videoCtrl;
     if (!mounted || vp == null) return;
     final v = vp.value;
+    if (v.hasError) {
+      final message = v.errorDescription ?? 'Video playback failed.';
+      vp.removeListener(_onVideoTick);
+      _videoCtrl = null;
+      unawaited(vp.dispose().catchError((Object _) {}));
+      setState(() {
+        _error = message;
+        _loading = false;
+      });
+      return;
+    }
     final muted = v.volume == 0;
     // Avoid rebuilding the entire MediaViewerScreen on every position tick;
     // only rebuild when playback state changes (progress bar updates locally).
@@ -365,12 +401,18 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
   @override
   void dispose() {
+    _loadToken++;
     _control.cancel();
     _videoCtrl?.removeListener(_onVideoTick);
-    _videoCtrl?.dispose();
+    final vp = _videoCtrl;
+    _videoCtrl = null;
+    if (vp != null) {
+      unawaited(vp.dispose().catchError((Object _) {}));
+    }
     _zoomCtrl.removeListener(_onZoomChanged);
     _zoomCtrl.dispose();
     _focusNode.dispose();
+    _driveController?.resumeBackgroundThumbnails();
     super.dispose();
   }
 
@@ -902,7 +944,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               file,
               fit: BoxFit.contain,
               gaplessPlayback: true,
-              cacheWidth: 2560,
+              cacheWidth: Platform.isAndroid ? 1600 : 2560,
               errorBuilder: (_, error, _) => Text(
                 'Failed to render image: $error',
                 style: const TextStyle(color: Colors.redAccent),
