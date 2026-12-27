@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../models/drive_item.dart';
 import '../models/storage_breakdown.dart';
+import '../screens/markdown_editor_screen.dart';
 import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
 import '../services/pptx_codec.dart';
@@ -55,7 +56,13 @@ Future<void> showDriveItemContextMenu({
       );
   final isPowerPointDoc = item.isFile &&
       PptxCodec.isPptxMimeOrName(mimeType: item.mimeType, fileName: item.name);
-  final isOfficeEditable = isWordDoc || isExcelDoc || isPowerPointDoc;
+  final isMarkdownDoc = item.isFile &&
+      MarkdownEditorScreen.isMarkdownMimeOrName(
+        mimeType: item.mimeType,
+        fileName: item.name,
+      );
+  final isOfficeEditable =
+      isWordDoc || isExcelDoc || isPowerPointDoc || isMarkdownDoc;
   final isPdf = item.isFile &&
       (lowerMime == 'application/pdf' || lowerName.endsWith('.pdf'));
   final canPreview = item.isFile &&

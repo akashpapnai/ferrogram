@@ -424,6 +424,12 @@ class MediaStreamServer {
           return bytes;
         } catch (err) {
           lastErr = err;
+          // Do not retry permanent missing-message / non-document errors.
+          if (err is TelegramAuthException &&
+              (err.code == 404 ||
+                  err.message.contains('does not contain a downloadable'))) {
+            rethrow;
+          }
         }
       }
       throw lastErr ?? StateError('Failed to download media block $blockIndex.');

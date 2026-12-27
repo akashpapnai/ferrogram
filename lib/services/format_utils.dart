@@ -82,6 +82,17 @@ class FormatUtils {
         mime == 'application/vnd.ms-powerpoint';
   }
 
+  static bool _isMarkdownDoc(String? mimeType, String? fileName) {
+    final mime = (mimeType ?? '').toLowerCase();
+    final name = (fileName ?? '').toLowerCase();
+    return name.endsWith('.md') ||
+        name.endsWith('.markdown') ||
+        name.endsWith('.mdown') ||
+        name.endsWith('.mkd') ||
+        mime == 'text/markdown' ||
+        mime == 'text/x-markdown';
+  }
+
   static IconData iconForMime(
     String? mimeType, {
     required bool isFolder,
@@ -91,6 +102,7 @@ class FormatUtils {
     if (_isWordDoc(mimeType, fileName)) return Icons.article_rounded;
     if (_isExcelDoc(mimeType, fileName)) return Icons.table_chart_rounded;
     if (_isPowerPointDoc(mimeType, fileName)) return Icons.slideshow_rounded;
+    if (_isMarkdownDoc(mimeType, fileName)) return Icons.description_rounded;
     if (mimeType == null) return Icons.insert_drive_file_rounded;
     if (mimeType.startsWith('image/')) return Icons.image_rounded;
     if (mimeType.startsWith('video/')) return Icons.movie_rounded;
@@ -121,6 +133,7 @@ class FormatUtils {
     if (_isWordDoc(mimeType, fileName)) return const Color(0xFF2B7CD3);
     if (_isExcelDoc(mimeType, fileName)) return const Color(0xFF1D6F42);
     if (_isPowerPointDoc(mimeType, fileName)) return const Color(0xFFD24726);
+    if (_isMarkdownDoc(mimeType, fileName)) return const Color(0xFF0EA5E9);
     if (mimeType == null) return const Color(0xFF8B949E);
     if (mimeType.startsWith('image/')) return const Color(0xFF3FB950);
     if (mimeType.startsWith('video/')) return const Color(0xFFA371F7);

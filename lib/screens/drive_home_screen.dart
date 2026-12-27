@@ -25,6 +25,7 @@ import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/text_input_dialog.dart';
 import 'docx_editor_screen.dart';
+import 'markdown_editor_screen.dart';
 import 'media_viewer_screen.dart';
 import 'pptx_editor_screen.dart';
 import 'settings_screen.dart';
@@ -3143,6 +3144,18 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
+  void _openMarkdownDocument(DriveItem item, {bool readOnly = false}) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MarkdownEditorScreen(
+          existingItem: item,
+          readOnly: readOnly,
+        ),
+      ),
+    );
+  }
+
   void _openNewSpreadsheet() {
     Navigator.push(
       context,
@@ -3329,6 +3342,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           fileName: item.name,
         )) {
           _openPresentation(item, readOnly: controller.viewingTrash);
+        } else if (MarkdownEditorScreen.isMarkdownMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openMarkdownDocument(item, readOnly: controller.viewingTrash);
         } else if (MediaViewerScreen.canPreview(item)) {
           _openMediaPreview(controller, item);
         }
@@ -3434,6 +3452,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 fileName: item.name,
               )) {
             _openPresentation(item, readOnly: true);
+          } else if (item.isFile &&
+              MarkdownEditorScreen.isMarkdownMimeOrName(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              )) {
+            _openMarkdownDocument(item, readOnly: true);
           } else {
             _showDetailsDialog(item);
           }
@@ -3455,6 +3479,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           fileName: item.name,
         )) {
           _openPresentation(item);
+        } else if (MarkdownEditorScreen.isMarkdownMimeOrName(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        )) {
+          _openMarkdownDocument(item);
         } else if (MediaViewerScreen.canPreview(item)) {
           _openMediaPreview(controller, item);
         } else {

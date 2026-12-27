@@ -56,6 +56,10 @@ dependencies:
   xml: ^7.1.0
   tdlib: ^1.8.72
   image: ^4.15.1
+  cryptography_flutter: ^2.3.4
+  flutter_image_compress: ^2.5.1
+  flutter_markdown_plus: ^1.1.0
+  markdown: ^7.4.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:tdlib/td_lifecycle.dart';
@@ -104,6 +104,7 @@ class TelegramService {
   final Map<int, List<void Function(td.File file)>> _fileListeners = {};
   final Map<String, ({int fileId, int size})> _fileCache = {};
   final Map<String, Future<({int fileId, int size})>> _fileInFlight = {};
+  final Set<int> _loadedChatIds = {};
   bool _parametersSent = false;
   int _tempFileCounter = 0;
 
@@ -385,6 +386,7 @@ class TelegramService {
     }
     _pendingSends.clear();
     _fileListeners.clear();
+    _loadedChatIds.clear();
 
     if (authSub != null) unawaited(authSub.cancel().catchError((Object _) {}));
     if (updateSub != null) {
@@ -408,8 +410,104 @@ class TelegramService {
   int _chatIdFor(StorageChannel channel) =>
       channel.id < 0 ? channel.id : -(_supergroupChatIdOffset + channel.id);
 
-  int _toTdMessageId(int messageId) =>
-      messageId >= (1 << 20) ? messageId : (messageId << 20);
+  /// Ensures TDLib has loaded [channel] into its local chat registry so
+  /// `getMessage`, `searchChatMessages`, and `deleteMessages` don't return 404
+  /// on a freshly restored session.
+  Future<int> _ensureChatLoaded(
+    td.TdClient client,
+    StorageChannel channel,
+  ) async {
+    final chatId = _chatIdFor(channel);
+    if (_loadedChatIds.contains(chatId)) return chatId;
+
+    try {
+      if (channel.id > 0) {
+        final chat = await client.api.createSupergroupChat(
+          supergroupId: channel.id,
+          force: false,
+        );
+        _loadedChatIds.add(chat.id);
+        return chat.id;
+      }
+      final chat = await client.api.getChat(chatId: chatId);
+      _loadedChatIds.add(chat.id);
+      return chat.id;
+    } on td.TdException {
+      try {
+        final chat = await client.api.getChat(chatId: chatId);
+        _loadedChatIds.add(chat.id);
+        return chat.id;
+      } catch (_) {
+        return chatId;
+      }
+    } catch (_) {
+      return chatId;
+    }
+  }
+
+  /// Extracts the primary downloadable TDLib file metadata from any supported
+  /// media message content type.
+  @visibleForTesting
+  static ({int fileId, int size})? extractFileFromContent(
+    td.MessageContent content,
+  ) {
+    td.File? file;
+    if (content is td.MessageDocument) {
+      file = content.document.document;
+    } else if (content is td.MessageVideo) {
+      file = content.video.video;
+    } else if (content is td.MessagePhoto) {
+      final sizes = content.photo.sizes;
+      if (sizes.isNotEmpty) {
+        td.PhotoSize best = sizes.last;
+        var bestSize = best.photo.size > 0
+            ? best.photo.size
+            : best.photo.expectedSize;
+        for (final s in sizes) {
+          final sz = s.photo.size > 0 ? s.photo.size : s.photo.expectedSize;
+          if (sz > bestSize) {
+            best = s;
+            bestSize = sz;
+          }
+        }
+        file = best.photo;
+      }
+    } else if (content is td.MessageAudio) {
+      file = content.audio.audio;
+    } else if (content is td.MessageAnimation) {
+      file = content.animation.animation;
+    } else if (content is td.MessageVoiceNote) {
+      file = content.voiceNote.voice;
+    } else if (content is td.MessageVideoNote) {
+      file = content.videoNote.video;
+    }
+
+    if (file == null) return null;
+    final size = file.size > 0 ? file.size : file.expectedSize;
+    return (fileId: file.id, size: size);
+  }
+
+  int? _extractThumbnailFileId(td.MessageContent content) {
+    if (content is td.MessageDocument) {
+      return content.document.thumbnail?.file.id;
+    } else if (content is td.MessageVideo) {
+      return content.video.thumbnail?.file.id;
+    } else if (content is td.MessageAudio) {
+      return content.audio.albumCoverThumbnail?.file.id;
+    } else if (content is td.MessageAnimation) {
+      return content.animation.thumbnail?.file.id;
+    } else if (content is td.MessageVideoNote) {
+      return content.videoNote.thumbnail?.file.id;
+    } else if (content is td.MessagePhoto) {
+      final sizes = content.photo.sizes;
+      if (sizes.isNotEmpty) return sizes.first.photo.id;
+    }
+    return null;
+  }
+
+  @visibleForTesting
+  static int tdMessageIdFromServerId(int serverMessageId) =>
+      serverMessageId << 20;
 
   int _toServerMessageId(int tdMessageId) =>
       tdMessageId >= (1 << 20) ? (tdMessageId >> 20) : tdMessageId;
@@ -437,6 +535,9 @@ class TelegramService {
       userPhone: me.phone ?? session.userPhone,
     );
     _session = updated;
+    if (updated.channel != null) {
+      unawaited(_ensureChatLoaded(client, updated.channel!));
+    }
     return updated;
   }
 
@@ -595,16 +696,19 @@ class TelegramService {
     return updated;
   }
 
-  Future<List<StorageChannel>> listChannels() async {
-    final client = _requireReadyClient();
-    try {
-      await client.api.loadChats(
-        chatList: const td.ChatListMain(),
-        limit: 200,
-      );
-    } on td.TdException catch (e) {
-      // Code 404 means all chats have already been loaded.
-      if (e.code != 404) {
+  Future<void> _loadAllChatsInList(
+    td.TdClient client,
+    td.ChatList chatList,
+  ) async {
+    // TDLib loads chats incrementally; loop until it returns 404 (end of list).
+    for (var i = 0; i < 20; i++) {
+      try {
+        await client.api.loadChats(
+          chatList: chatList,
+          limit: 100,
+        );
+      } on td.TdException catch (e) {
+        if (e.code == 404) return;
         throw TelegramAuthException(
           'Failed to load channels: ${e.message}',
           code: e.code,
@@ -612,14 +716,30 @@ class TelegramService {
         );
       }
     }
+  }
 
-    final chatsRes = await client.api.getChats(
+  Future<List<StorageChannel>> listChannels() async {
+    final client = _requireReadyClient();
+    await _loadAllChatsInList(client, const td.ChatListMain());
+    // Also check Archive so an archived FerroGramDrive channel is never missed.
+    try {
+      await _loadAllChatsInList(client, const td.ChatListArchive());
+    } catch (_) {}
+
+    final mainChats = await client.api.getChats(
       chatList: const td.ChatListMain(),
-      limit: 200,
+      limit: 500,
     );
+    final archiveChats = await client.api
+        .getChats(
+          chatList: const td.ChatListArchive(),
+          limit: 200,
+        )
+        .catchError((Object _) => const td.Chats(totalCount: 0, chatIds: []));
 
+    final allChatIds = <int>{...mainChats.chatIds, ...archiveChats.chatIds};
     final channels = <StorageChannel>[];
-    for (final chatId in chatsRes.chatIds) {
+    for (final chatId in allChatIds) {
       try {
         final chat = await client.api.getChat(chatId: chatId);
         final type = chat.type;
@@ -632,6 +752,7 @@ class TelegramService {
                 status.rights.canPostMessages);
         if (!canPost) continue;
 
+        _loadedChatIds.add(chat.id);
         final username = sg.usernames?.editableUsername;
         channels.add(
           StorageChannel(
@@ -652,10 +773,26 @@ class TelegramService {
   Future<StorageChannel> ensureDefaultStorageChannel() async {
     const defaultTitle = 'FerroGramDrive';
     final channels = await listChannels();
-    for (final ch in channels) {
-      if (ch.title.trim().toLowerCase() == defaultTitle.toLowerCase()) {
-        return ch;
+    final matches = channels
+        .where((ch) => ch.title.trim().toLowerCase() == defaultTitle.toLowerCase())
+        .toList();
+    if (matches.length == 1) return matches.first;
+    if (matches.length > 1) {
+      final preferredId = _session?.channel?.id;
+      if (preferredId != null) {
+        for (final ch in matches) {
+          if (ch.id == preferredId) return ch;
+        }
       }
+      // Prefer a matching channel that already holds a pinned FerroGram index.
+      for (final ch in matches) {
+        try {
+          if (await findLatestIndexMessageId(channel: ch) != null) {
+            return ch;
+          }
+        } catch (_) {}
+      }
+      return matches.first;
     }
     return createStorageChannel(
       title: defaultTitle,
@@ -745,7 +882,7 @@ class TelegramService {
     Future<void> Function()? checkpoint,
   }) async {
     final client = _requireReadyClient();
-    final chatId = _chatIdFor(channel);
+    final chatId = await _ensureChatLoaded(client, channel);
     final fileSize = await File(filePath).length();
 
     await checkpoint?.call();
@@ -979,7 +1116,7 @@ class TelegramService {
     required int messageId,
     bool forceRefresh = false,
   }) {
-    final key = '${channel.id}:${_toServerMessageId(messageId)}';
+    final key = '${channel.id}:$messageId';
     if (!forceRefresh) {
       final cached = _fileCache[key];
       if (cached != null) return Future.value(cached);
@@ -990,28 +1127,28 @@ class TelegramService {
     late final Future<({int fileId, int size})> future;
     future = () async {
       final client = _requireReadyClient();
+      final chatId = await _ensureChatLoaded(client, channel);
+      final tdMsgId = tdMessageIdFromServerId(messageId);
       final td.Message msg;
       try {
         msg = await client.api.getMessage(
-          chatId: _chatIdFor(channel),
-          messageId: _toTdMessageId(messageId),
+          chatId: chatId,
+          messageId: tdMsgId,
         );
       } on td.TdException catch (e) {
         throw TelegramAuthException(
-          'Failed to fetch file metadata: ${e.message}',
+          'Failed to fetch file metadata for message #$messageId (chat $chatId): ${e.message}',
           code: e.code,
           rawMessage: e.message,
         );
       }
       final content = msg.content;
-      if (content is! td.MessageDocument) {
+      final resolved = extractFileFromContent(content);
+      if (resolved == null) {
         throw TelegramAuthException(
-          'Message #$messageId does not contain a downloadable document.',
+          'Message #$messageId does not contain a downloadable document (chat $chatId, type: ${content.getConstructor()}).',
         );
       }
-      final file = content.document.document;
-      final size = file.size > 0 ? file.size : file.expectedSize;
-      final resolved = (fileId: file.id, size: size);
       if (_fileCache.length >= 256) {
         _fileCache.remove(_fileCache.keys.first);
       }
@@ -1166,7 +1303,7 @@ class TelegramService {
         await raf.close();
       }
     } on td.TdException catch (e) {
-      _fileCache.remove('${channel.id}:${_toServerMessageId(messageId)}');
+      _fileCache.remove('${channel.id}:$messageId');
       throw TelegramAuthException(
         'Stream read failed at byte $offset: ${e.message}',
         code: e.code,
@@ -1182,17 +1319,16 @@ class TelegramService {
   }) async {
     final client = _requireReadyClient();
     try {
+      final chatId = await _ensureChatLoaded(client, channel);
       final msg = await client.api.getMessage(
-        chatId: _chatIdFor(channel),
-        messageId: _toTdMessageId(messageId),
+        chatId: chatId,
+        messageId: tdMessageIdFromServerId(messageId),
       );
-      final content = msg.content;
-      if (content is! td.MessageDocument) return null;
-      final thumb = content.document.thumbnail;
-      if (thumb == null) return null;
+      final thumbFileId = _extractThumbnailFileId(msg.content);
+      if (thumbFileId == null) return null;
 
       final downloaded = await client.api.downloadFile(
-        fileId: thumb.file.id,
+        fileId: thumbFileId,
         priority: 16,
         offset: 0,
         limit: 0,
@@ -1212,7 +1348,7 @@ class TelegramService {
   }) async {
     if (messageIds.isEmpty) return;
     final client = _requireReadyClient();
-    final chatId = _chatIdFor(channel);
+    final chatId = await _ensureChatLoaded(client, channel);
 
     const batchSize = 100;
     final uniqueIds = messageIds.toSet().toList();
@@ -1222,7 +1358,7 @@ class TelegramService {
       try {
         await client.api.deleteMessages(
           chatId: chatId,
-          messageIds: batch.map(_toTdMessageId).toList(),
+          messageIds: batch.map(tdMessageIdFromServerId).toList(),
           revoke: true,
         );
       } on td.TdException catch (e) {
@@ -1233,7 +1369,7 @@ class TelegramService {
         );
       }
       for (final id in batch) {
-        _fileCache.remove('${channel.id}:${_toServerMessageId(id)}');
+        _fileCache.remove('${channel.id}:$id');
       }
     }
   }
@@ -1287,10 +1423,11 @@ class TelegramService {
     required StorageChannel channel,
   }) async {
     final client = _requireReadyClient();
+    final chatId = await _ensureChatLoaded(client, channel);
     final td.FoundChatMessages res;
     try {
       res = await client.api.searchChatMessages(
-        chatId: _chatIdFor(channel),
+        chatId: chatId,
         query: '',
         offset: 0,
         limit: 50,

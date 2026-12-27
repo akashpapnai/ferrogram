@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
@@ -43,11 +44,24 @@ class CryptoService {
     return data[4] == _version;
   }
 
+  /// `cryptography_flutter` accelerates PBKDF2 + AES-GCM on native platform
+  /// threads (Android Conscrypt/BoringSSL, iOS/macOS CryptoKit) only when
+  /// invoked from the root isolate where MethodChannels are registered.
+  static bool get _useNativePlatformCrypto =>
+      Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
+
   Future<Uint8List> encrypt(Uint8List plaintext, String passphrase) async {
-    // Run PBKDF2 (100k iterations) + AES-256-GCM off the UI isolate using
-    // TransferableTypedData to avoid extra multi-MB copies across isolates.
     final salt = _randomBytes(_saltLength);
     final nonce = _randomBytes(_nonceLength);
+    if (_useNativePlatformCrypto) {
+      try {
+        return await _encryptRaw(plaintext, passphrase, salt, nonce);
+      } catch (_) {
+        // Fall through to pure-Dart isolate path if native channel unavailable.
+      }
+    }
+    // Run PBKDF2 (100k iterations) + AES-256-GCM off the UI isolate using
+    // TransferableTypedData to avoid extra multi-MB copies across isolates.
     final inputTransfer = TransferableTypedData.fromList([plaintext]);
     final outTransfer = await Isolate.run(
       () => _encryptInIsolate(inputTransfer, passphrase, salt, nonce),
@@ -62,6 +76,16 @@ class CryptoService {
     Uint8List nonce,
   ) async {
     final plaintext = inputTransfer.materialize().asUint8List();
+    final out = await _encryptRaw(plaintext, passphrase, salt, nonce);
+    return TransferableTypedData.fromList([out]);
+  }
+
+  static Future<Uint8List> _encryptRaw(
+    Uint8List plaintext,
+    String passphrase,
+    Uint8List salt,
+    Uint8List nonce,
+  ) async {
     final pbkdf2 = Pbkdf2(
       macAlgorithm: Hmac.sha256(),
       iterations: _pbkdf2Iterations,
@@ -90,12 +114,19 @@ class CryptoService {
     out.setRange(offset, offset + _macLength, box.mac.bytes);
     offset += _macLength;
     out.setRange(offset, offset + cipherBytes.length, cipherBytes);
-    return TransferableTypedData.fromList([out]);
+    return out;
   }
 
   Future<Uint8List> decrypt(Uint8List envelope, String passphrase) async {
     if (!isEncryptedBlob(envelope)) {
       throw const FormatException('Not a valid FerroGram encrypted payload.');
+    }
+    if (_useNativePlatformCrypto) {
+      try {
+        return await _decryptRaw(envelope, passphrase);
+      } catch (_) {
+        // Fall through to pure-Dart isolate path if native channel unavailable.
+      }
     }
     final inputTransfer = TransferableTypedData.fromList([envelope]);
     final outTransfer = await Isolate.run(
@@ -109,6 +140,14 @@ class CryptoService {
     String passphrase,
   ) async {
     final envelope = inputTransfer.materialize().asUint8List();
+    final bytes = await _decryptRaw(envelope, passphrase);
+    return TransferableTypedData.fromList([bytes]);
+  }
+
+  static Future<Uint8List> _decryptRaw(
+    Uint8List envelope,
+    String passphrase,
+  ) async {
     final saltStart = 5;
     final nonceStart = saltStart + _saltLength;
     final macStart = nonceStart + _nonceLength;
@@ -134,8 +173,7 @@ class CryptoService {
       mac: Mac(macBytes),
     );
     final clear = await AesGcm.with256bits().decrypt(secretBox, secretKey: key);
-    final bytes = clear is Uint8List ? clear : Uint8List.fromList(clear);
-    return TransferableTypedData.fromList([bytes]);
+    return clear is Uint8List ? clear : Uint8List.fromList(clear);
   }
 
   static String sha256Hex(List<int> bytes) {

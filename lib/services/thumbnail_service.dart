@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image/image.dart' as img;
 
 class GeneratedThumbnail {
@@ -30,6 +31,32 @@ class ThumbnailService {
       if (!await file.exists()) return null;
       final size = await file.length();
       if (size <= 0 || size > maxSourceBytes) return null;
+
+      // Use native C/C++/platform JPEG decoding & resizing on mobile/macOS
+      // (dramatically faster than pure-Dart decode for 12–20 MP photos).
+      if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+        for (final quality in const [75, 55, 35]) {
+          try {
+            final bytes = await FlutterImageCompress.compressWithFile(
+              path,
+              minWidth: maxDimension,
+              minHeight: maxDimension,
+              quality: quality,
+              format: CompressFormat.jpeg,
+              keepExif: false,
+            );
+            if (bytes != null && bytes.isNotEmpty && bytes.length <= maxBytes) {
+              return GeneratedThumbnail(
+                bytes: bytes,
+                width: maxDimension,
+                height: maxDimension,
+              );
+            }
+          } catch (_) {
+            break;
+          }
+        }
+      }
 
       return await Isolate.run(() => _encodeInIsolate(path));
     } catch (_) {
