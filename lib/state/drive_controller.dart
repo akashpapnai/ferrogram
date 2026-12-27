@@ -71,7 +71,9 @@ class DriveController extends ChangeNotifier {
   bool _initializing = true;
   bool _busy = false;
   bool _syncing = false;
+  static const Duration _autoPushMaxWait = Duration(seconds: 5);
   bool _pendingAutoPush = false;
+  DateTime? _autoPushFirstPendingAt;
   int _localMutationVersion = 0;
   int _autoPushRetries = 0;
   Timer? _autoPushTimer;
@@ -298,9 +300,9 @@ class DriveController extends ChangeNotifier {
   void _startPeriodicSync() {
     _periodicSyncTimer?.cancel();
     // Lightweight fallback poll every 15s (and retries any stuck pending push).
+    // With native TDLib multiplexing, index sync runs safely alongside active transfers.
     _periodicSyncTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (_authStep != AuthStep.ready ||
-          activeTransferCount > 0 ||
           _syncing ||
           _streamServer.hasActiveStreams) {
         return;
@@ -341,20 +343,35 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  /// Schedules a debounced background snapshot push so local edits
-  /// automatically appear on your other devices without spamming Telegram.
+  /// Schedules a debounced background snapshot push so local edits and
+  /// completed files from a batch upload appear on other devices promptly
+  /// without waiting for the entire batch to finish.
   void _scheduleAutoPush({
     Duration delay = const Duration(seconds: 2),
     bool isRetry = false,
   }) {
     if (_disposed || _session?.channel == null) return;
+    final now = DateTime.now();
     if (!isRetry) {
       _localMutationVersion++;
       _autoPushRetries = 0;
+      _autoPushFirstPendingAt ??= now;
     }
     _pendingAutoPush = true;
+
+    // Prevent debounce starvation during rapid multi-file uploads: once
+    // `_autoPushMaxWait` has elapsed since the first unpushed change, push
+    // without pushing the deadline out again.
+    final effectiveDelay = () {
+      if (isRetry) return delay;
+      final first = _autoPushFirstPendingAt ?? now;
+      final remaining = _autoPushMaxWait - now.difference(first);
+      if (remaining <= Duration.zero) return Duration.zero;
+      return remaining < delay ? remaining : delay;
+    }();
+
     _autoPushTimer?.cancel();
-    _autoPushTimer = Timer(delay, () {
+    _autoPushTimer = Timer(effectiveDelay, () {
       if (_disposed) return;
       _pushIndexSilently();
     });
@@ -366,15 +383,6 @@ class DriveController extends ChangeNotifier {
       _scheduleAutoPush(delay: const Duration(seconds: 2), isRetry: true);
       return;
     }
-    if (activeTransferCount > 0) {
-      // Never collide with active uploads/downloads on the shared MTProto socket.
-      _scheduleAutoPush(delay: const Duration(seconds: 3), isRetry: true);
-      if (manual) {
-        _statusMessage = 'Sync queued — waiting for active transfer to finish.';
-        notifyListeners();
-      }
-      return;
-    }
 
     final session = _session;
     final channel = session?.channel;
@@ -384,6 +392,7 @@ class DriveController extends ChangeNotifier {
     final gen = _sessionGeneration;
     _syncing = true;
     _autoPushTimer?.cancel();
+    _autoPushFirstPendingAt = null;
     if (manual) _error = null;
     notifyListeners();
 
@@ -460,13 +469,6 @@ class DriveController extends ChangeNotifier {
   /// pulls it automatically when newer than the local snapshot ID.
   Future<void> syncFromTelegramIfNewer({bool manual = false}) async {
     if (_syncing) return;
-    if (activeTransferCount > 0) {
-      if (manual) {
-        _statusMessage = 'Sync queued — waiting for active transfer to finish.';
-        notifyListeners();
-      }
-      return;
-    }
 
     // If local changes are waiting to be uploaded, flush them instead of
     // overwriting them with an older remote snapshot (or silently ignoring Sync).
@@ -847,6 +849,7 @@ class DriveController extends ChangeNotifier {
     _autoPushTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _pendingAutoPush = false;
+    _autoPushFirstPendingAt = null;
     _autoPushRetries = 0;
     _cancelAllActiveTransfers();
     notifyListeners();
@@ -2983,11 +2986,9 @@ class DriveController extends ChangeNotifier {
     final channel = session?.channel;
     if (session == null || channel == null) return;
 
-    if (_syncing || activeTransferCount > 0) {
+    if (_syncing) {
       _scheduleAutoPush(delay: const Duration(seconds: 1));
-      _statusMessage = activeTransferCount > 0
-          ? 'Backup queued — waiting for active transfer to finish.'
-          : 'Sync already in progress — queued latest changes.';
+      _statusMessage = 'Sync already in progress — queued latest changes.';
       notifyListeners();
       return;
     }
@@ -2995,6 +2996,7 @@ class DriveController extends ChangeNotifier {
     _busy = true;
     _syncing = true;
     _autoPushTimer?.cancel();
+    _autoPushFirstPendingAt = null;
     final targetVersion = _localMutationVersion;
     _error = null;
     notifyListeners();
@@ -3063,6 +3065,7 @@ class DriveController extends ChangeNotifier {
         _statusMessage = 'No pinned FerroGram index found in "${channel.title}".';
       } else {
         _pendingAutoPush = false;
+        _autoPushFirstPendingAt = null;
         _autoPushRetries = 0;
         await _db.replaceAll(snapshot.items);
         final current = _session;
