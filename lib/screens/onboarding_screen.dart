@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -16,6 +17,9 @@ class OnboardingScreen extends StatefulWidget {
 }
 
 class _OnboardingScreenState extends State<OnboardingScreen> {
+  static const MethodChannel _appRetainChannel =
+      MethodChannel('com.ferrogram.ferrogram/app_retain');
+
   final _formKey = GlobalKey<FormState>();
   final _phoneFormKey = GlobalKey<FormState>();
   final _apiIdCtrl = TextEditingController();
@@ -41,7 +45,21 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     final controller = context.watch<DriveController>();
     final theme = Theme.of(context);
 
-    return Scaffold(
+    return PopScope(
+      canPop: controller.authStep != AuthStep.phone && !Platform.isAndroid,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (controller.authStep == AuthStep.phone && !controller.busy) {
+          controller.backToCredentials();
+        } else if (Platform.isAndroid) {
+          unawaited(
+            _appRetainChannel
+                .invokeMethod<void>('moveToBackground')
+                .catchError((Object _) {}),
+          );
+        }
+      },
+      child: Scaffold(
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(
@@ -144,6 +162,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
           ),
         ),
       ),
+    ),
     );
   }
 

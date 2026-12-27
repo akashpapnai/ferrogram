@@ -15,6 +15,14 @@ import '../services/spreadsheet_parser.dart';
 import '../state/drive_controller.dart';
 import '../widgets/spreadsheet_preview.dart';
 
+class PdfTooLargeException implements Exception {
+  const PdfTooLargeException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class MediaViewerScreen extends StatefulWidget {
   const MediaViewerScreen({
     super.key,
@@ -28,6 +36,22 @@ class MediaViewerScreen extends StatefulWidget {
   final int initialIndex;
   final void Function(DriveItem item) onDownload;
   final void Function(DriveItem item) onShowDetails;
+
+  /// Hard file-size cap for in-app PDF rendering so huge PDFs don't stall or
+  /// exhaust memory (especially on Android). Larger PDFs prompt to download.
+  static const int maxPdfPreviewBytes = 25 * 1024 * 1024; // 25 MB
+
+  static void checkPdfSizeLimit(DriveItem item) {
+    if (item.size > maxPdfPreviewBytes) {
+      final sizeMb = (item.size / (1024 * 1024)).toStringAsFixed(1);
+      final limitMb = (maxPdfPreviewBytes / (1024 * 1024)).toStringAsFixed(0);
+      throw PdfTooLargeException(
+        'This PDF ($sizeMb MB) is too large to open in-app. '
+        'Preview supports PDFs up to $limitMb MB. '
+        'Save it to your device to open it in a PDF reader.',
+      );
+    }
+  }
 
   static bool isPdf(DriveItem item) {
     if (!item.isFile) return false;
@@ -101,6 +125,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   int _total = 0;
   String? _error;
   bool _tooLargeSpreadsheet = false;
+  bool _tooLargePdf = false;
 
   DriveItem get _item => widget.items[_currentIndex];
   bool get _isVideo => MediaViewerScreen.isVideo(_item);
@@ -178,6 +203,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _total = _item.size;
       _error = null;
       _tooLargeSpreadsheet = false;
+      _tooLargePdf = false;
       _showControls = true;
     });
     _loadCurrentItem();
@@ -193,15 +219,18 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _loading = true;
       _error = null;
       _tooLargeSpreadsheet = false;
+      _tooLargePdf = false;
       _previewThumb = controller.getCachedThumbnail(currentItem);
       _total = currentItem.size;
       _stage = _canStreamDirectly ? 'Starting stream…' : 'Connecting…';
     });
 
     try {
-      // Fail fast for oversized spreadsheets before downloading or parsing.
+      // Fail fast for oversized spreadsheets and PDFs before downloading.
       if (_isSpreadsheet) {
         SpreadsheetParser.checkSizeLimit(currentItem.name, currentItem.size);
+      } else if (_isPdf) {
+        MediaViewerScreen.checkPdfSizeLimit(currentItem);
       }
 
       // Instant streaming for unencrypted videos (even multi-GB files).
@@ -316,6 +345,13 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       if (!mounted || token != _loadToken) return;
       setState(() {
         _tooLargeSpreadsheet = true;
+        _error = e.message;
+        _loading = false;
+      });
+    } on PdfTooLargeException catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _tooLargePdf = true;
         _error = e.message;
         _loading = false;
       });
@@ -790,6 +826,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (_error != null) {
+      final isTooLarge = _tooLargeSpreadsheet || _tooLargePdf;
       return Padding(
         padding: const EdgeInsets.all(32),
         child: ConstrainedBox(
@@ -800,17 +837,19 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               Icon(
                 _tooLargeSpreadsheet
                     ? Icons.table_chart_outlined
-                    : Icons.error_outline_rounded,
-                color: _tooLargeSpreadsheet
-                    ? Colors.amberAccent
-                    : Colors.redAccent,
+                    : (_tooLargePdf
+                        ? Icons.picture_as_pdf_outlined
+                        : Icons.error_outline_rounded),
+                color: isTooLarge ? Colors.amberAccent : Colors.redAccent,
                 size: 56,
               ),
               const SizedBox(height: 14),
               Text(
                 _tooLargeSpreadsheet
                     ? 'Spreadsheet is too large to open'
-                    : 'Could not preview media',
+                    : (_tooLargePdf
+                        ? 'PDF is too large to open'
+                        : 'Could not preview media'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
@@ -828,17 +867,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 ),
               ),
               const SizedBox(height: 22),
-              if (_tooLargeSpreadsheet)
+              if (isTooLarge)
                 FilledButton.icon(
                   onPressed: () => widget.onDownload(_item),
                   icon: const Icon(Icons.download_rounded),
                   label: const Text('Save to device'),
                 )
               else
-                FilledButton.icon(
-                  onPressed: _loadCurrentItem,
-                  icon: const Icon(Icons.refresh_rounded),
-                  label: const Text('Retry'),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 12,
+                  runSpacing: 10,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: _loadCurrentItem,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: const Text('Retry'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () => widget.onDownload(_item),
+                      icon: const Icon(Icons.download_rounded),
+                      label: const Text('Save to device'),
+                    ),
+                  ],
                 ),
             ],
           ),

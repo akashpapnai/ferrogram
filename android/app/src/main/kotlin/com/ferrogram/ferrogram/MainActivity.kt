@@ -21,6 +21,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val DROP_CHANNEL = "com.ferrogram.ferrogram/android_drop"
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
+        private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
         private const val TRANSFER_NOTIFICATION_ID = 4102
     }
@@ -29,6 +30,17 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_RETAIN_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "moveToBackground" -> {
+                        moveTaskToBack(true)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIF_CHANNEL)
             .setMethodCallHandler { call, result ->

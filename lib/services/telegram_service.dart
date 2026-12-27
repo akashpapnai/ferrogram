@@ -60,6 +60,8 @@ class TelegramService {
 
   /// Block size used by `MediaStreamServer` for ranged video streaming (512 KB).
   static const int partSize = 512 * 1024;
+  static const int _streamReadAheadBlocks = 4; // 2 MB read-ahead per TDLib call
+  static const int _maxBlockSyncAttempts = 3;
 
   /// Kept for compatibility with existing chunk sizing logic.
   static const int bigFileThreshold = 10 * 1024 * 1024;
@@ -104,6 +106,7 @@ class TelegramService {
   final Map<int, List<void Function(td.File file)>> _fileListeners = {};
   final Map<String, ({int fileId, int size})> _fileCache = {};
   final Map<String, Future<({int fileId, int size})>> _fileInFlight = {};
+  final Map<int, Future<void>> _fileDownloadLocks = {};
   final Set<int> _loadedChatIds = {};
   bool _parametersSent = false;
   int _tempFileCounter = 0;
@@ -1265,8 +1268,32 @@ class TelegramService {
     return File(localPath).readAsBytes();
   }
 
+  Future<T> _runWithFileLock<T>(int fileId, Future<T> Function() action) async {
+    final previous = _fileDownloadLocks[fileId];
+    final completer = Completer<void>();
+    final current = completer.future;
+    _fileDownloadLocks[fileId] = current;
+    if (previous != null) {
+      try {
+        await previous;
+      } catch (_) {}
+    }
+    try {
+      return await action();
+    } finally {
+      if (identical(_fileDownloadLocks[fileId], current)) {
+        _fileDownloadLocks.remove(fileId);
+      }
+      completer.complete();
+    }
+  }
+
   /// Downloads a single 512 KB-aligned block [blockIndex] from [messageId] via
   /// TDLib's native partial file downloader (for instant video streaming/seeking).
+  ///
+  /// Serializes downloads per `fileId` because TDLib maintains only one active
+  /// `(offset, limit)` download window per file; concurrent range calls cancel
+  /// each other and can expose sparse zero-filled gaps before completion.
   Future<Uint8List> downloadDocumentBlock({
     required StorageChannel channel,
     required int messageId,
@@ -1281,35 +1308,119 @@ class TelegramService {
     final offset = blockIndex * partSize;
     if (info.size > 0 && offset >= info.size) return Uint8List(0);
 
-    try {
-      final downloaded = await client.api.downloadFile(
-        fileId: info.fileId,
-        priority: 32,
-        offset: offset,
-        limit: partSize,
-        synchronous: true,
-      );
-      if (downloaded.local.path.isEmpty) return Uint8List(0);
+    return _runWithFileLock(info.fileId, () async {
+      final expectedBytes =
+          info.size > 0 ? min(partSize, info.size - offset) : partSize;
+      // Read ahead a few blocks so sequential playback doesn't stop/start
+      // TDLib's native downloader on every 512 KB boundary.
+      final readAheadLimit = info.size > 0
+          ? min(_streamReadAheadBlocks * partSize, info.size - offset)
+          : partSize;
 
-      final file = File(downloaded.local.path);
-      final raf = await file.open(mode: FileMode.read);
-      try {
-        final actualLen = await raf.length();
-        if (offset >= actualLen) return Uint8List(0);
-        final available = min(partSize, actualLen - offset);
-        await raf.setPosition(offset);
-        return await raf.read(available);
-      } finally {
-        await raf.close();
+      Future<Uint8List?> readIfAvailable(
+        String path,
+        int availablePrefix,
+        int requiredBytes,
+      ) async {
+        if (path.isEmpty || requiredBytes <= 0) return null;
+        if (availablePrefix < requiredBytes) return null;
+        final file = File(path);
+        if (!await file.exists()) return null;
+        final raf = await file.open(mode: FileMode.read);
+        try {
+          final actualLen = await raf.length();
+          if (offset + requiredBytes > actualLen) return null;
+          final toRead = min(partSize, actualLen - offset);
+          if (toRead < requiredBytes) return null;
+          await raf.setPosition(offset);
+          return await raf.read(toRead);
+        } finally {
+          await raf.close();
+        }
       }
-    } on td.TdException catch (e) {
-      _fileCache.remove('${channel.id}:$messageId');
-      throw TelegramAuthException(
-        'Stream read failed at byte $offset: ${e.message}',
-        code: e.code,
-        rawMessage: e.message,
-      );
-    }
+
+      try {
+        for (var attempt = 0; attempt < _maxBlockSyncAttempts; attempt++) {
+          // Fast path: return immediately if TDLib already cached this range.
+          try {
+            final prefix = await client.api.getFileDownloadedPrefixSize(
+              fileId: info.fileId,
+              offset: offset,
+            );
+            if (prefix.size >= expectedBytes) {
+              final existingFile = await client.api.getFile(fileId: info.fileId);
+              final cached = await readIfAvailable(
+                existingFile.local.path,
+                prefix.size,
+                expectedBytes,
+              );
+              if (cached != null) return cached;
+            }
+          } catch (_) {
+            // Fall through to downloadFile.
+          }
+
+          final downloaded = await client.api.downloadFile(
+            fileId: info.fileId,
+            priority: 32,
+            offset: offset,
+            limit: readAheadLimit,
+            synchronous: true,
+          );
+
+          final totalKnownSize = downloaded.size > 0
+              ? downloaded.size
+              : (downloaded.expectedSize > 0
+                  ? downloaded.expectedSize
+                  : info.size);
+          if (totalKnownSize > 0 && offset >= totalKnownSize) {
+            return Uint8List(0);
+          }
+          final effectiveExpected = totalKnownSize > 0
+              ? min(partSize, totalKnownSize - offset)
+              : expectedBytes;
+
+          if (downloaded.local.isDownloadingCompleted &&
+              downloaded.local.path.isNotEmpty) {
+            final completed = await readIfAvailable(
+              downloaded.local.path,
+              effectiveExpected,
+              effectiveExpected,
+            );
+            if (completed != null) return completed;
+          }
+
+          // Verify contiguous downloaded bytes at `offset` so we never read
+          // sparse zero-filled gaps left by an interrupted range request.
+          final prefix = await client.api.getFileDownloadedPrefixSize(
+            fileId: info.fileId,
+            offset: offset,
+          );
+          final verified = await readIfAvailable(
+            downloaded.local.path,
+            prefix.size,
+            effectiveExpected,
+          );
+          if (verified != null) return verified;
+
+          if (attempt + 1 < _maxBlockSyncAttempts) {
+            await Future<void>.delayed(
+              Duration(milliseconds: 120 * (attempt + 1)),
+            );
+          }
+        }
+        throw TelegramAuthException(
+          'Stream read returned incomplete data at byte $offset.',
+        );
+      } on td.TdException catch (e) {
+        _fileCache.remove('${channel.id}:$messageId');
+        throw TelegramAuthException(
+          'Stream read failed at byte $offset: ${e.message}',
+          code: e.code,
+          rawMessage: e.message,
+        );
+      }
+    });
   }
 
   /// Fetches Telegram's server-generated thumbnail for a document (if any).

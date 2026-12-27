@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/drive_item.dart';
+import '../models/transfer_task.dart';
 import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../state/drive_controller.dart';
@@ -23,10 +24,12 @@ class MarkdownEditorScreen extends StatefulWidget {
     super.key,
     this.existingItem,
     this.readOnly = false,
+    this.onDownload,
   });
 
   final DriveItem? existingItem;
   final bool readOnly;
+  final void Function(DriveItem item)? onDownload;
 
   static const int maxFileBytes = 5 * 1024 * 1024; // 5 MB
   static const List<String> extensions = ['.md', '.markdown', '.mdown', '.mkd'];
@@ -35,11 +38,11 @@ class MarkdownEditorScreen extends StatefulWidget {
     String? mimeType,
     required String fileName,
   }) {
-    final lowerName = fileName.toLowerCase();
+    final lowerName = fileName.trim().toLowerCase();
     for (final ext in extensions) {
       if (lowerName.endsWith(ext)) return true;
     }
-    final lowerMime = (mimeType ?? '').toLowerCase();
+    final lowerMime = (mimeType ?? '').trim().toLowerCase();
     return lowerMime == 'text/markdown' || lowerMime == 'text/x-markdown';
   }
 
@@ -54,9 +57,15 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
   DriveItem? _item;
   String _fileName = 'Untitled.md';
   _MarkdownViewMode _mode = _MarkdownViewMode.preview;
+  TransferControl _loadControl = TransferControl();
   bool _loading = true;
   bool _saving = false;
   bool _dirty = false;
+  bool _tooLarge = false;
+  bool _suppressTextListener = false;
+  String _loadStage = 'Loading Markdown…';
+  int _receivedBytes = 0;
+  int _totalBytes = 0;
   String? _loadError;
 
   bool get _canEdit => !widget.readOnly;
@@ -78,6 +87,7 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
 
   @override
   void dispose() {
+    _loadControl.cancel();
     _editorCtrl.removeListener(_onTextChanged);
     _editorCtrl.dispose();
     _editorFocus.dispose();
@@ -85,6 +95,7 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
   }
 
   void _onTextChanged() {
+    if (_suppressTextListener) return;
     if (!_dirty && !_loading) {
       setState(() => _dirty = true);
     } else if (_mode == _MarkdownViewMode.split) {
@@ -93,30 +104,60 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
   }
 
   Future<void> _loadExisting(DriveItem item) async {
+    _loadControl.cancel();
+    final control = TransferControl();
+    _loadControl = control;
+
     setState(() {
       _loading = true;
       _loadError = null;
+      _tooLarge = false;
+      _loadStage = 'Loading Markdown…';
+      _receivedBytes = 0;
+      _totalBytes = item.size;
     });
 
     try {
       if (item.size > MarkdownEditorScreen.maxFileBytes) {
         final mb = (item.size / (1024 * 1024)).toStringAsFixed(1);
-        throw FormatException(
-          'This Markdown file ($mb MB) is too large to open in-app (max 5 MB).',
-        );
+        if (!mounted) return;
+        setState(() {
+          _tooLarge = true;
+          _loadError =
+              'This Markdown file ($mb MB) is too large to open in-app (max 5 MB). Save it to your device to view it externally.';
+          _loading = false;
+        });
+        return;
       }
       final controller = context.read<DriveController>();
-      final file = await controller.downloadItemToCache(item);
+      final file = await controller.downloadItemToCache(
+        item,
+        control: control,
+        onProgress: (received, total, stage) {
+          if (!mounted || control.isCancelled) return;
+          setState(() {
+            _receivedBytes = received;
+            _totalBytes = total > 0 ? total : item.size;
+            _loadStage = stage;
+          });
+        },
+      );
+      if (!mounted || control.isCancelled) return;
       final bytes = await file.readAsBytes();
       final text = utf8.decode(bytes, allowMalformed: true);
-      if (!mounted) return;
+      if (!mounted || control.isCancelled) return;
+      _suppressTextListener = true;
       _editorCtrl.value = TextEditingValue(text: text);
+      _suppressTextListener = false;
       setState(() {
         _dirty = false;
         _loading = false;
       });
+    } on TransferCancelledException {
+      // Closed while loading.
     } catch (e) {
-      if (!mounted) return;
+      _suppressTextListener = false;
+      if (!mounted || control.isCancelled) return;
       setState(() {
         _loadError = OfficeFileUtils.friendlyError(
           e,
@@ -295,18 +336,86 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
     );
   }
 
+  Widget _buildImagePlaceholder(ThemeData theme, String? alt) {
+    final label = (alt != null && alt.trim().isNotEmpty) ? alt.trim() : 'Image';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: theme.colorScheme.outline),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.broken_image_outlined,
+            size: 16,
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.6),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildPreviewPane(ThemeData theme) {
     final isDark = theme.brightness == Brightness.dark;
     final codeBg = isDark ? const Color(0xFF161B22) : const Color(0xFFF3F4F6);
     final baseStyle = theme.textTheme.bodyMedium?.copyWith(height: 1.55);
+    final rawText = _editorCtrl.text;
+
+    if (rawText.trim().isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.fromLTRB(24, 20, 24, 48),
+        child: Text(
+          'Empty Markdown file.',
+          style: TextStyle(fontStyle: FontStyle.italic),
+        ),
+      );
+    }
+
+    // Pre-validate parsing so unusual syntax can fall back cleanly to raw text
+    // instead of leaving the viewer unusable.
+    try {
+      md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
+          .parseLines(const LineSplitter().convert(rawText));
+    } catch (_) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 48),
+        child: SelectableText(
+          rawText,
+          style: TextStyle(
+            fontFamily: Platform.isMacOS ? 'Menlo' : 'monospace',
+            fontSize: 13.5,
+            height: 1.5,
+          ),
+        ),
+      );
+    }
 
     return Markdown(
-      data: _editorCtrl.text.isEmpty
-          ? '*Empty Markdown file.*'
-          : _editorCtrl.text,
+      data: rawText,
       selectable: true,
       extensionSet: md.ExtensionSet.gitHubFlavored,
       onTapLink: (_, href, _) => _launchLink(href),
+      imageBuilder: (uri, title, alt) {
+        if (uri.scheme == 'http' || uri.scheme == 'https') {
+          return Image.network(
+            uri.toString(),
+            errorBuilder: (_, _, _) => _buildImagePlaceholder(theme, alt),
+          );
+        }
+        return _buildImagePlaceholder(theme, alt);
+      },
       padding: const EdgeInsets.fromLTRB(24, 20, 24, 48),
       styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
         p: baseStyle,
@@ -420,38 +529,56 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
             ),
             actions: [
               if (!_loading && _loadError == null && _canEdit) ...[
-                SegmentedButton<_MarkdownViewMode>(
-                  showSelectedIcon: false,
-                  style: const ButtonStyle(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  segments: [
-                    const ButtonSegment(
-                      value: _MarkdownViewMode.preview,
-                      icon: Icon(Icons.visibility_outlined, size: 18),
-                      tooltip: 'Preview',
+                if (isWide)
+                  SegmentedButton<_MarkdownViewMode>(
+                    showSelectedIcon: false,
+                    style: const ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    const ButtonSegment(
-                      value: _MarkdownViewMode.edit,
-                      icon: Icon(Icons.edit_outlined, size: 18),
-                      tooltip: 'Edit',
-                    ),
-                    if (isWide)
-                      const ButtonSegment(
+                    segments: const [
+                      ButtonSegment(
+                        value: _MarkdownViewMode.preview,
+                        icon: Icon(Icons.visibility_outlined, size: 18),
+                        tooltip: 'Preview',
+                      ),
+                      ButtonSegment(
+                        value: _MarkdownViewMode.edit,
+                        icon: Icon(Icons.edit_outlined, size: 18),
+                        tooltip: 'Edit',
+                      ),
+                      ButtonSegment(
                         value: _MarkdownViewMode.split,
                         icon: Icon(Icons.vertical_split_outlined, size: 18),
                         tooltip: 'Split view',
                       ),
-                  ],
-                  selected: {effectiveMode},
-                  onSelectionChanged: (sel) {
-                    if (sel.isNotEmpty) {
-                      setState(() => _mode = sel.first);
-                    }
-                  },
-                ),
-                const SizedBox(width: 8),
+                    ],
+                    selected: {effectiveMode},
+                    onSelectionChanged: (sel) {
+                      if (sel.isNotEmpty) {
+                        setState(() => _mode = sel.first);
+                      }
+                    },
+                  )
+                else
+                  IconButton(
+                    tooltip: effectiveMode == _MarkdownViewMode.preview
+                        ? 'Edit Markdown'
+                        : 'Preview Markdown',
+                    icon: Icon(
+                      effectiveMode == _MarkdownViewMode.preview
+                          ? Icons.edit_outlined
+                          : Icons.visibility_outlined,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        _mode = effectiveMode == _MarkdownViewMode.preview
+                            ? _MarkdownViewMode.edit
+                            : _MarkdownViewMode.preview;
+                      });
+                    },
+                  ),
+                const SizedBox(width: 4),
                 IconButton(
                   tooltip: 'Save (Ctrl+S)',
                   onPressed: _saving ? null : () => _save(),
@@ -463,43 +590,133 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                         )
                       : const Icon(Icons.save_rounded),
                 ),
+                if (isWide)
+                  IconButton(
+                    tooltip: 'Save As',
+                    onPressed: _saving ? null : () => _save(saveAs: true),
+                    icon: const Icon(Icons.save_as_outlined),
+                  )
+                else
+                  PopupMenuButton<String>(
+                    onSelected: (value) {
+                      if (value == 'save_as') _save(saveAs: true);
+                      if (value == 'download' && _item != null) {
+                        widget.onDownload?.call(_item!);
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(
+                        value: 'save_as',
+                        child: Text('Save As'),
+                      ),
+                      if (_item != null && widget.onDownload != null)
+                        const PopupMenuItem(
+                          value: 'download',
+                          child: Text('Save to device'),
+                        ),
+                    ],
+                  ),
+              ] else if (!_loading &&
+                  _loadError == null &&
+                  _item != null &&
+                  widget.onDownload != null)
                 IconButton(
-                  tooltip: 'Save As',
-                  onPressed: _saving ? null : () => _save(saveAs: true),
-                  icon: const Icon(Icons.save_as_outlined),
+                  tooltip: 'Save to device',
+                  onPressed: () => widget.onDownload!(_item!),
+                  icon: const Icon(Icons.download_rounded),
                 ),
-              ],
               const SizedBox(width: 4),
             ],
           ),
           body: _loading
-              ? const Center(child: CircularProgressIndicator())
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 18),
+                          Text(
+                            _loadStage,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: LinearProgressIndicator(
+                              value: _totalBytes > 0
+                                  ? (_receivedBytes / _totalBytes)
+                                      .clamp(0.0, 1.0)
+                                  : null,
+                              minHeight: 6,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
               : _loadError != null
                   ? Center(
                       child: Padding(
                         padding: const EdgeInsets.all(28),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.error_outline_rounded,
-                              size: 48,
-                              color: Colors.redAccent,
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              _loadError!,
-                              textAlign: TextAlign.center,
-                              style: theme.textTheme.bodyMedium,
-                            ),
-                            const SizedBox(height: 18),
-                            if (_item != null)
-                              FilledButton.icon(
-                                onPressed: () => _loadExisting(_item!),
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('Retry'),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _tooLarge
+                                    ? Icons.description_outlined
+                                    : Icons.error_outline_rounded,
+                                size: 48,
+                                color: _tooLarge
+                                    ? Colors.amber
+                                    : Colors.redAccent,
                               ),
-                          ],
+                              const SizedBox(height: 12),
+                              Text(
+                                _loadError!,
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodyMedium,
+                              ),
+                              const SizedBox(height: 18),
+                              Wrap(
+                                alignment: WrapAlignment.center,
+                                spacing: 12,
+                                runSpacing: 10,
+                                children: [
+                                  if (_item != null && !_tooLarge)
+                                    FilledButton.icon(
+                                      onPressed: () => _loadExisting(_item!),
+                                      icon: const Icon(Icons.refresh_rounded),
+                                      label: const Text('Retry'),
+                                    ),
+                                  if (_item != null && widget.onDownload != null)
+                                    _tooLarge
+                                        ? FilledButton.icon(
+                                            onPressed: () =>
+                                                widget.onDownload!(_item!),
+                                            icon: const Icon(
+                                                Icons.download_rounded),
+                                            label: const Text('Save to device'),
+                                          )
+                                        : OutlinedButton.icon(
+                                            onPressed: () =>
+                                                widget.onDownload!(_item!),
+                                            icon: const Icon(
+                                                Icons.download_rounded),
+                                            label: const Text('Save to device'),
+                                          ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     )

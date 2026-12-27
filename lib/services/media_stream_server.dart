@@ -46,10 +46,11 @@ class MediaStreamServer {
   });
 
   static const int _blockSize = TelegramService.partSize; // 512 KB
-  // Keep smaller LRU & parallel window on Android to leave RAM for MediaCodec.
+  // Keep smaller LRU on Android to leave RAM for MediaCodec.
   static final int _maxBlocksInMemory = Platform.isAndroid ? 32 : 96; // 16 MB / 48 MB
-  static final int _parallelBlocks = Platform.isAndroid ? 4 : 6; // Concurrent getFile calls
-  static const int _prewarmHeadBlocks = 4; // 2 MB head prewarm on open
+  // TDLib manages parallel MTProto connections internally per fileId; sending
+  // multiple concurrent offset/limit calls cancels the active download window.
+  static const int _parallelBlocks = 1;
   static const int _maxBlockRetries = 2;
 
   final TelegramService _telegram;
@@ -121,8 +122,8 @@ class MediaStreamServer {
     return lookupMimeType(item.name) ?? 'video/mp4';
   }
 
-  /// Prewarms the first few blocks (and the last block for non-faststart
-  /// MP4/MOV `moov` atom probes) while the native player initializes.
+  /// Prewarms the first block while the native player initializes without
+  /// issuing competing tail probes that would interrupt TDLib's download window.
   void _prewarmItem(DriveItem item) {
     final channel = _getChannel();
     if (channel == null || item.chunks.isEmpty || item.size <= 0) return;
@@ -131,24 +132,7 @@ class MediaStreamServer {
     unawaited(
       _ensureConnected().then((_) {
         if (_disposed) return;
-        final first = ordered.first;
-        final firstBlockCount = min(
-          _prewarmHeadBlocks,
-          max(1, (first.size + _blockSize - 1) ~/ _blockSize),
-        );
-        for (var i = 0; i < firstBlockCount; i++) {
-          _prefetchBlock(channel, first.messageId, i);
-        }
-
-        final last = ordered.last;
-        if (last.size > 0) {
-          final lastBlock = (last.size - 1) ~/ _blockSize;
-          final alreadyQueued =
-              last.messageId == first.messageId && lastBlock < firstBlockCount;
-          if (!alreadyQueued) {
-            _prefetchBlock(channel, last.messageId, lastBlock);
-          }
-        }
+        _prefetchBlock(channel, ordered.first.messageId, 0);
       }).catchError((Object _) {}),
     );
   }
@@ -331,19 +315,27 @@ class MediaStreamServer {
             final blockBytes = await pending.removeFirst();
             _lastStreamActivity = DateTime.now();
 
-            if (clientClosed || _disposed || blockBytes.isEmpty) {
+            if (clientClosed || _disposed) {
               break;
+            }
+            if (blockBytes.isEmpty) {
+              throw StateError(
+                'Unexpected empty media block ${slice.blockIndex} for message ${slice.messageId}.',
+              );
             }
 
             final clampedEnd = min(blockBytes.length, slice.sliceEnd);
-            if (clampedEnd > slice.sliceStart) {
-              request.response.add(
-                Uint8List.sublistView(blockBytes, slice.sliceStart, clampedEnd),
+            if (clampedEnd <= slice.sliceStart) {
+              throw StateError(
+                'Unexpected short media block ${slice.blockIndex} (${blockBytes.length} bytes) for message ${slice.messageId}.',
               );
-              // Flush gives immediate delivery to the player and natural backpressure
-              // when playback is paused (so we don't fetch endlessly in the background).
-              await request.response.flush();
             }
+            request.response.add(
+              Uint8List.sublistView(blockBytes, slice.sliceStart, clampedEnd),
+            );
+            // Flush gives immediate delivery to the player and natural backpressure
+            // when playback is paused (so we don't fetch endlessly in the background).
+            await request.response.flush();
 
             // Refill the sliding window AFTER flush returns so paused players
             // naturally pause Telegram reads once the kernel send buffer fills.

@@ -8,12 +8,15 @@ import 'package:ferrogram/services/telegram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeTelegramService extends TelegramService {
-  _FakeTelegramService(this.chunksByMsg, {this.failOnceKey});
+  _FakeTelegramService(this.chunksByMsg, {this.failOnceKey, this.emptyKey});
 
   final Map<int, Uint8List> chunksByMsg;
   final String? failOnceKey;
+  final String? emptyKey;
   final Set<String> _failedOnce = {};
   int blockCalls = 0;
+  int activeCalls = 0;
+  int maxConcurrentCalls = 0;
 
   @override
   Future<Uint8List> downloadDocumentBlock({
@@ -22,15 +25,27 @@ class _FakeTelegramService extends TelegramService {
     required int blockIndex,
   }) async {
     blockCalls++;
-    final key = '$messageId:$blockIndex';
-    if (failOnceKey == key && _failedOnce.add(key)) {
-      throw TelegramAuthException('Transient network hiccup');
+    activeCalls++;
+    if (activeCalls > maxConcurrentCalls) {
+      maxConcurrentCalls = activeCalls;
     }
-    final data = chunksByMsg[messageId] ?? Uint8List(0);
-    final start = blockIndex * TelegramService.partSize;
-    if (start >= data.length) return Uint8List(0);
-    final end = (start + TelegramService.partSize).clamp(0, data.length);
-    return Uint8List.sublistView(data, start, end);
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final key = '$messageId:$blockIndex';
+      if (emptyKey == key) {
+        return Uint8List(0);
+      }
+      if (failOnceKey == key && _failedOnce.add(key)) {
+        throw TelegramAuthException('Transient network hiccup');
+      }
+      final data = chunksByMsg[messageId] ?? Uint8List(0);
+      final start = blockIndex * TelegramService.partSize;
+      if (start >= data.length) return Uint8List(0);
+      final end = (start + TelegramService.partSize).clamp(0, data.length);
+      return Uint8List.sublistView(data, start, end);
+    } finally {
+      activeCalls--;
+    }
   }
 }
 
@@ -117,5 +132,75 @@ void main() {
     expect(seekBytes.length, 2048);
     expect(seekBytes.sublist(0, 1024), equals(chunk0.sublist(chunk0.length - 1024)));
     expect(seekBytes.sublist(1024), equals(chunk1.sublist(0, 1024)));
+  });
+
+  test('streams sequentially without overlapping same-range block reads',
+      () async {
+    final chunk0 = _patternBytes(1536 * 1024, 3);
+    final fakeTg = _FakeTelegramService({201: chunk0});
+    final server = MediaStreamServer(
+      telegram: fakeTg,
+      ensureConnected: () async {},
+      getChannel: () => channel,
+    );
+    addTearDown(server.dispose);
+
+    final now = DateTime.now().toUtc();
+    final item = DriveItem(
+      id: 'vid2',
+      name: 'Lecture 9.mp4',
+      type: DriveItemType.file,
+      size: chunk0.length,
+      mimeType: 'video/mp4',
+      chunks: [FileChunk(index: 0, messageId: 201, size: chunk0.length)],
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final uri = await server.registerAndGetStreamUri(item);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    final req = await client.getUrl(uri);
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final res = await req.close();
+
+    expect(res.statusCode, HttpStatus.partialContent);
+    final bytes = await _readAll(res);
+    expect(bytes, equals(chunk0));
+  });
+
+  test('aborts cleanly on unexpected empty block instead of sending partial body',
+      () async {
+    final chunk0 = _patternBytes(1024 * 1024, 5);
+    final fakeTg = _FakeTelegramService({301: chunk0}, emptyKey: '301:1');
+    final server = MediaStreamServer(
+      telegram: fakeTg,
+      ensureConnected: () async {},
+      getChannel: () => channel,
+    );
+    addTearDown(server.dispose);
+
+    final now = DateTime.now().toUtc();
+    final item = DriveItem(
+      id: 'vid3',
+      name: 'broken.mp4',
+      type: DriveItemType.file,
+      size: chunk0.length,
+      mimeType: 'video/mp4',
+      chunks: [FileChunk(index: 0, messageId: 301, size: chunk0.length)],
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final uri = await server.registerAndGetStreamUri(item);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    final req = await client.getUrl(uri);
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final res = await req.close();
+
+    await expectLater(_readAll(res), throwsA(isA<HttpException>()));
   });
 }

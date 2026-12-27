@@ -44,6 +44,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     with WidgetsBindingObserver {
   static const MethodChannel _androidDropChannel =
       MethodChannel('com.ferrogram.ferrogram/android_drop');
+  static const MethodChannel _appRetainChannel =
+      MethodChannel('com.ferrogram.ferrogram/app_retain');
 
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -1082,7 +1084,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Widget build(BuildContext context) {
     final controller = context.watch<DriveController>();
     final theme = Theme.of(context);
-    final isWide = MediaQuery.of(context).size.width >= 820;
+    final screenSize = MediaQuery.of(context).size;
+    final isWide = screenSize.width >= 820;
+    final isCompactHeight = screenSize.height < 540;
 
     // Surface transient errors / status notices as SnackBars.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1105,17 +1109,45 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
     final isDark = theme.brightness == Brightness.dark;
     final sidebarBg = isDark ? const Color(0xFF10151E) : Colors.white;
-    final sidebar = _buildSidebar(controller, theme, isWide: isWide);
+    final sidebar = _buildSidebar(
+      controller,
+      theme,
+      isWide: isWide,
+      compact: isCompactHeight,
+    );
     final selectedItems = _selectedItems(controller);
     final selectionActive = selectedItems.isNotEmpty;
+    final hasSearch = controller.searchQuery.isNotEmpty;
+    final inSubfolder =
+        !controller.viewingTrash && controller.breadcrumbs.length > 1;
+    final hasInternalBack =
+        selectionActive || hasSearch || controller.viewingTrash || inSubfolder;
     final allSelected = controller.items.isNotEmpty &&
         selectedItems.length == controller.items.length;
 
     return PopScope(
-      canPop: !selectionActive,
+      canPop: !hasInternalBack && !Platform.isAndroid,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && selectionActive) {
+        if (didPop) return;
+        if (selectionActive) {
           _clearSelection();
+        } else if (hasSearch) {
+          _searchCtrl.clear();
+          _searchFocusNode.unfocus();
+          controller.setSearchQuery('');
+        } else if (controller.viewingTrash) {
+          controller.openMyDrive();
+        } else if (inSubfolder) {
+          controller.navigateToBreadcrumb(controller.breadcrumbs.length - 2);
+        } else if (Platform.isAndroid) {
+          // Move task to background instead of finishing MainActivity so Android
+          // doesn't destroy the Flutter engine while TDLib's native threads and
+          // database lock stay alive in the process (which crashed on reopen).
+          unawaited(
+            _appRetainChannel
+                .invokeMethod<void>('moveToBackground')
+                .catchError((Object _) {}),
+          );
         }
       },
       child: Focus(
@@ -1276,9 +1308,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               children: [
                 if (isWide) ...[
                   Container(
-                    width: 276,
+                    width: isCompactHeight ? 240 : 276,
                     color: sidebarBg,
-                    child: sidebar,
+                    child: SafeArea(
+                      top: false,
+                      right: false,
+                      child: sidebar,
+                    ),
                   ),
                   const VerticalDivider(width: 1),
                 ],
@@ -2253,262 +2289,289 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     DriveController controller,
     ThemeData theme, {
     required bool isWide,
+    bool compact = false,
   }) {
     final session = controller.session;
     final breakdown = controller.storageBreakdown;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Image.asset(
-                  'assets/images/ferrogram_logo.png',
-                  width: 44,
-                  height: 44,
-                  filterQuality: FilterQuality.high,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'FerroGram',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.4,
-                      ),
-                    ),
-                    Text(
-                      session?.channel?.title ?? 'FerroGramDrive',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurface
-                            .withValues(alpha: 0.55),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 22),
-          FilledButton.icon(
-            onPressed: () {
-              if (!isWide) Navigator.pop(context);
-              _handleUpload(controller);
-            },
-            icon: const Icon(Icons.upload_rounded),
-            label: const Text('Upload file'),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    if (!isWide) Navigator.pop(context);
-                    _handleUploadFolder(controller);
-                  },
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 12,
-                    ),
-                  ),
-                  icon: const Icon(Icons.drive_folder_upload_rounded, size: 19),
-                  label: const Text('Folder', maxLines: 1),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: () {
-                    if (!isWide) Navigator.pop(context);
-                    _showNewFolderDialog(controller);
-                  },
-                  style: OutlinedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 12,
-                    ),
-                  ),
-                  icon: const Icon(Icons.create_new_folder_outlined, size: 19),
-                  label: const Text('New', maxLines: 1),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 22),
-          Padding(
-            padding: const EdgeInsets.only(left: 10, bottom: 8),
-            child: Text(
-              'WORKSPACE',
-              style: theme.textTheme.labelSmall?.copyWith(
-                fontSize: 11.5,
-                letterSpacing: 1.1,
-                fontWeight: FontWeight.w700,
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.45),
-              ),
+    final sectionGap = compact ? 12.0 : 22.0;
+    final verticalPad = compact ? 12.0 : 16.0;
+    final sidePad = compact ? 12.0 : 16.0;
+    final logoSize = compact ? 36.0 : 44.0;
+
+    return CustomScrollView(
+      slivers: [
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              sidePad,
+              verticalPad,
+              sidePad,
+              verticalPad,
             ),
-          ),
-          _buildNavItem(
-            theme: theme,
-            icon: Icons.folder_copy_rounded,
-            label: 'My Drive',
-            selected:
-                !controller.viewingTrash && controller.currentFolderId == null,
-            onTap: () {
-              if (!isWide) Navigator.pop(context);
-              _clearSelection();
-              controller.openMyDrive();
-            },
-          ),
-          _buildNavItem(
-            theme: theme,
-            icon: Icons.swap_vert_rounded,
-            label: 'Transfers',
-            badgeCount: controller.activeTransferCount,
-            onTap: () {
-              if (!isWide) Navigator.pop(context);
-              _openTransfers();
-            },
-          ),
-          _buildNavItem(
-            theme: theme,
-            icon: Icons.pie_chart_rounded,
-            label: 'Storage',
-            onTap: () {
-              if (!isWide) Navigator.pop(context);
-              _openStorageBreakdown();
-            },
-          ),
-          _buildNavItem(
-            theme: theme,
-            icon: Icons.settings_rounded,
-            label: 'Settings',
-            onTap: () {
-              if (!isWide) Navigator.pop(context);
-              _openSettings();
-            },
-          ),
-          const Spacer(),
-          Card(
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () {
-                if (!isWide) Navigator.pop(context);
-                _openStorageBreakdown();
-              },
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
                   children: [
-                    Row(
-                      children: [
-                        Icon(
-                          controller.encryptByDefault && controller.hasPassphrase
-                              ? Icons.shield_rounded
-                              : Icons.cloud_outlined,
-                          size: 17,
-                          color: controller.encryptByDefault &&
-                                  controller.hasPassphrase
-                              ? theme.colorScheme.secondary
-                              : theme.colorScheme.primary,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            FormatUtils.formatBytes(controller.totalBytes),
-                            style: theme.textTheme.bodyMedium?.copyWith(
-                              fontWeight: FontWeight.w700,
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(compact ? 10 : 12),
+                      child: Image.asset(
+                        'assets/images/ferrogram_logo.png',
+                        width: logoSize,
+                        height: logoSize,
+                        filterQuality: FilterQuality.high,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'FerroGram',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.4,
                             ),
                           ),
-                        ),
-                        Icon(
-                          Icons.chevron_right_rounded,
-                          size: 18,
-                          color: theme.colorScheme.onSurface
-                              .withValues(alpha: 0.45),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(5),
-                      child: SizedBox(
-                        height: 7,
-                        child: breakdown.totalBytes > 0
-                            ? Row(
-                                children: [
-                                  for (final entry in breakdown.categories)
-                                    if (entry.bytes > 0)
-                                      Expanded(
-                                        flex: (entry.fractionOf(
-                                                  breakdown.totalBytes,
-                                                ) *
-                                                1000)
-                                            .round()
-                                            .clamp(1, 1000),
-                                        child: Container(
-                                          color: entry.category.color,
-                                        ),
-                                      ),
-                                ],
-                              )
-                            : Container(
-                                color: theme.colorScheme.outline
-                                    .withValues(alpha: 0.4),
-                              ),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      controller.encryptByDefault && controller.hasPassphrase
-                          ? 'AES-256-GCM encryption on'
-                          : '${breakdown.totalFiles} ${breakdown.totalFiles == 1 ? 'file' : 'files'} indexed',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: controller.encryptByDefault &&
-                                controller.hasPassphrase
-                            ? theme.colorScheme.secondary
-                            : theme.colorScheme.onSurface
-                                .withValues(alpha: 0.55),
+                          Text(
+                            session?.channel?.title ?? 'FerroGramDrive',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurface
+                                  .withValues(alpha: 0.55),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
                 ),
-              ),
+                SizedBox(height: sectionGap),
+                FilledButton.icon(
+                  onPressed: () {
+                    if (!isWide) Navigator.pop(context);
+                    _handleUpload(controller);
+                  },
+                  icon: const Icon(Icons.upload_rounded),
+                  label: const Text('Upload file'),
+                ),
+                SizedBox(height: compact ? 8 : 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          if (!isWide) Navigator.pop(context);
+                          _handleUploadFolder(controller);
+                        },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 12,
+                          ),
+                        ),
+                        icon: const Icon(
+                          Icons.drive_folder_upload_rounded,
+                          size: 19,
+                        ),
+                        label: const Text('Folder', maxLines: 1),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          if (!isWide) Navigator.pop(context);
+                          _showNewFolderDialog(controller);
+                        },
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 12,
+                          ),
+                        ),
+                        icon: const Icon(
+                          Icons.create_new_folder_outlined,
+                          size: 19,
+                        ),
+                        label: const Text('New', maxLines: 1),
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: sectionGap),
+                Padding(
+                  padding: const EdgeInsets.only(left: 10, bottom: 8),
+                  child: Text(
+                    'WORKSPACE',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 11.5,
+                      letterSpacing: 1.1,
+                      fontWeight: FontWeight.w700,
+                      color: theme.colorScheme.onSurface.withValues(alpha: 0.45),
+                    ),
+                  ),
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.folder_copy_rounded,
+                  label: 'My Drive',
+                  selected: !controller.viewingTrash &&
+                      controller.currentFolderId == null,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _clearSelection();
+                    controller.openMyDrive();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.swap_vert_rounded,
+                  label: 'Transfers',
+                  badgeCount: controller.activeTransferCount,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _openTransfers();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.pie_chart_rounded,
+                  label: 'Storage',
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _openStorageBreakdown();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.settings_rounded,
+                  label: 'Settings',
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _openSettings();
+                  },
+                ),
+                const Spacer(),
+                SizedBox(height: compact ? 12 : 16),
+                Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () {
+                      if (!isWide) Navigator.pop(context);
+                      _openStorageBreakdown();
+                    },
+                    child: Padding(
+                      padding: EdgeInsets.all(compact ? 12 : 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                controller.encryptByDefault &&
+                                        controller.hasPassphrase
+                                    ? Icons.shield_rounded
+                                    : Icons.cloud_outlined,
+                                size: 17,
+                                color: controller.encryptByDefault &&
+                                        controller.hasPassphrase
+                                    ? theme.colorScheme.secondary
+                                    : theme.colorScheme.primary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  FormatUtils.formatBytes(controller.totalBytes),
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              Icon(
+                                Icons.chevron_right_rounded,
+                                size: 18,
+                                color: theme.colorScheme.onSurface
+                                    .withValues(alpha: 0.45),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(5),
+                            child: SizedBox(
+                              height: 7,
+                              child: breakdown.totalBytes > 0
+                                  ? Row(
+                                      children: [
+                                        for (final entry in breakdown.categories)
+                                          if (entry.bytes > 0)
+                                            Expanded(
+                                              flex: (entry.fractionOf(
+                                                        breakdown.totalBytes,
+                                                      ) *
+                                                      1000)
+                                                  .round()
+                                                  .clamp(1, 1000),
+                                              child: Container(
+                                                color: entry.category.color,
+                                              ),
+                                            ),
+                                      ],
+                                    )
+                                  : Container(
+                                      color: theme.colorScheme.outline
+                                          .withValues(alpha: 0.4),
+                                    ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            controller.encryptByDefault &&
+                                    controller.hasPassphrase
+                                ? 'AES-256-GCM encryption on'
+                                : '${breakdown.totalFiles} ${breakdown.totalFiles == 1 ? 'file' : 'files'} indexed',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: controller.encryptByDefault &&
+                                      controller.hasPassphrase
+                                  ? theme.colorScheme.secondary
+                                  : theme.colorScheme.onSurface
+                                      .withValues(alpha: 0.55),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: controller.viewingTrash
+                        ? const Color(0xFFA92622)
+                        : const Color(0xFFCF3535),
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () {
+                    if (!isWide) Navigator.pop(context);
+                    _clearSelection();
+                    controller.openTrash();
+                  },
+                  icon: const Icon(Icons.delete_outline_rounded),
+                  label: Text(
+                    controller.trashCount > 0
+                        ? 'Trash (${controller.trashCount})'
+                        : 'Trash',
+                  ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 10),
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: controller.viewingTrash
-                  ? const Color(0xFFA92622)
-                  : const Color(0xFFCF3535),
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () {
-              if (!isWide) Navigator.pop(context);
-              _clearSelection();
-              controller.openTrash();
-            },
-            icon: const Icon(Icons.delete_outline_rounded),
-            label: Text(
-              controller.trashCount > 0
-                  ? 'Trash (${controller.trashCount})'
-                  : 'Trash',
-            ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -3145,12 +3208,14 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   }
 
   void _openMarkdownDocument(DriveItem item, {bool readOnly = false}) {
+    final controller = context.read<DriveController>();
     Navigator.push(
       context,
       MaterialPageRoute<void>(
         builder: (_) => MarkdownEditorScreen(
           existingItem: item,
           readOnly: readOnly,
+          onDownload: (current) => _handleDownload(controller, current),
         ),
       ),
     );
