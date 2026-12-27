@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 /// Top-level entry point required by `flutter_foreground_task`.
@@ -25,6 +26,8 @@ class _NoOpTransferTaskHandler extends TaskHandler {
 /// Safe no-op on desktop and iOS platforms.
 class BackgroundTransferService {
   static const int _serviceId = 4102;
+  static const MethodChannel _notifChannel =
+      MethodChannel('com.ferrogram.ferrogram/transfer_notification');
   static bool _initialized = false;
   static bool _permissionAsked = false;
   static DateTime _lastUpdate = DateTime.fromMillisecondsSinceEpoch(0);
@@ -69,6 +72,8 @@ class BackgroundTransferService {
     required int activeCount,
     required String? title,
     required String? text,
+    double progress = 0.0,
+    bool indeterminate = false,
     bool force = false,
   }) {
     if (!_supported) return Future.value();
@@ -77,6 +82,8 @@ class BackgroundTransferService {
         activeCount: activeCount,
         title: title,
         text: text,
+        progress: progress,
+        indeterminate: indeterminate,
         force: force,
       );
     });
@@ -84,10 +91,29 @@ class BackgroundTransferService {
     return next;
   }
 
+  Future<void> _updateProgressNotification({
+    required String title,
+    required String text,
+    required double progress,
+    required bool indeterminate,
+  }) async {
+    try {
+      final pct = (progress.clamp(0.0, 1.0) * 100).round();
+      await _notifChannel.invokeMethod<void>('updateProgress', {
+        'title': title,
+        'text': text,
+        'progress': pct,
+        'indeterminate': indeterminate,
+      });
+    } catch (_) {}
+  }
+
   Future<void> _syncInternal({
     required int activeCount,
     required String? title,
     required String? text,
+    required double progress,
+    required bool indeterminate,
     required bool force,
   }) async {
     init();
@@ -132,12 +158,13 @@ class BackgroundTransferService {
             notificationText: resolvedText,
             callback: ferroGramForegroundCallback,
           );
-        } else {
-          await FlutterForegroundTask.updateService(
-            notificationTitle: resolvedTitle,
-            notificationText: resolvedText,
-          );
         }
+        await _updateProgressNotification(
+          title: resolvedTitle,
+          text: resolvedText,
+          progress: progress,
+          indeterminate: indeterminate,
+        );
         _active = true;
         _lastUpdate = now;
       } catch (_) {
@@ -146,16 +173,16 @@ class BackgroundTransferService {
       return;
     }
 
-    if (!force && now.difference(_lastUpdate) < const Duration(milliseconds: 750)) {
+    if (!force && now.difference(_lastUpdate) < const Duration(milliseconds: 500)) {
       return;
     }
     _lastUpdate = now;
-    try {
-      await FlutterForegroundTask.updateService(
-        notificationTitle: resolvedTitle,
-        notificationText: resolvedText,
-      );
-    } catch (_) {}
+    await _updateProgressNotification(
+      title: resolvedTitle,
+      text: resolvedText,
+      progress: progress,
+      indeterminate: indeterminate,
+    );
   }
 
   Future<void> stop() {

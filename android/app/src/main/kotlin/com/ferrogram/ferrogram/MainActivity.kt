@@ -1,11 +1,16 @@
 package com.ferrogram.ferrogram
 
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipDescription
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.webkit.MimeTypeMap
+import androidx.core.app.NotificationCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,12 +20,30 @@ import java.io.FileOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         private const val DROP_CHANNEL = "com.ferrogram.ferrogram/android_drop"
+        private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
+        private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
+        private const val TRANSFER_NOTIFICATION_ID = 4102
     }
 
     private var dropChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIF_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "updateProgress" -> {
+                        val title = call.argument<String>("title") ?: "FerroGram Transfer"
+                        val text = call.argument<String>("text") ?: ""
+                        val progress = (call.argument<Int>("progress") ?: 0).coerceIn(0, 100)
+                        val indeterminate = call.argument<Boolean>("indeterminate") ?: false
+                        showProgressNotification(title, text, progress, indeterminate)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DROP_CHANNEL)
         dropChannel = channel
@@ -90,6 +113,42 @@ class MainActivity : FlutterActivity() {
 
                 else -> true
             }
+        }
+    }
+
+    private fun showProgressNotification(
+        title: String,
+        text: String,
+        progress: Int,
+        indeterminate: Boolean
+    ) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, flags)
+
+            val notification = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                .setContentIntent(pendingIntent)
+                .setProgress(100, if (indeterminate) 0 else progress, indeterminate)
+                .build()
+            nm.notify(TRANSFER_NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
         }
     }
 

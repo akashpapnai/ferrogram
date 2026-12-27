@@ -19,7 +19,29 @@ class TransfersSheet extends StatelessWidget {
       valueListenable: controller.transfersTick,
       builder: (context, _, _) {
         final transfers = controller.transfers;
-        final activeTasks = transfers.where((t) => t.isActive).toList();
+        final activeTasks = transfers.where((t) => t.isActive).toList()
+          ..sort((a, b) {
+            int rank(TransferStatus s) => switch (s) {
+                  TransferStatus.running => 0,
+                  TransferStatus.paused => 1,
+                  TransferStatus.queued => 2,
+                  _ => 3,
+                };
+            final byStatus = rank(a.status).compareTo(rank(b.status));
+            if (byStatus != 0) return byStatus;
+            if (a.status == TransferStatus.running) {
+              // Float actively transferring files (highest speed, then progress) to top.
+              final aMoving = a.bytesPerSecond > 0;
+              final bMoving = b.bytesPerSecond > 0;
+              if (aMoving != bMoving) return aMoving ? -1 : 1;
+              if (aMoving && bMoving) {
+                final bySpeed = b.bytesPerSecond.compareTo(a.bytesPerSecond);
+                if (bySpeed != 0) return bySpeed;
+              }
+              return b.progress.compareTo(a.progress);
+            }
+            return 0;
+          });
         final finishedTasks = transfers.where((t) => t.isFinished).toList();
 
         final totalActiveBytes =

@@ -3360,7 +3360,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     if (thumb == null &&
         !controller.isThumbnailChecked(item) &&
         MediaViewerScreen.canPreview(item) &&
-        !MediaViewerScreen.isSpreadsheet(item)) {
+        !MediaViewerScreen.isSpreadsheet(item) &&
+        !MediaViewerScreen.isPdf(item)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) controller.ensureThumbnail(item);
       });

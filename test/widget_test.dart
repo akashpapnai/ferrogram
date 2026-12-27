@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -13,7 +12,7 @@ import 'package:ferrogram/services/database_service.dart';
 import 'package:ferrogram/services/docx_codec.dart';
 import 'package:ferrogram/services/format_utils.dart';
 import 'package:ferrogram/services/spreadsheet_parser.dart';
-import 'package:ferrogram/services/telegram_socket.dart';
+import 'package:ferrogram/services/telegram_service.dart';
 import 'package:ferrogram/widgets/context_menu.dart';
 import 'package:ferrogram/widgets/styled_paragraph_controller.dart';
 import 'package:ferrogram/widgets/text_input_dialog.dart';
@@ -145,39 +144,35 @@ void main() {
     expect(FormatUtils.formatEta(125 * 1024, 1024), '~2m 5s left');
   });
 
-  test('TelegramIoSocket allows sequential subscriptions without closing',
-      () async {
-    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    Socket? peer;
-    final peerReady = server.first.then((s) => peer = s);
-
-    final clientSocket = await Socket.connect(
-      InternetAddress.loopbackIPv4,
-      server.port,
+  test('TelegramService detects legacy tg sessions vs TDLib sessions', () {
+    const legacySession = TelegramSessionData(
+      apiId: 12345,
+      apiHash: 'abc',
+      dcId: 5,
+      dcIp: '91.108.56.130',
+      dcPort: 443,
+      authKeyJson: '{"id":"123","key":[1,2,3]}',
     );
-    await peerReady;
+    const tdlibSession = TelegramSessionData(
+      apiId: 12345,
+      apiHash: 'abc',
+      dcId: 5,
+      dcIp: '91.108.56.130',
+      dcPort: 443,
+      authKeyJson: TelegramService.tdlibSessionMarker,
+    );
+    const emptySession = TelegramSessionData(
+      apiId: 12345,
+      apiHash: 'abc',
+      dcId: 5,
+      dcIp: '91.108.56.130',
+      dcPort: 443,
+    );
 
-    final adapter = TelegramIoSocket(clientSocket);
-
-    // First subscription (simulates tg.Client.authorize)
-    final first = Completer<Uint8List>();
-    final sub1 = adapter.receiver.listen(first.complete);
-    peer!.add([1, 2, 3]);
-    await peer!.flush();
-    expect(await first.future, equals([1, 2, 3]));
-    await sub1.cancel();
-
-    // Second subscription (simulates tg.Client encrypted transport)
-    final second = Completer<Uint8List>();
-    final sub2 = adapter.receiver.listen(second.complete);
-    peer!.add([4, 5, 6]);
-    await peer!.flush();
-    expect(await second.future, equals([4, 5, 6]));
-
-    await sub2.cancel();
-    await adapter.close();
-    await peer!.close();
-    await server.close();
+    expect(TelegramService.isLegacyMtprotoSession(legacySession), isTrue);
+    expect(TelegramService.isLegacyMtprotoSession(tdlibSession), isFalse);
+    expect(TelegramService.isLegacyMtprotoSession(emptySession), isFalse);
+    expect(TelegramService.isLegacyMtprotoSession(null), isFalse);
   });
 
   group('TransferControl', () {

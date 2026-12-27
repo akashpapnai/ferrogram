@@ -1,17 +1,17 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:t/t.dart' as t;
-import 'package:tg/tg.dart' as tg;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:tdlib/td_lifecycle.dart';
+import 'package:tdlib/tdlib.dart' as td;
 
 import '../models/drive_item.dart';
 import '../models/telegram_session.dart';
 import 'crypto_service.dart';
-import 'telegram_socket.dart';
 
 class TelegramAuthException implements Exception {
   TelegramAuthException(this.message, {this.code, this.rawMessage});
@@ -39,15 +39,17 @@ class TelegramUploadedChunk {
   final int size;
 }
 
-/// Pure-Dart MTProto client service built on `tg` + `t` (Layer 237).
+/// Native C++ TDLib client service powered by `tdlib` (`libtdjson` v1.8.72).
 ///
-/// Connects directly from the user's device to Telegram's servers with no
-/// intermediate backend server required.
+/// Runs all MTProto encryption (hardware-accelerated OpenSSL/BoringSSL AES),
+/// multi-connection DC pooling, resumable chunked uploads/downloads, and
+/// partial byte-range streaming entirely on TDLib's native background threads
+/// — keeping Flutter's UI isolate completely free of crypto and network work.
 class TelegramService {
   TelegramService({CryptoService? cryptoService})
       : _crypto = cryptoService ?? CryptoService();
 
-  /// Telegram's production DC list used for initial bootstrap and fallback.
+  /// Kept for compatibility with legacy callers and `OnboardingScreen`.
   static const Map<int, String> defaultDcIps = {
     1: '149.154.175.53',
     2: '149.154.167.50',
@@ -56,346 +58,76 @@ class TelegramService {
     5: '91.108.56.130',
   };
 
-  /// Telegram MTProto upload/download part size (512 KB, divisible by 4096).
+  /// Block size used by `MediaStreamServer` for ranged video streaming (512 KB).
   static const int partSize = 512 * 1024;
 
-  /// Telegram MTProto `upload.getFile` supports up to 1 MB on 1 MB-aligned offsets.
-  static const int downloadPartSize = 1024 * 1024;
-
-  /// Number of concurrent 512 KB parts pipelined per uploaded file.
-  static const int uploadPartConcurrency = 6;
-
-  /// Number of concurrent 1 MB parts pipelined per downloaded file.
-  static const int downloadPartConcurrency = 6;
-
-  /// Hard global cap on concurrent upload/download part RPCs across ALL active
-  /// transfers so uploading dozens of large files never multiplies memory or
-  /// socket buffer pressure (1 file still gets all 6 pipelined parts).
-  static const int maxGlobalUploadPartsInFlight = 6;
-  static const int maxGlobalDownloadPartsInFlight = 6;
-
-  /// Telegram requires `saveBigFilePart` for files > 10 MB.
+  /// Kept for compatibility with existing chunk sizing logic.
   static const int bigFileThreshold = 10 * 1024 * 1024;
 
-  /// Logical chunk size for FerroGram unencrypted multi-part uploads (100 MB).
-  /// Unencrypted chunks stream directly from disk in 512 KB slices, so memory
-  /// stays flat at a few MB regardless of chunk size.
+  /// Logical chunk size for unencrypted uploads (100 MB).
+  /// Kept for multi-chunk files exceeding [singleDocumentMaxSize].
   static const int defaultChunkSize = 100 * 1024 * 1024;
 
-  /// Logical chunk size for encrypted uploads (32 MB). Keeps peak RAM low
-  /// while remaining fully compatible with existing `FileChunk` records.
+  /// Max size for a single unencrypted document uploaded natively via TDLib
+  /// (~1.9 GiB, safely under Telegram Free's 2,000 MB per-document limit).
+  static const int singleDocumentMaxSize = 1950 * 1024 * 1024;
+
+  /// Logical chunk size for encrypted uploads (32 MB).
   static const int encryptedChunkSize = 32 * 1024 * 1024;
+
+  /// Marker stored in `TelegramSessionData.authKeyJson` for TDLib-backed sessions.
+  static const String tdlibSessionMarker = 'tdlib';
 
   static const String indexMagicCaption = '[FERROGRAM_INDEX_V1]';
   static const String indexFileName = 'ferrogram_index_v1.json';
 
+  /// Supergroup/channel chat ID offset used by TDLib.
+  static const int _supergroupChatIdOffset = 1000000000000;
+
+  static td.Tdlib? _sharedTdlib;
+  static Future<td.Tdlib>? _tdlibInitFuture;
+  static TdLifecycle? _sharedLifecycle;
+
   final CryptoService _crypto;
   final Random _random = Random.secure();
 
-  int _uploadPartsInFlight = 0;
-  final Queue<Completer<void>> _uploadPartWaiters = Queue<Completer<void>>();
-  int _downloadPartsInFlight = 0;
-  final Queue<Completer<void>> _downloadPartWaiters = Queue<Completer<void>>();
-
-  Future<void> _acquireUploadPartSlot() async {
-    if (_uploadPartsInFlight < maxGlobalUploadPartsInFlight) {
-      _uploadPartsInFlight++;
-      return;
-    }
-    final waiter = Completer<void>();
-    _uploadPartWaiters.add(waiter);
-    await waiter.future;
-  }
-
-  void _releaseUploadPartSlot() {
-    if (_uploadPartWaiters.isNotEmpty) {
-      _uploadPartWaiters.removeFirst().complete();
-      return;
-    }
-    if (_uploadPartsInFlight > 0) _uploadPartsInFlight--;
-  }
-
-  Future<void> _acquireDownloadPartSlot() async {
-    if (_downloadPartsInFlight < maxGlobalDownloadPartsInFlight) {
-      _downloadPartsInFlight++;
-      return;
-    }
-    final waiter = Completer<void>();
-    _downloadPartWaiters.add(waiter);
-    await waiter.future;
-  }
-
-  void _releaseDownloadPartSlot() {
-    if (_downloadPartWaiters.isNotEmpty) {
-      _downloadPartWaiters.removeFirst().complete();
-      return;
-    }
-    if (_downloadPartsInFlight > 0) _downloadPartsInFlight--;
-  }
-
-  TelegramIoSocket? _socket;
-  tg.Client? _client;
-  StreamSubscription<t.UpdatesBase>? _updatesSub;
+  td.TdClient? _client;
+  StreamSubscription<td.AuthorizationState>? _authSub;
+  StreamSubscription<td.Update>? _updateSub;
   TelegramSessionData? _session;
-  final List<t.DcOption> _dcOptions = [];
+  td.AuthorizationState? _authState;
+  String? _pendingPhone;
+  String? _passwordHint;
+
+  Completer<td.AuthorizationState>? _authWaiter;
+  final Map<int, Completer<td.Message>> _pendingSends = {};
+  final Map<int, List<void Function(td.File file)>> _fileListeners = {};
+  final Map<String, ({int fileId, int size})> _fileCache = {};
+  final Map<String, Future<({int fileId, int size})>> _fileInFlight = {};
+  bool _parametersSent = false;
+  int _tempFileCounter = 0;
 
   /// Invoked when Telegram pushes a new/pinned FerroGram index update in real time.
   void Function(int? hintMessageId)? onRemoteIndexUpdated;
 
-  t.AuthSentCode? _pendingSentCode;
-  String? _pendingPhone;
-  t.AccountPassword? _pendingPassword;
+  bool get isConnected =>
+      _client != null && _authState is td.AuthorizationStateReady;
 
-  bool get isConnected => _client != null;
   TelegramSessionData? get currentSession => _session;
 
-  Future<void> disconnect() async {
-    final sub = _updatesSub;
-    _updatesSub = null;
-    if (sub != null) {
-      unawaited(sub.cancel());
-    }
-    final sock = _socket;
-    _socket = null;
-    _client = null;
-    if (sock != null) {
-      unawaited(sock.close());
-    }
+  static bool isLegacyMtprotoSession(TelegramSessionData? session) {
+    final auth = session?.authKeyJson;
+    if (auth == null || auth.isEmpty) return false;
+    return auth != tdlibSessionMarker;
   }
 
-  void _listenToRealtimeUpdates(tg.Client client) {
-    _updatesSub?.cancel();
-    _updatesSub = client.stream.listen(
-      _handleRealtimeUpdate,
-      onError: (_) {},
-    );
-  }
-
-  void _handleRealtimeUpdate(t.UpdatesBase event) {
-    final channelId = _session?.channel?.id;
-    if (channelId == null) return;
-
-    List<t.UpdateBase> updates = const [];
-    if (event is t.Updates) {
-      updates = event.updates;
-    } else if (event is t.UpdatesCombined) {
-      updates = event.updates;
-    } else if (event is t.UpdateShort) {
-      updates = [event.update];
-    }
-
-    for (final u in updates) {
-      if (u is t.UpdatePinnedChannelMessages && u.channelId == channelId) {
-        if (u.pinned && u.messages.isNotEmpty) {
-          onRemoteIndexUpdated?.call(u.messages.reduce(max));
-        }
-        return;
-      }
-      if (u is t.UpdateNewChannelMessage && u.message is t.Message) {
-        final msg = u.message as t.Message;
-        final peer = msg.peerId;
-        if (peer is t.PeerChannel &&
-            peer.channelId == channelId &&
-            msg.message.startsWith(indexMagicCaption)) {
-          onRemoteIndexUpdated?.call(msg.id);
-          return;
-        }
-      }
-      if (u is t.UpdateEditChannelMessage && u.message is t.Message) {
-        final msg = u.message as t.Message;
-        final peer = msg.peerId;
-        if (peer is t.PeerChannel &&
-            peer.channelId == channelId &&
-            msg.message.startsWith(indexMagicCaption)) {
-          onRemoteIndexUpdated?.call(msg.id);
-          return;
-        }
-      }
-    }
-  }
-
-  /// Connects (or reconnects) to the DC stored in [session].
-  /// Automatically performs Diffie-Hellman auth key exchange if none exists yet.
-  Future<TelegramSessionData> connect(TelegramSessionData session) async {
-    await disconnect();
-    _session = session;
-
-    final rawSocket = await Socket.connect(
-      session.dcIp,
-      session.dcPort,
-      timeout: const Duration(seconds: 20),
-    );
-    // Avoid Nagle delays on small pipelined MTProto RPCs (e.g. upload.getFile).
-    try {
-      rawSocket.setOption(SocketOption.tcpNoDelay, true);
-    } catch (_) {}
-    late final TelegramIoSocket ioSocket;
-    ioSocket = TelegramIoSocket(
-      rawSocket,
-      onDisconnected: () {
-        if (identical(_socket, ioSocket)) {
-          _socket = null;
-          _client = null;
-        }
-      },
-    );
-    _socket = ioSocket;
-
-    try {
-      final obfuscation = tg.Obfuscation.random(false, session.dcId);
-      final idGenerator = tg.MessageIdGenerator();
-      await ioSocket.send(obfuscation.preamble);
-
-      tg.AuthorizationKey authKey;
-      if (session.authKeyJson != null && session.authKeyJson!.isNotEmpty) {
-        authKey = tg.AuthorizationKey.fromJson(
-          jsonDecode(session.authKeyJson!) as Map<String, dynamic>,
-        );
-      } else {
-        authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
-            .timeout(const Duration(seconds: 25));
-      }
-
-      final client = tg.Client(
-        socket: ioSocket,
-        obfuscation: obfuscation,
-        authorizationKey: authKey,
-        idGenerator: idGenerator,
-      );
-
-      final initResult = await client
-          .initConnection<t.Config>(
-            apiId: session.apiId,
-            deviceModel: Platform.operatingSystem,
-            systemVersion: Platform.operatingSystemVersion,
-            appVersion: '0.1.0',
-            systemLangCode: 'en',
-            langPack: '',
-            langCode: 'en',
-            query: const t.HelpGetConfig(),
-          )
-          .timeout(const Duration(seconds: 25));
-
-      if (initResult.error != null) {
-        final err = initResult.error!;
-        throw TelegramAuthException(
-          'Failed to initialize Telegram connection: ${err.errorMessage}',
-          code: err.errorCode,
-          rawMessage: err.errorMessage,
-        );
-      }
-
-      final config = initResult.result;
-      if (config != null) {
-        _dcOptions
-          ..clear()
-          ..addAll(config.dcOptions.whereType<t.DcOption>());
-      }
-
-      _client = client;
-      _listenToRealtimeUpdates(client);
-      final updated = session.copyWith(authKeyJson: authKey.toString());
-      _session = updated;
-      return updated;
-    } catch (_) {
-      if (identical(_socket, ioSocket)) {
-        _socket = null;
-        _client = null;
-      }
-      await ioSocket.close();
-      rethrow;
-    }
-  }
-
-  String _resolveDcIp(int dcId) {
-    final match = _dcOptions.where(
-      (dc) => dc.id == dcId && !dc.ipv6 && !dc.cdn && !dc.mediaOnly,
-    );
-    if (match.isNotEmpty) return match.first.ipAddress;
-    return defaultDcIps[dcId] ?? defaultDcIps[2]!;
-  }
-
-  int _resolveDcPort(int dcId) {
-    final match = _dcOptions.where(
-      (dc) => dc.id == dcId && !dc.ipv6 && !dc.cdn && !dc.mediaOnly,
-    );
-    if (match.isNotEmpty) return match.first.port;
-    return 443;
-  }
-
-  int? _extractMigrationDc(String errorMessage) {
-    final regex = RegExp(r'(?:PHONE|NETWORK|USER|FILE)_MIGRATE_(\d+)');
-    final match = regex.firstMatch(errorMessage);
-    if (match == null) return null;
-    return int.tryParse(match.group(1)!);
-  }
-
-  int? _extractFloodWaitSeconds(String errorMessage) {
-    final regex = RegExp(r'FLOOD_(?:PREMIUM_)?WAIT_(\d+)');
-    final match = regex.firstMatch(errorMessage);
-    if (match == null) return null;
-    return int.tryParse(match.group(1)!);
-  }
-
-  Future<t.Result<T>> _callWithRetry<T extends t.TlObject>(
-    Future<t.Result<T>> Function(tg.Client client) action, {
-    int maxRetries = 4,
-    Duration timeout = const Duration(seconds: 25),
-    void Function(int seconds)? onFloodWait,
-  }) async {
-    for (var attempt = 0; attempt <= maxRetries; attempt++) {
-      final client = _client;
-      if (client == null) {
-        throw TelegramAuthException('Not connected to Telegram.');
-      }
-      t.Result<T> res;
-      try {
-        res = await action(client).timeout(timeout);
-      } on TimeoutException {
-        if (identical(client, _client)) {
-          await disconnect();
-        }
-        throw TelegramAuthException(
-          'Telegram request timed out. Please try again.',
-        );
-      }
-      final err = res.error;
-      if (err == null) return res;
-
-      final waitSeconds = _extractFloodWaitSeconds(err.errorMessage);
-      if (waitSeconds != null && attempt < maxRetries) {
-        if (waitSeconds > 120) {
-          throw TelegramAuthException(
-            'Telegram rate limited for ${waitSeconds}s. Please try again later.',
-            code: err.errorCode,
-            rawMessage: err.errorMessage,
-          );
-        }
-        onFloodWait?.call(waitSeconds);
-        await Future<void>.delayed(Duration(seconds: waitSeconds + 1));
-        continue;
-      }
-      return res;
-    }
-    throw TelegramAuthException('Exceeded retry attempts on Telegram API.');
-  }
-
-  final Map<String, String> _loginAuthKeyCache = {};
-  Future<TelegramSessionData?>? _prewarmFuture;
-  String? _prewarmKey;
-  int _prewarmGeneration = 0;
-
-  /// Picks a likely initial Telegram DC from the device timezone offset so
-  /// prewarming usually lands on the user's home DC without a redirect.
   static int inferDcFromTimezone() {
     final offsetHours = DateTime.now().timeZoneOffset.inMinutes / 60.0;
-    if (offsetHours >= 5.0 && offsetHours <= 12.0) return 5; // Asia / Oceania
-    if (offsetHours <= -3.0 && offsetHours >= -10.0) return 1; // Americas
-    return 2; // Europe / Africa / Middle East
+    if (offsetHours >= 5.0 && offsetHours <= 12.0) return 5;
+    if (offsetHours <= -3.0 && offsetHours >= -10.0) return 1;
+    return 2;
   }
 
-  /// Picks a likely initial Telegram DC from an international phone number.
-  /// Telegram still redirects transparently via `PHONE_MIGRATE_X` if needed.
   static int inferDcForPhone(String phone, {int? fallbackDc}) {
     final digits = phone.replaceAll(RegExp(r'[^0-9]'), '');
     if (digits.isNotEmpty) {
@@ -412,507 +144,730 @@ class TelegramService {
     return fallbackDc ?? inferDcFromTimezone();
   }
 
-  /// Starts TCP + DH authorization in the background while the user is typing
-  /// their phone number so tapping "Send Code" avoids waiting for the handshake.
+  /// No-op with TDLib (kept for API compatibility with `OnboardingScreen`).
   void prewarmForLogin({
     required int apiId,
     required String apiHash,
     int? dcId,
-  }) {
-    final targetDc = dcId ?? inferDcFromTimezone();
-    final key = '$apiId:$apiHash:$targetDc';
-    if (_client != null &&
-        _session?.apiId == apiId &&
-        _session?.apiHash == apiHash &&
-        _session?.dcId == targetDc) {
-      return;
-    }
-    if (_prewarmKey == key && _prewarmFuture != null) return;
+  }) {}
 
-    final cachedKey = _loginAuthKeyCache['$apiId:$targetDc'];
-    final session = TelegramSessionData(
-      apiId: apiId,
-      apiHash: apiHash,
-      dcId: targetDc,
-      dcIp: _resolveDcIp(targetDc),
-      dcPort: _resolveDcPort(targetDc),
-      authKeyJson: cachedKey,
-    );
+  Future<td.Tdlib> _ensureTdlibStarted() {
+    final existing = _sharedTdlib;
+    if (existing != null) return Future.value(existing);
+    final inFlight = _tdlibInitFuture;
+    if (inFlight != null) return inFlight;
 
-    _prewarmKey = key;
-    final gen = ++_prewarmGeneration;
-    late final Future<TelegramSessionData?> future;
-    future = _connectWithInitQuery<t.Config>(
-      session: session,
-      query: const t.HelpGetConfig(),
-      abortIf: () => gen != _prewarmGeneration,
-    ).then<TelegramSessionData?>((res) {
-      if (gen != _prewarmGeneration) return null;
-      final config = res.result.result;
-      if (config != null) {
-        _dcOptions
-          ..clear()
-          ..addAll(config.dcOptions.whereType<t.DcOption>());
-      }
-      return res.session;
-    }).catchError((Object _) {
-      return null;
+    final future = () async {
+      final runtime = await td.Tdlib.start();
+      try {
+        runtime.execute(
+          const td.SetLogVerbosityLevel(newVerbosityLevel: 1),
+        );
+      } catch (_) {}
+      _sharedLifecycle ??= TdLifecycle(runtime);
+      _sharedTdlib = runtime;
+      return runtime;
+    }();
+    _tdlibInitFuture = future.catchError((Object e) {
+      _tdlibInitFuture = null;
+      throw e;
     });
-    future.whenComplete(() {
-      if (identical(_prewarmFuture, future)) {
-        _prewarmFuture = null;
-        _prewarmKey = null;
-      }
-    });
-    _prewarmFuture = future;
+    return future;
   }
 
-  /// Connects (or reuses an existing live session) and executes [query]
-  /// directly inside `initConnection` to save an extra round-trip.
-  Future<({TelegramSessionData session, t.Result<T> result})>
-      _connectWithInitQuery<T extends t.TlObject>({
-    required TelegramSessionData session,
-    required t.TlMethod query,
-    bool Function()? abortIf,
-  }) async {
-    if (abortIf?.call() ?? false) {
-      throw StateError('Connection attempt superseded.');
+  Future<td.TdClient> _ensureClientInitialized(
+    TelegramSessionData session,
+  ) async {
+    final existing = _client;
+    if (existing != null &&
+        _session?.apiId == session.apiId &&
+        _session?.apiHash == session.apiHash &&
+        _authState != null &&
+        _authState is! td.AuthorizationStateClosed &&
+        _authState is! td.AuthorizationStateClosing) {
+      if (_authState is td.AuthorizationStateWaitTdlibParameters &&
+          !_parametersSent) {
+        await _sendParameters(existing, session);
+      }
+      return existing;
     }
+
     await disconnect();
-    if (abortIf?.call() ?? false) {
-      throw StateError('Connection attempt superseded.');
-    }
     _session = session;
+    _parametersSent = false;
 
-    final rawSocket = await Socket.connect(
-      session.dcIp,
-      session.dcPort,
-      timeout: const Duration(seconds: 20),
-    );
-    if (abortIf?.call() ?? false) {
-      rawSocket.destroy();
-      throw StateError('Connection attempt superseded.');
-    }
-    try {
-      rawSocket.setOption(SocketOption.tcpNoDelay, true);
-    } catch (_) {}
+    final runtime = await _ensureTdlibStarted();
+    final client = runtime.createClient();
+    _client = client;
 
-    late final TelegramIoSocket ioSocket;
-    ioSocket = TelegramIoSocket(
-      rawSocket,
-      onDisconnected: () {
-        if (identical(_socket, ioSocket)) {
-          _socket = null;
-          _client = null;
+    final readyCompleter = Completer<td.AuthorizationState>();
+    _authWaiter = readyCompleter;
+
+    _authSub = client.authorizationStates.listen(
+      (state) {
+        if (!identical(_client, client)) return;
+        _authState = state;
+        if (state is td.AuthorizationStateWaitTdlibParameters &&
+            !_parametersSent) {
+          unawaited(_sendParameters(client, session));
+          return;
+        }
+        if (state is td.AuthorizationStateWaitPassword) {
+          _passwordHint = state.passwordHint.isEmpty ? null : state.passwordHint;
+        }
+        final waiter = _authWaiter;
+        if (waiter != null &&
+            !waiter.isCompleted &&
+            (state is td.AuthorizationStateWaitPhoneNumber ||
+                state is td.AuthorizationStateWaitCode ||
+                state is td.AuthorizationStateWaitPassword ||
+                state is td.AuthorizationStateReady ||
+                state is td.AuthorizationStateClosed)) {
+          waiter.complete(state);
         }
       },
-    );
-    _socket = ioSocket;
-
-    try {
-      final obfuscation = tg.Obfuscation.random(false, session.dcId);
-      final idGenerator = tg.MessageIdGenerator();
-      await ioSocket.send(obfuscation.preamble);
-
-      final cacheKey = '${session.apiId}:${session.dcId}';
-      final authKeyStr = session.authKeyJson ?? _loginAuthKeyCache[cacheKey];
-      tg.AuthorizationKey authKey;
-      if (authKeyStr != null && authKeyStr.isNotEmpty) {
-        authKey = tg.AuthorizationKey.fromJson(
-          jsonDecode(authKeyStr) as Map<String, dynamic>,
-        );
-      } else {
-        authKey = await tg.Client.authorize(ioSocket, obfuscation, idGenerator)
-            .timeout(const Duration(seconds: 25));
-        _loginAuthKeyCache[cacheKey] = authKey.toString();
-      }
-      if (abortIf?.call() ?? false) {
-        throw StateError('Connection attempt superseded.');
-      }
-
-      final client = tg.Client(
-        socket: ioSocket,
-        obfuscation: obfuscation,
-        authorizationKey: authKey,
-        idGenerator: idGenerator,
-      );
-
-      final initResult = await client
-          .initConnection<T>(
-            apiId: session.apiId,
-            deviceModel: Platform.operatingSystem,
-            systemVersion: Platform.operatingSystemVersion,
-            appVersion: '0.1.0',
-            systemLangCode: 'en',
-            langPack: '',
-            langCode: 'en',
-            query: query,
-          )
-          .timeout(const Duration(seconds: 25));
-
-      if (abortIf?.call() ?? false) {
-        throw StateError('Connection attempt superseded.');
-      }
-
-      _client = client;
-      _listenToRealtimeUpdates(client);
-      final updated = session.copyWith(authKeyJson: authKey.toString());
-      _session = updated;
-      return (session: updated, result: initResult);
-    } catch (_) {
-      if (identical(_socket, ioSocket)) {
-        _socket = null;
-        _client = null;
-      }
-      await ioSocket.close();
-      rethrow;
-    }
-  }
-
-  /// Step 1 of Telegram login: sends an OTP code to [phoneNumber].
-  /// Reuses a prewarmed DC connection when available and combines
-  /// `initConnection` + `auth.sendCode` on fresh/migrated DCs to save RTTs.
-  Future<TelegramSessionData> sendLoginCode({
-    required TelegramSessionData session,
-    required String phoneNumber,
-  }) async {
-    final normalizedPhone = phoneNumber.trim();
-    final initialDc = inferDcForPhone(
-      normalizedPhone,
-      fallbackDc: session.dcId,
-    );
-    final prewarmKey = '${session.apiId}:${session.apiHash}:$initialDc';
-
-    if (_prewarmFuture != null && _prewarmKey == prewarmKey) {
-      await _prewarmFuture;
-    } else {
-      // Cancel any in-flight prewarm for a different DC so it cannot replace
-      // the active login connection.
-      _prewarmGeneration++;
-      _prewarmFuture = null;
-      _prewarmKey = null;
-    }
-
-    var activeSession = session.copyWith(
-      dcId: initialDc,
-      dcIp: _resolveDcIp(initialDc),
-      dcPort: _resolveDcPort(initialDc),
-      authKeyJson: _loginAuthKeyCache['${session.apiId}:$initialDc'] ??
-          (initialDc == session.dcId ? session.authKeyJson : null),
+      onError: (_) {},
     );
 
-    final sendCodeQuery = t.AuthSendCode(
-      phoneNumber: normalizedPhone,
-      apiId: activeSession.apiId,
-      apiHash: activeSession.apiHash,
-      settings: const t.CodeSettings(
-        allowFlashcall: false,
-        currentNumber: false,
-        allowAppHash: false,
-        allowMissedCall: false,
-        allowFirebase: false,
-        unknownNumber: false,
+    _updateSub = client.updates.listen(
+      _handleUpdate,
+      onError: (_) {},
+    );
+
+    // Kick off client state delivery by sending a benign request if needed.
+    final state = await readyCompleter.future.timeout(
+      const Duration(seconds: 25),
+      onTimeout: () => throw TelegramAuthException(
+        'Timed out initializing Telegram native engine (TDLib).',
       ),
     );
+    _authState = state;
+    return client;
+  }
 
-    for (var hop = 0; hop < 3; hop++) {
-      t.Result<t.AuthSentCodeBase> res;
-      final canReuse = _client != null &&
-          _session?.apiId == activeSession.apiId &&
-          _session?.apiHash == activeSession.apiHash &&
-          _session?.dcId == activeSession.dcId;
+  Future<void> _sendParameters(
+    td.TdClient client,
+    TelegramSessionData session,
+  ) async {
+    _parametersSent = true;
+    try {
+      final supportDir = await getApplicationSupportDirectory();
+      final dbDir = Directory(p.join(supportDir.path, 'tdlib'));
+      final filesDir = Directory(p.join(supportDir.path, 'tdlib_files'));
+      await dbDir.create(recursive: true);
+      await filesDir.create(recursive: true);
 
-      if (canReuse) {
-        res = await _callWithRetry(
-          (c) => c.auth.sendCode(
-            phoneNumber: normalizedPhone,
-            apiId: activeSession.apiId,
-            apiHash: activeSession.apiHash,
-            settings: sendCodeQuery.settings,
+      await client.api.setTdlibParameters(
+        databaseDirectory: dbDir.path,
+        filesDirectory: filesDir.path,
+        databaseEncryptionKey: '',
+        useFileDatabase: true,
+        useChatInfoDatabase: true,
+        useMessageDatabase: true,
+        useSecretChats: false,
+        apiId: session.apiId,
+        apiHash: session.apiHash,
+        systemLanguageCode: 'en',
+        deviceModel: Platform.operatingSystem,
+        systemVersion: Platform.operatingSystemVersion,
+        applicationVersion: '1.0.0',
+      );
+    } on td.TdException catch (e) {
+      _parametersSent = false;
+      final waiter = _authWaiter;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.completeError(
+          TelegramAuthException(
+            'TDLib initialization failed: ${e.message}',
+            code: e.code,
+            rawMessage: e.message,
           ),
         );
-      } else {
-        final combined = await _connectWithInitQuery<t.AuthSentCodeBase>(
-          session: activeSession,
-          query: sendCodeQuery,
-        );
-        activeSession = combined.session;
-        res = combined.result;
       }
-
-      final err = res.error;
-      if (err != null) {
-        final targetDc = _extractMigrationDc(err.errorMessage);
-        if (targetDc != null && targetDc != activeSession.dcId) {
-          activeSession = activeSession.copyWith(
-            dcId: targetDc,
-            dcIp: _resolveDcIp(targetDc),
-            dcPort: _resolveDcPort(targetDc),
-            clearAuthKey: true,
-          );
-          continue;
-        }
-        throw TelegramAuthException(
-          'Could not send login code: ${err.errorMessage}',
-          code: err.errorCode,
-          rawMessage: err.errorMessage,
+    } catch (e) {
+      _parametersSent = false;
+      final waiter = _authWaiter;
+      if (waiter != null && !waiter.isCompleted) {
+        waiter.completeError(
+          TelegramAuthException('TDLib initialization failed: $e'),
         );
       }
-
-      final result = res.result;
-      if (result is t.AuthSentCode) {
-        _pendingSentCode = result;
-        _pendingPhone = normalizedPhone;
-        _session = activeSession.copyWith(userPhone: normalizedPhone);
-        return _session!;
-      }
-
-      throw TelegramAuthException(
-        'Unexpected response from Telegram when sending code: ${result.runtimeType}',
-      );
     }
-
-    throw TelegramAuthException('Too many data center redirects during login.');
   }
 
-  /// Step 2 of Telegram login: verifies [code].
-  /// Throws [TelegramTwoFactorRequiredException] if 2FA cloud password is enabled.
-  Future<TelegramSessionData> verifyLoginCode(String code) async {
-    final sent = _pendingSentCode;
-    final phone = _pendingPhone;
-    final client = _client;
-    if (sent == null || phone == null || client == null) {
-      throw TelegramAuthException('Please request a login code first.');
-    }
-
-    final res = await client.auth.signIn(
-      phoneNumber: phone,
-      phoneCodeHash: sent.phoneCodeHash,
-      phoneCode: code.trim(),
-    );
-
-    final err = res.error;
-    if (err != null) {
-      if (err.errorMessage.contains('SESSION_PASSWORD_NEEDED')) {
-        final pwRes = await client.account.getPassword();
-        if (pwRes.error != null || pwRes.result is! t.AccountPassword) {
-          throw TelegramAuthException(
-            '2FA is enabled, but failed to fetch password parameters.',
-            code: pwRes.error?.errorCode,
-            rawMessage: pwRes.error?.errorMessage,
-          );
-        }
-        _pendingPassword = pwRes.result as t.AccountPassword;
-        throw TelegramTwoFactorRequiredException(hint: _pendingPassword!.hint);
-      }
-      throw TelegramAuthException(
-        'Sign-in failed: ${err.errorMessage}',
-        code: err.errorCode,
-        rawMessage: err.errorMessage,
-      );
-    }
-
-    return _finalizeAuth(res.result, client: client, phone: phone);
-  }
-
-  /// Step 3 (optional) of Telegram login: verifies Telegram 2FA cloud password.
-  Future<TelegramSessionData> verifyTwoFactorPassword(String password) async {
-    final client = _client;
-    final pwState = _pendingPassword;
-    if (client == null || pwState == null) {
-      throw TelegramAuthException('No 2FA verification in progress.');
-    }
-
-    final srp = await tg.check2FA(pwState, password);
-    final res = await client.auth.checkPassword(password: srp);
-    if (res.error != null) {
-      throw TelegramAuthException(
-        '2FA password rejected: ${res.error!.errorMessage}',
-        code: res.error!.errorCode,
-        rawMessage: res.error!.errorMessage,
-      );
-    }
-    return _finalizeAuth(res.result, client: client, phone: _pendingPhone);
-  }
-
-  TelegramSessionData _finalizeAuth(
-    t.AuthAuthorizationBase? auth, {
-    required tg.Client client,
-    String? phone,
+  Future<td.AuthorizationState> _waitForNextAuthState({
+    Duration timeout = const Duration(seconds: 25),
   }) {
-    final current = _session;
-    if (current == null) {
-      throw TelegramAuthException('Login session was cleared. Please try again.');
-    }
-    String? displayName;
-    String? resolvedPhone = phone;
+    final waiter = Completer<td.AuthorizationState>();
+    _authWaiter = waiter;
+    return waiter.future.timeout(
+      timeout,
+      onTimeout: () => throw TelegramAuthException(
+        'Telegram request timed out. Please try again.',
+      ),
+    );
+  }
 
-    if (auth is t.AuthAuthorization && auth.user is t.User) {
-      final user = auth.user as t.User;
-      final parts = [user.firstName, user.lastName]
-          .whereType<String>()
-          .where((s) => s.trim().isNotEmpty);
-      displayName = parts.isEmpty ? user.username : parts.join(' ');
-      resolvedPhone ??= user.phone;
-    } else if (auth is t.AuthAuthorizationSignUpRequired) {
+  void _handleUpdate(td.Update update) {
+    if (update is td.UpdateFile) {
+      final listeners = _fileListeners[update.file.id];
+      if (listeners != null && listeners.isNotEmpty) {
+        for (final cb in List<void Function(td.File)>.from(listeners)) {
+          try {
+            cb(update.file);
+          } catch (_) {}
+        }
+      }
+      return;
+    }
+
+    if (update is td.UpdateMessageSendSucceeded) {
+      final completer = _pendingSends.remove(update.oldMessageId);
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(update.message);
+      }
+      return;
+    }
+
+    if (update is td.UpdateMessageSendFailed) {
+      final completer = _pendingSends.remove(update.oldMessageId);
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(
+          TelegramAuthException(
+            'Upload failed: ${update.error.message}',
+            code: update.error.code,
+            rawMessage: update.error.message,
+          ),
+        );
+      }
+      return;
+    }
+
+    // Real-time index update detection.
+    final channel = _session?.channel;
+    if (channel == null) return;
+    final targetChatId = _chatIdFor(channel);
+
+    if (update is td.UpdateNewMessage && update.message.chatId == targetChatId) {
+      final content = update.message.content;
+      if (content is td.MessageDocument &&
+          content.caption.text.startsWith(indexMagicCaption)) {
+        onRemoteIndexUpdated?.call(_toServerMessageId(update.message.id));
+      }
+    } else if (update is td.UpdateMessageIsPinned &&
+        update.chatId == targetChatId &&
+        update.isPinned) {
+      onRemoteIndexUpdated?.call(_toServerMessageId(update.messageId));
+    }
+  }
+
+  Future<void> disconnect() async {
+    final authSub = _authSub;
+    _authSub = null;
+    final updateSub = _updateSub;
+    _updateSub = null;
+    final client = _client;
+    _client = null;
+    _authState = null;
+    _parametersSent = false;
+
+    final waiter = _authWaiter;
+    _authWaiter = null;
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.completeError(TelegramAuthException('Disconnected from Telegram.'));
+    }
+    for (final entry in _pendingSends.entries) {
+      if (!entry.value.isCompleted) {
+        entry.value.completeError(
+          TelegramAuthException('Disconnected from Telegram.'),
+        );
+      }
+    }
+    _pendingSends.clear();
+    _fileListeners.clear();
+
+    if (authSub != null) unawaited(authSub.cancel().catchError((Object _) {}));
+    if (updateSub != null) {
+      unawaited(updateSub.cancel().catchError((Object _) {}));
+    }
+    if (client != null) {
+      try {
+        await client.api.close().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+  }
+
+  td.TdClient _requireReadyClient() {
+    final client = _client;
+    if (client == null || _authState is! td.AuthorizationStateReady) {
+      throw TelegramAuthException('Not connected to Telegram.');
+    }
+    return client;
+  }
+
+  int _chatIdFor(StorageChannel channel) =>
+      channel.id < 0 ? channel.id : -(_supergroupChatIdOffset + channel.id);
+
+  int _toTdMessageId(int messageId) =>
+      messageId >= (1 << 20) ? messageId : (messageId << 20);
+
+  int _toServerMessageId(int tdMessageId) =>
+      tdMessageId >= (1 << 20) ? (tdMessageId >> 20) : tdMessageId;
+
+  /// Connects (or restores an existing TDLib session) using [session].
+  Future<TelegramSessionData> connect(TelegramSessionData session) async {
+    if (isLegacyMtprotoSession(session)) {
       throw TelegramAuthException(
-        'This phone number is not registered on Telegram yet.',
+        'FerroGram upgraded to the native TDLib engine. Please sign in once again to migrate (your files in Telegram are safe).',
       );
     }
 
-    _pendingSentCode = null;
-    _pendingPassword = null;
+    final client = await _ensureClientInitialized(session);
+    final state = _authState;
+    if (state is! td.AuthorizationStateReady) {
+      throw TelegramAuthException(
+        'Telegram session expired or signed out. Please sign in again.',
+      );
+    }
 
-    final updated = current.copyWith(
-      authKeyJson: client.authorizationKey.toString(),
-      userDisplayName: displayName,
-      userPhone: resolvedPhone,
+    final me = await _fetchUserInfo(client);
+    final updated = session.copyWith(
+      authKeyJson: tdlibSessionMarker,
+      userDisplayName: me.displayName ?? session.userDisplayName,
+      userPhone: me.phone ?? session.userPhone,
     );
     _session = updated;
     return updated;
   }
 
-  /// Lists channels where the signed-in user can store FerroGram files.
-  Future<List<StorageChannel>> listChannels() async {
-    final res = await _callWithRetry(
-      (c) => c.messages.getDialogs(
-        excludePinned: false,
-        offsetDate: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-        offsetId: 0,
-        offsetPeer: const t.InputPeerEmpty(),
-        limit: 100,
-        hash: 0,
-      ),
-    );
-    if (res.error != null) {
+  /// Step 1 of Telegram login: sends an OTP code to [phoneNumber].
+  Future<TelegramSessionData> sendLoginCode({
+    required TelegramSessionData session,
+    required String phoneNumber,
+  }) async {
+    final normalizedPhone = phoneNumber.trim();
+    _pendingPhone = normalizedPhone;
+    final cleanSession = session.copyWith(clearAuthKey: true);
+    final client = await _ensureClientInitialized(cleanSession);
+
+    if (_authState is td.AuthorizationStateReady) {
+      final me = await _fetchUserInfo(client);
+      final updated = cleanSession.copyWith(
+        authKeyJson: tdlibSessionMarker,
+        userDisplayName: me.displayName,
+        userPhone: me.phone ?? normalizedPhone,
+      );
+      _session = updated;
+      return updated;
+    }
+
+    final nextStateFuture = _waitForNextAuthState();
+    try {
+      await client.api.setAuthenticationPhoneNumber(
+        phoneNumber: normalizedPhone,
+      );
+    } on td.TdException catch (e) {
+      _authWaiter = null;
       throw TelegramAuthException(
-        'Failed to load channels: ${res.error!.errorMessage}',
-        code: res.error!.errorCode,
-        rawMessage: res.error!.errorMessage,
+        'Failed to send login code: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
       );
     }
 
-    final result = res.result;
-    List<t.ChatBase> chats = const [];
-    if (result is t.MessagesDialogs) {
-      chats = result.chats;
-    } else if (result is t.MessagesDialogsSlice) {
-      chats = result.chats;
+    final nextState = await nextStateFuture;
+    if (nextState is td.AuthorizationStateReady) {
+      final me = await _fetchUserInfo(client);
+      final updated = cleanSession.copyWith(
+        authKeyJson: tdlibSessionMarker,
+        userDisplayName: me.displayName,
+        userPhone: me.phone ?? normalizedPhone,
+      );
+      _session = updated;
+      return updated;
     }
 
-    final channels = <StorageChannel>[];
-    for (final chat in chats) {
-      if (chat is t.Channel && !chat.left && chat.accessHash != null) {
-        channels.add(
-          StorageChannel(
-            id: chat.id,
-            accessHash: chat.accessHash!,
-            title: chat.title,
-            username: chat.username,
-            isBroadcast: chat.broadcast,
-          ),
+    _session = cleanSession;
+    return cleanSession;
+  }
+
+  /// Step 2 of Telegram login: verifies OTP [code].
+  Future<TelegramSessionData> verifyLoginCode(String code) async {
+    final client = _client;
+    if (client == null) {
+      throw TelegramAuthException('Login session expired. Start again.');
+    }
+
+    final nextStateFuture = _waitForNextAuthState();
+    try {
+      await client.api.checkAuthenticationCode(code: code.trim());
+    } on td.TdException catch (e) {
+      _authWaiter = null;
+      throw TelegramAuthException(
+        'Invalid code: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
+    }
+
+    final nextState = await nextStateFuture;
+    if (nextState is td.AuthorizationStateWaitPassword) {
+      throw TelegramTwoFactorRequiredException(
+        hint: nextState.passwordHint.isEmpty ? null : nextState.passwordHint,
+      );
+    }
+    if (nextState is! td.AuthorizationStateReady) {
+      throw TelegramAuthException(
+        'Unexpected login state: ${nextState.getConstructor()}',
+      );
+    }
+
+    return _finalizeAuth(client, phone: _pendingPhone);
+  }
+
+  /// Step 3 (optional) of Telegram login: verifies Telegram 2FA cloud password.
+  Future<TelegramSessionData> verifyTwoFactorPassword(String password) async {
+    final client = _client;
+    if (client == null) {
+      throw TelegramAuthException('No 2FA verification in progress.');
+    }
+
+    final nextStateFuture = _waitForNextAuthState();
+    try {
+      await client.api.checkAuthenticationPassword(password: password);
+    } on td.TdException catch (e) {
+      _authWaiter = null;
+      throw TelegramAuthException(
+        '2FA password rejected: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
+    }
+
+    final nextState = await nextStateFuture;
+    if (nextState is! td.AuthorizationStateReady) {
+      throw TelegramAuthException(
+        '2FA verification did not complete (${_passwordHint ?? nextState.getConstructor()}).',
+      );
+    }
+
+    return _finalizeAuth(client, phone: _pendingPhone);
+  }
+
+  Future<({String? displayName, String? phone})> _fetchUserInfo(
+    td.TdClient client,
+  ) async {
+    try {
+      final me = await client.api.getMe();
+      final parts = [me.firstName, me.lastName]
+          .where((s) => s.trim().isNotEmpty)
+          .toList();
+      final displayName = parts.isEmpty
+          ? (me.usernames?.editableUsername.isNotEmpty == true
+              ? me.usernames!.editableUsername
+              : null)
+          : parts.join(' ');
+      final phone = me.phoneNumber.isEmpty ? null : me.phoneNumber;
+      return (displayName: displayName, phone: phone);
+    } catch (_) {
+      return (displayName: null, phone: null);
+    }
+  }
+
+  Future<TelegramSessionData> _finalizeAuth(
+    td.TdClient client, {
+    String? phone,
+  }) async {
+    final current = _session;
+    if (current == null) {
+      throw TelegramAuthException('Login session was cleared. Please try again.');
+    }
+    final me = await _fetchUserInfo(client);
+    _pendingPhone = null;
+    _passwordHint = null;
+
+    final updated = current.copyWith(
+      authKeyJson: tdlibSessionMarker,
+      userDisplayName: me.displayName,
+      userPhone: me.phone ?? phone,
+    );
+    _session = updated;
+    return updated;
+  }
+
+  Future<List<StorageChannel>> listChannels() async {
+    final client = _requireReadyClient();
+    try {
+      await client.api.loadChats(
+        chatList: const td.ChatListMain(),
+        limit: 200,
+      );
+    } on td.TdException catch (e) {
+      // Code 404 means all chats have already been loaded.
+      if (e.code != 404) {
+        throw TelegramAuthException(
+          'Failed to load channels: ${e.message}',
+          code: e.code,
+          rawMessage: e.message,
         );
       }
+    }
+
+    final chatsRes = await client.api.getChats(
+      chatList: const td.ChatListMain(),
+      limit: 200,
+    );
+
+    final channels = <StorageChannel>[];
+    for (final chatId in chatsRes.chatIds) {
+      try {
+        final chat = await client.api.getChat(chatId: chatId);
+        final type = chat.type;
+        if (type is! td.ChatTypeSupergroup || !type.isChannel) continue;
+
+        final sg = await client.api.getSupergroup(supergroupId: type.supergroupId);
+        final status = sg.status;
+        final canPost = status is td.ChatMemberStatusCreator ||
+            (status is td.ChatMemberStatusAdministrator &&
+                status.rights.canPostMessages);
+        if (!canPost) continue;
+
+        final username = sg.usernames?.editableUsername;
+        channels.add(
+          StorageChannel(
+            id: type.supergroupId,
+            accessHash: 0,
+            title: chat.title,
+            username: (username != null && username.isNotEmpty) ? username : null,
+            isBroadcast: true,
+          ),
+        );
+      } catch (_) {}
     }
     return channels;
   }
 
-  static const String defaultStorageChannelTitle = 'FerroGramDrive';
-
-  /// Finds the existing private `FerroGramDrive` channel, or creates it if missing.
+  /// Automatically locates the user's private `FerroGramDrive` channel, or
+  /// creates it if it does not exist yet.
   Future<StorageChannel> ensureDefaultStorageChannel() async {
+    const defaultTitle = 'FerroGramDrive';
     final channels = await listChannels();
-    final targetLower = defaultStorageChannelTitle.toLowerCase();
-
-    final matches = channels
-        .where((c) => c.title.trim().toLowerCase() == targetLower)
-        .toList();
-
-    if (matches.isNotEmpty) {
-      final privateMatch = matches.where((c) => c.isPrivate);
-      return privateMatch.isNotEmpty ? privateMatch.first : matches.first;
-    }
-
-    return createPrivateStorageChannel(title: defaultStorageChannelTitle);
-  }
-
-  /// Creates a new private broadcast channel dedicated to FerroGram storage.
-  Future<StorageChannel> createPrivateStorageChannel({
-    String title = defaultStorageChannelTitle,
-    String about = 'Private cloud storage channel managed by FerroGram.',
-  }) async {
-    final res = await _callWithRetry(
-      (c) => c.channels.createChannel(
-        broadcast: true,
-        megagroup: false,
-        forImport: false,
-        forum: false,
-        title: title,
-        about: about,
-      ),
-    );
-    if (res.error != null) {
-      throw TelegramAuthException(
-        'Failed to create storage channel: ${res.error!.errorMessage}',
-        code: res.error!.errorCode,
-        rawMessage: res.error!.errorMessage,
-      );
-    }
-
-    final updates = res.result;
-    List<t.ChatBase> chats = const [];
-    if (updates is t.Updates) {
-      chats = updates.chats;
-    } else if (updates is t.UpdatesCombined) {
-      chats = updates.chats;
-    }
-
-    for (final chat in chats) {
-      if (chat is t.Channel && chat.accessHash != null) {
-        return StorageChannel(
-          id: chat.id,
-          accessHash: chat.accessHash!,
-          title: chat.title,
-          username: chat.username,
-          isBroadcast: chat.broadcast,
-        );
+    for (final ch in channels) {
+      if (ch.title.trim().toLowerCase() == defaultTitle.toLowerCase()) {
+        return ch;
       }
     }
-    throw TelegramAuthException('Channel was created, but no channel handle returned.');
+    return createStorageChannel(
+      title: defaultTitle,
+      about: 'Private cloud storage managed by FerroGram.',
+    );
+  }
+
+  Future<StorageChannel> createStorageChannel({
+    required String title,
+    String about = 'Personal cloud storage powered by FerroGram.',
+  }) async {
+    final client = _requireReadyClient();
+    final td.Chat chat;
+    try {
+      chat = await client.api.createNewSupergroupChat(
+        title: title.trim(),
+        isChannel: true,
+        description: about,
+      );
+    } on td.TdException catch (e) {
+      throw TelegramAuthException(
+        'Failed to create storage channel: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
+    }
+    final type = chat.type;
+    if (type is! td.ChatTypeSupergroup) {
+      throw TelegramAuthException(
+        'Channel was created, but unexpected chat type returned.',
+      );
+    }
+    return StorageChannel(
+      id: type.supergroupId,
+      accessHash: 0,
+      title: chat.title,
+      isBroadcast: true,
+    );
   }
 
   Future<void> logOut() async {
     final client = _client;
     if (client != null) {
       try {
-        await client.auth.logOut().timeout(const Duration(seconds: 5));
-      } catch (_) {
-        // Proceed with local disconnect even if remote logout fails.
-      }
+        await client.api.logOut().timeout(const Duration(seconds: 6));
+      } catch (_) {}
     }
     await disconnect();
+    _fileCache.clear();
+    _fileInFlight.clear();
     _session = null;
   }
 
-  t.InputPeerChannel _peerFor(StorageChannel channel) => t.InputPeerChannel(
-        channelId: channel.id,
-        accessHash: channel.accessHash,
-      );
-
-  t.InputChannel _inputChannelFor(StorageChannel channel) => t.InputChannel(
-        channelId: channel.id,
-        accessHash: channel.accessHash,
-      );
-
-  int _randomId() {
-    // 63-bit positive integer safe on Dart 64-bit VM.
-    final high = _random.nextInt(0x7FFFFFFF);
-    final low = _random.nextInt(0xFFFFFFFF);
-    return (high << 32) | low;
+  Future<File> _createTempFile(String suffix) async {
+    final tempDir = await getTemporaryDirectory();
+    final stagingDir = Directory(p.join(tempDir.path, 'ferrogram_tdlib_staging'));
+    await stagingDir.create(recursive: true);
+    final safeSuffix = suffix.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final id = '${DateTime.now().microsecondsSinceEpoch}_${_tempFileCounter++}_${_random.nextInt(99999)}';
+    return File(p.join(stagingDir.path, '${id}_$safeSuffix'));
   }
 
-  /// Uploads raw bytes as a single Telegram document into [channel].
-  /// Automatically uses `saveBigFilePart` when payload exceeds 10 MB.
+  void _addFileListener(int fileId, void Function(td.File) cb) {
+    _fileListeners.putIfAbsent(fileId, () => []).add(cb);
+  }
+
+  void _removeFileListener(int fileId, void Function(td.File) cb) {
+    final list = _fileListeners[fileId];
+    if (list == null) return;
+    list.remove(cb);
+    if (list.isEmpty) _fileListeners.remove(fileId);
+  }
+
+  /// Uploads a local file path directly via TDLib's native C++ engine with
+  /// zero Dart heap buffering and automatic multi-connection parallelism.
+  Future<TelegramUploadedChunk> uploadFilePathToChannel({
+    required StorageChannel channel,
+    required String filePath,
+    required String fileName,
+    String caption = '',
+    bool pin = false,
+    String? thumbnailPath,
+    int thumbnailWidth = 0,
+    int thumbnailHeight = 0,
+    void Function(int sent, int total)? onProgress,
+    void Function(int seconds)? onFloodWait,
+    Future<void> Function()? checkpoint,
+  }) async {
+    final client = _requireReadyClient();
+    final chatId = _chatIdFor(channel);
+    final fileSize = await File(filePath).length();
+
+    await checkpoint?.call();
+
+    final td.InputThumbnail? inputThumb =
+        (thumbnailPath != null && thumbnailPath.isNotEmpty)
+            ? td.InputThumbnail(
+                thumbnail: td.InputFileLocal(path: thumbnailPath),
+                width: thumbnailWidth,
+                height: thumbnailHeight,
+              )
+            : null;
+
+    final td.Message pendingMsg;
+    try {
+      pendingMsg = await client.api.sendMessage(
+        chatId: chatId,
+        options: const td.MessageSendOptions(
+          disableNotification: true,
+          paidMessageStarCount: 0,
+          sendingId: 0,
+        ),
+        inputMessageContent: td.InputMessageDocument(
+          document: td.InputDocument(
+            document: td.InputFileLocal(path: filePath),
+            thumbnail: inputThumb,
+            disableContentTypeDetection: true,
+          ),
+          caption: caption.isEmpty ? null : td.FormattedText(text: caption),
+        ),
+      );
+    } on td.TdException catch (e) {
+      throw TelegramAuthException(
+        'Failed to start upload for $fileName: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
+    }
+
+    final oldMsgId = pendingMsg.id;
+    int? fileId;
+    final content = pendingMsg.content;
+    if (content is td.MessageDocument) {
+      fileId = content.document.document.id;
+    }
+
+    final sendCompleter = Completer<td.Message>();
+    _pendingSends[oldMsgId] = sendCompleter;
+
+    void onFileUpdate(td.File f) {
+      final total = f.size > 0 ? f.size : (f.expectedSize > 0 ? f.expectedSize : fileSize);
+      final uploaded = f.remote.uploadedSize;
+      onProgress?.call(min(uploaded, total), total);
+    }
+
+    if (fileId != null) {
+      _addFileListener(fileId, onFileUpdate);
+    }
+
+    // Check pause/cancel periodically while TDLib uploads natively in C++.
+    Timer? cancelPoller;
+    if (checkpoint != null) {
+      var polling = false;
+      cancelPoller = Timer.periodic(const Duration(milliseconds: 250), (_) async {
+        if (polling || sendCompleter.isCompleted) return;
+        polling = true;
+        try {
+          await checkpoint();
+        } catch (err, st) {
+          if (!sendCompleter.isCompleted) {
+            sendCompleter.completeError(err, st);
+          }
+          unawaited(
+            client.api
+                .deleteMessages(
+                  chatId: chatId,
+                  messageIds: [oldMsgId],
+                  revoke: true,
+                )
+                .catchError((Object _) => const td.Ok()),
+          );
+        } finally {
+          polling = false;
+        }
+      });
+    }
+
+    try {
+      final committed = await sendCompleter.future;
+      onProgress?.call(fileSize, fileSize);
+
+      if (pin) {
+        try {
+          await client.api.pinChatMessage(
+            chatId: chatId,
+            messageId: committed.id,
+            disableNotification: true,
+          );
+        } on td.TdException catch (e) {
+          throw TelegramAuthException(
+            'Uploaded file, but failed to pin message: ${e.message}',
+            code: e.code,
+            rawMessage: e.message,
+          );
+        }
+      }
+
+      return TelegramUploadedChunk(
+        messageId: _toServerMessageId(committed.id),
+        size: fileSize,
+      );
+    } finally {
+      cancelPoller?.cancel();
+      _pendingSends.remove(oldMsgId);
+      if (fileId != null) {
+        _removeFileListener(fileId, onFileUpdate);
+      }
+    }
+  }
+
+  /// Uploads raw bytes as a single Telegram document into [channel] by staging
+  /// to a temporary file and handing off to TDLib's native C++ uploader.
   Future<TelegramUploadedChunk> uploadBytesToChannel({
     required StorageChannel channel,
     required Uint8List data,
@@ -924,39 +879,35 @@ class TelegramService {
     void Function(int seconds)? onFloodWait,
     Future<void> Function()? checkpoint,
   }) async {
-    final totalBytes = data.length;
-    final isBig = totalBytes > bigFileThreshold;
-
-    // For non-big files (<= 10 MB), overlap MD5 hashing with part uploads.
-    final md5Future = isBig ? null : CryptoService.md5HexAsync(data);
-    md5Future?.ignore();
-
-    return _uploadPartStream(
-      channel: channel,
-      totalBytes: totalBytes,
-      isBig: isBig,
-      fileName: fileName,
-      mimeType: mimeType,
-      caption: caption,
-      pin: pin,
-      md5Future: md5Future,
-      readPart: (start, end) async => totalBytes == 0
-          ? Uint8List(0)
-          : Uint8List.sublistView(data, start, end),
-      onProgress: onProgress,
-      onFloodWait: onFloodWait,
-      checkpoint: checkpoint,
-    );
+    final staged = await _createTempFile(fileName);
+    try {
+      await staged.writeAsBytes(data, flush: true);
+      return await uploadFilePathToChannel(
+        channel: channel,
+        filePath: staged.path,
+        fileName: fileName,
+        caption: caption,
+        pin: pin,
+        onProgress: onProgress,
+        onFloodWait: onFloodWait,
+        checkpoint: checkpoint,
+      );
+    } finally {
+      try {
+        if (await staged.exists()) await staged.delete();
+      } catch (_) {}
+    }
   }
 
-  /// Streams byte range `[offset, offset + length)` directly from [raf] into
-  /// [channel] in 512 KB parts without loading the entire chunk into RAM.
+  /// Uploads a byte range `[offset, offset + length)` from [raf] (or directly
+  /// from [sourcePath] when uploading the entire file with zero copy!).
   Future<TelegramUploadedChunk> uploadFileSliceToChannel({
     required StorageChannel channel,
     required RandomAccessFile raf,
     required int offset,
     required int length,
     required String fileName,
+    String? sourcePath,
     String mimeType = 'application/octet-stream',
     String caption = '',
     bool pin = false,
@@ -964,258 +915,202 @@ class TelegramService {
     void Function(int seconds)? onFloodWait,
     Future<void> Function()? checkpoint,
   }) async {
-    if (length <= bigFileThreshold) {
+    if (sourcePath != null && offset == 0) {
+      final totalLen = await File(sourcePath).length();
+      if (totalLen == length) {
+        return uploadFilePathToChannel(
+          channel: channel,
+          filePath: sourcePath,
+          fileName: fileName,
+          caption: caption,
+          pin: pin,
+          onProgress: onProgress,
+          onFloodWait: onFloodWait,
+          checkpoint: checkpoint,
+        );
+      }
+    }
+
+    final staged = await _createTempFile(fileName);
+    final sink = staged.openWrite();
+    try {
       await raf.setPosition(offset);
-      final data = length == 0 ? Uint8List(0) : await raf.read(length);
-      return uploadBytesToChannel(
+      var remaining = length;
+      const copyChunk = 1024 * 1024;
+      while (remaining > 0) {
+        await checkpoint?.call();
+        final toRead = min(copyChunk, remaining);
+        final bytes = await raf.read(toRead);
+        if (bytes.length != toRead) {
+          throw TelegramAuthException(
+            'File changed or was truncated while uploading.',
+          );
+        }
+        sink.add(bytes);
+        remaining -= bytes.length;
+      }
+      await sink.flush();
+      await sink.close();
+
+      return await uploadFilePathToChannel(
         channel: channel,
-        data: data,
+        filePath: staged.path,
         fileName: fileName,
-        mimeType: mimeType,
         caption: caption,
         pin: pin,
         onProgress: onProgress,
         onFloodWait: onFloodWait,
         checkpoint: checkpoint,
       );
+    } catch (_) {
+      try {
+        await sink.close();
+      } catch (_) {}
+      rethrow;
+    } finally {
+      try {
+        if (await staged.exists()) await staged.delete();
+      } catch (_) {}
     }
-
-    // Serialize RandomAccessFile seek+read across pipelined workers.
-    Future<void> readLock = Future.value();
-    Future<Uint8List> readSlice(int start, int end) {
-      final completer = Completer<Uint8List>();
-      final next = readLock.then((_) async {
-        try {
-          final expected = end - start;
-          await raf.setPosition(offset + start);
-          final bytes = await raf.read(expected);
-          if (bytes.length != expected) {
-            throw TelegramAuthException(
-              'File changed or was truncated while uploading.',
-            );
-          }
-          completer.complete(bytes);
-        } catch (e, st) {
-          completer.completeError(e, st);
-        }
-      });
-      readLock = next.catchError((Object _) {});
-      return completer.future;
-    }
-
-    return _uploadPartStream(
-      channel: channel,
-      totalBytes: length,
-      isBig: true,
-      fileName: fileName,
-      mimeType: mimeType,
-      caption: caption,
-      pin: pin,
-      md5Future: null,
-      readPart: readSlice,
-      onProgress: onProgress,
-      onFloodWait: onFloodWait,
-      checkpoint: checkpoint,
-    );
   }
 
-  Future<TelegramUploadedChunk> _uploadPartStream({
+  Future<({int fileId, int size})> _resolveFileForMessage({
     required StorageChannel channel,
-    required int totalBytes,
-    required bool isBig,
-    required String fileName,
-    required String mimeType,
-    required String caption,
-    required bool pin,
-    required Future<String>? md5Future,
-    required Future<Uint8List> Function(int start, int end) readPart,
-    void Function(int sent, int total)? onProgress,
+    required int messageId,
+    bool forceRefresh = false,
+  }) {
+    final key = '${channel.id}:${_toServerMessageId(messageId)}';
+    if (!forceRefresh) {
+      final cached = _fileCache[key];
+      if (cached != null) return Future.value(cached);
+      final existing = _fileInFlight[key];
+      if (existing != null) return existing;
+    }
+
+    late final Future<({int fileId, int size})> future;
+    future = () async {
+      final client = _requireReadyClient();
+      final td.Message msg;
+      try {
+        msg = await client.api.getMessage(
+          chatId: _chatIdFor(channel),
+          messageId: _toTdMessageId(messageId),
+        );
+      } on td.TdException catch (e) {
+        throw TelegramAuthException(
+          'Failed to fetch file metadata: ${e.message}',
+          code: e.code,
+          rawMessage: e.message,
+        );
+      }
+      final content = msg.content;
+      if (content is! td.MessageDocument) {
+        throw TelegramAuthException(
+          'Message #$messageId does not contain a downloadable document.',
+        );
+      }
+      final file = content.document.document;
+      final size = file.size > 0 ? file.size : file.expectedSize;
+      final resolved = (fileId: file.id, size: size);
+      if (_fileCache.length >= 256) {
+        _fileCache.remove(_fileCache.keys.first);
+      }
+      _fileCache[key] = resolved;
+      return resolved;
+    }();
+
+    if (!forceRefresh) {
+      _fileInFlight[key] = future;
+      future.whenComplete(() {
+        if (identical(_fileInFlight[key], future)) {
+          _fileInFlight.remove(key);
+        }
+      });
+    }
+    return future;
+  }
+
+  /// Downloads the document attached to [messageId] in [channel] natively via
+  /// TDLib and returns the local path on disk (zero Dart heap copy).
+  Future<String> downloadMessageDocumentToLocalPath({
+    required StorageChannel channel,
+    required int messageId,
+    void Function(int received, int total)? onProgress,
     void Function(int seconds)? onFloodWait,
     Future<void> Function()? checkpoint,
   }) async {
-    final fileId = _randomId();
-    final rawTotalParts = totalBytes == 0 ? 1 : (totalBytes / partSize).ceil();
-    if (rawTotalParts > 4000) {
-      throw TelegramAuthException(
-        'Chunk exceeds Telegram limit (4000 parts / ~2 GB per document).',
-      );
-    }
-    final totalParts = rawTotalParts;
+    final client = _requireReadyClient();
+    final info = await _resolveFileForMessage(
+      channel: channel,
+      messageId: messageId,
+    );
+    final fileId = info.fileId;
+    final expectedSize = info.size;
 
-    var sentBytes = 0;
-    var nextPart = 0;
-    Object? firstError;
-    StackTrace? firstStackTrace;
+    final completer = Completer<String>();
 
-    final workerCount = min(uploadPartConcurrency, totalParts);
-    Future<void> runUploadWorker() async {
-      while (firstError == null) {
-        final part = nextPart++;
-        if (part >= totalParts) return;
-
-        try {
-          await checkpoint?.call();
-          if (firstError != null) return;
-
-          await _acquireUploadPartSlot();
-          try {
-            if (firstError != null) return;
-
-            final start = part * partSize;
-            final end = min(start + partSize, totalBytes);
-            final chunk = await readPart(start, end);
-            if (firstError != null) return;
-
-            final res = await _callWithRetry(
-              (c) => isBig
-                  ? c.upload.saveBigFilePart(
-                      fileId: fileId,
-                      filePart: part,
-                      fileTotalParts: totalParts,
-                      bytes: chunk,
-                    )
-                  : c.upload.saveFilePart(
-                      fileId: fileId,
-                      filePart: part,
-                      bytes: chunk,
-                    ),
-              onFloodWait: onFloodWait,
-            );
-
-            if (res.error != null) {
-              throw TelegramAuthException(
-                'Upload failed on part ${part + 1}/$totalParts: ${res.error!.errorMessage}',
-                code: res.error!.errorCode,
-                rawMessage: res.error!.errorMessage,
-              );
-            }
-            if (res.result?.value != true) {
-              throw TelegramAuthException(
-                'Telegram rejected upload part ${part + 1}/$totalParts.',
-              );
-            }
-
-            sentBytes += chunk.length;
-            if (firstError == null) {
-              onProgress?.call(sentBytes, totalBytes);
-            }
-          } finally {
-            _releaseUploadPartSlot();
-          }
-        } catch (error, stackTrace) {
-          if (firstError == null) {
-            firstError = error;
-            firstStackTrace = stackTrace;
-          }
-          return;
+    void onFileUpdate(td.File f) {
+      final total = f.size > 0 ? f.size : (f.expectedSize > 0 ? f.expectedSize : expectedSize);
+      onProgress?.call(min(f.local.downloadedSize, total), total);
+      if (f.local.isDownloadingCompleted && f.local.path.isNotEmpty) {
+        if (!completer.isCompleted) {
+          completer.complete(f.local.path);
         }
       }
     }
 
-    await Future.wait(
-      List.generate(workerCount, (_) => runUploadWorker(), growable: false),
-    );
-    if (firstError != null) {
-      Error.throwWithStackTrace(firstError!, firstStackTrace!);
-    }
+    _addFileListener(fileId, onFileUpdate);
 
-    await checkpoint?.call();
-
-    final t.InputFileBase inputFile = isBig
-        ? t.InputFileBig(id: fileId, parts: totalParts, name: fileName)
-        : t.InputFile(
-            id: fileId,
-            parts: totalParts,
-            name: fileName,
-            md5Checksum: await md5Future!,
+    Timer? cancelPoller;
+    if (checkpoint != null) {
+      var polling = false;
+      cancelPoller = Timer.periodic(const Duration(milliseconds: 250), (_) async {
+        if (polling || completer.isCompleted) return;
+        polling = true;
+        try {
+          await checkpoint();
+        } catch (err, st) {
+          if (!completer.isCompleted) {
+            completer.completeError(err, st);
+          }
+          unawaited(
+            client.api
+                .cancelDownloadFile(fileId: fileId)
+                .catchError((Object _) => const td.Ok()),
           );
-
-    final mediaRes = await _callWithRetry(
-      (c) => c.messages.sendMedia(
-        silent: true,
-        background: false,
-        clearDraft: false,
-        noforwards: false,
-        updateStickersetsOrder: false,
-        invertMedia: false,
-        allowPaidFloodskip: false,
-        peer: _peerFor(channel),
-        media: t.InputMediaUploadedDocument(
-          nosoundVideo: false,
-          forceFile: true,
-          spoiler: false,
-          file: inputFile,
-          mimeType: mimeType,
-          attributes: [t.DocumentAttributeFilename(fileName: fileName)],
-        ),
-        message: caption,
-        randomId: _randomId(),
-      ),
-      onFloodWait: onFloodWait,
-    );
-
-    if (mediaRes.error != null) {
-      throw TelegramAuthException(
-        'Failed to commit uploaded file: ${mediaRes.error!.errorMessage}',
-        code: mediaRes.error!.errorCode,
-        rawMessage: mediaRes.error!.errorMessage,
-      );
+        } finally {
+          polling = false;
+        }
+      });
     }
 
-    final messageId = _extractMessageId(mediaRes.result);
-    if (messageId == null) {
-      throw TelegramAuthException(
-        'File uploaded, but Telegram did not return a message ID.',
+    try {
+      await checkpoint?.call();
+      final initial = await client.api.downloadFile(
+        fileId: fileId,
+        priority: 32,
+        offset: 0,
+        limit: 0,
+        synchronous: false,
       );
-    }
-
-    if (pin) {
-      final pinRes = await _callWithRetry(
-        (c) => c.messages.updatePinnedMessage(
-          silent: true,
-          unpin: false,
-          pmOneside: false,
-          peer: _peerFor(channel),
-          id: messageId,
-        ),
-        onFloodWait: onFloodWait,
-      );
-      if (pinRes.error != null) {
-        throw TelegramAuthException(
-          'Uploaded file, but failed to pin message: ${pinRes.error!.errorMessage}',
-          code: pinRes.error!.errorCode,
-          rawMessage: pinRes.error!.errorMessage,
-        );
+      if (initial.local.isDownloadingCompleted && initial.local.path.isNotEmpty) {
+        onProgress?.call(expectedSize, expectedSize);
+        return initial.local.path;
       }
+      return await completer.future;
+    } on td.TdException catch (e) {
+      throw TelegramAuthException(
+        'Download failed: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
+    } finally {
+      cancelPoller?.cancel();
+      _removeFileListener(fileId, onFileUpdate);
     }
-
-    return TelegramUploadedChunk(messageId: messageId, size: totalBytes);
   }
 
-  int? _extractMessageId(t.UpdatesBase? updates) {
-    if (updates == null) return null;
-    if (updates is t.UpdateShortSentMessage) {
-      return updates.id;
-    }
-    List<t.UpdateBase> list = const [];
-    if (updates is t.Updates) {
-      list = updates.updates;
-    } else if (updates is t.UpdatesCombined) {
-      list = updates.updates;
-    }
-    for (final u in list) {
-      if (u is t.UpdateMessageID) return u.id;
-      if (u is t.UpdateNewChannelMessage && u.message is t.Message) {
-        return (u.message as t.Message).id;
-      }
-      if (u is t.UpdateNewMessage && u.message is t.Message) {
-        return (u.message as t.Message).id;
-      }
-    }
-    return null;
-  }
-
-  /// Downloads the document attached to [messageId] in [channel].
+  /// Downloads the document attached to [messageId] in [channel] and returns bytes.
   Future<Uint8List> downloadMessageDocument({
     required StorageChannel channel,
     required int messageId,
@@ -1223,460 +1118,92 @@ class TelegramService {
     void Function(int seconds)? onFloodWait,
     Future<void> Function()? checkpoint,
   }) async {
-    final msgRes = await _callWithRetry(
-      (c) => c.channels.getMessages(
-        channel: _inputChannelFor(channel),
-        id: [t.InputMessageID(id: messageId)],
-      ),
+    final localPath = await downloadMessageDocumentToLocalPath(
+      channel: channel,
+      messageId: messageId,
+      onProgress: onProgress,
       onFloodWait: onFloodWait,
+      checkpoint: checkpoint,
     );
-    if (msgRes.error != null) {
-      throw TelegramAuthException(
-        'Failed to fetch file metadata: ${msgRes.error!.errorMessage}',
-        code: msgRes.error!.errorCode,
-        rawMessage: msgRes.error!.errorMessage,
-      );
-    }
-
-    t.Document? doc;
-    final payload = msgRes.result;
-    List<t.MessageBase> messages = const [];
-    if (payload is t.MessagesChannelMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessagesSlice) {
-      messages = payload.messages;
-    }
-
-    for (final m in messages) {
-      if (m is t.Message &&
-          m.id == messageId &&
-          m.media is t.MessageMediaDocument) {
-        final media = m.media as t.MessageMediaDocument;
-        if (media.document is t.Document) {
-          doc = media.document as t.Document;
-          break;
-        }
-      }
-    }
-
-    if (doc == null) {
-      throw TelegramAuthException(
-        'Message #$messageId does not contain a downloadable document.',
-      );
-    }
-
-    final location = t.InputDocumentFileLocation(
-      id: doc.id,
-      accessHash: doc.accessHash,
-      fileReference: doc.fileReference,
-      thumbSize: '',
-    );
-
-    final total = doc.size;
-    if (total <= 0) return Uint8List(0);
-
-    final totalParts = (total / downloadPartSize).ceil();
-    final parts = List<Uint8List?>.filled(totalParts, null);
-    var receivedBytes = 0;
-    var nextPart = 0;
-    Object? firstError;
-    StackTrace? firstStackTrace;
-
-    final workerCount = min(downloadPartConcurrency, totalParts);
-    Future<void> runDownloadWorker() async {
-      while (firstError == null) {
-        final part = nextPart++;
-        if (part >= totalParts) return;
-
-        final start = part * downloadPartSize;
-        final partEnd = min(start + downloadPartSize, total);
-        final expectedLen = partEnd - start;
-
-        try {
-          await checkpoint?.call();
-          if (firstError != null) return;
-
-          await _acquireDownloadPartSlot();
-          try {
-            if (firstError != null) return;
-
-            var activeLocation = location;
-            final firstLimit =
-                expectedLen <= partSize ? partSize : downloadPartSize;
-            var firstRes = await _callWithRetry(
-              (c) => c.upload.getFile(
-                precise: true,
-                cdnSupported: false,
-                location: activeLocation,
-                offset: start,
-                limit: firstLimit,
-              ),
-              onFloodWait: onFloodWait,
-            );
-
-            if (firstRes.error != null &&
-                firstRes.error!.errorMessage.contains('FILE_REFERENCE')) {
-              final refreshed = await _resolveDocument(
-                channel: channel,
-                messageId: messageId,
-                forceRefresh: true,
-              );
-              activeLocation = t.InputDocumentFileLocation(
-                id: refreshed.id,
-                accessHash: refreshed.accessHash,
-                fileReference: refreshed.fileReference,
-                thumbSize: '',
-              );
-              firstRes = await _callWithRetry(
-                (c) => c.upload.getFile(
-                  precise: true,
-                  cdnSupported: false,
-                  location: activeLocation,
-                  offset: start,
-                  limit: firstLimit,
-                ),
-                onFloodWait: onFloodWait,
-              );
-            }
-
-            if (firstRes.error != null) {
-              final err = firstRes.error!;
-              throw TelegramAuthException(
-                'Download failed at byte $start: ${err.errorMessage}',
-                code: err.errorCode,
-                rawMessage: err.errorMessage,
-              );
-            }
-
-            final firstFile = firstRes.result;
-            if (firstFile is! t.UploadFile) {
-              throw TelegramAuthException(
-                'Unexpected download response type: ${firstFile.runtimeType}',
-              );
-            }
-
-            final firstBytes = firstFile.bytes;
-            receivedBytes += firstBytes.length;
-            if (firstError == null && firstBytes.isNotEmpty) {
-              onProgress?.call(min(receivedBytes, total), total);
-            }
-
-            if (firstBytes.length >= expectedLen || firstBytes.isEmpty) {
-              parts[part] = firstBytes;
-            } else {
-              // Handle rare short responses by reading the remainder of this
-              // 1 MB slot with 4096-byte-aligned offsets inside the 1 MB window.
-              final partBuilder = BytesBuilder(copy: false)..add(firstBytes);
-              var partOffset = start + firstBytes.length;
-              while (partOffset < partEnd) {
-                await checkpoint?.call();
-                if (firstError != null) return;
-
-                final alignedOffset = (partOffset ~/ 4096) * 4096;
-                final skip = partOffset - alignedOffset;
-                final windowRemain = downloadPartSize - (alignedOffset % downloadPartSize);
-                final safeLimit = min(partSize, (windowRemain ~/ 4096) * 4096);
-                final requestLimit = safeLimit < 4096 ? 4096 : safeLimit;
-
-                final res = await _callWithRetry(
-                  (c) => c.upload.getFile(
-                    precise: true,
-                    cdnSupported: false,
-                    location: activeLocation,
-                    offset: alignedOffset,
-                    limit: requestLimit,
-                  ),
-                  onFloodWait: onFloodWait,
-                );
-
-                if (res.error != null) {
-                  final err = res.error!;
-                  throw TelegramAuthException(
-                    'Download failed at byte $alignedOffset: ${err.errorMessage}',
-                    code: err.errorCode,
-                    rawMessage: err.errorMessage,
-                  );
-                }
-
-                final file = res.result;
-                if (file is! t.UploadFile) {
-                  throw TelegramAuthException(
-                    'Unexpected download response type: ${file.runtimeType}',
-                  );
-                }
-                if (file.bytes.length <= skip) break;
-                final usableEnd = min(file.bytes.length, skip + (partEnd - partOffset));
-                final slice = skip == 0 && usableEnd == file.bytes.length
-                    ? file.bytes
-                    : Uint8List.sublistView(file.bytes, skip, usableEnd);
-                if (slice.isEmpty) break;
-
-                partBuilder.add(slice);
-                partOffset += slice.length;
-                receivedBytes += slice.length;
-                if (firstError == null) {
-                  onProgress?.call(min(receivedBytes, total), total);
-                }
-              }
-              parts[part] = partBuilder.toBytes();
-            }
-          } finally {
-            _releaseDownloadPartSlot();
-          }
-        } catch (error, stackTrace) {
-          if (firstError == null) {
-            firstError = error;
-            firstStackTrace = stackTrace;
-          }
-          return;
-        }
-      }
-    }
-
-    await Future.wait(
-      List.generate(workerCount, (_) => runDownloadWorker(), growable: false),
-    );
-    if (firstError != null) {
-      Error.throwWithStackTrace(firstError!, firstStackTrace!);
-    }
-
-    final builder = BytesBuilder(copy: false);
-    for (var i = 0; i < totalParts; i++) {
-      final chunk = parts[i];
-      if (chunk != null && chunk.isNotEmpty) {
-        builder.add(chunk);
-      }
-    }
-    return builder.toBytes();
+    return File(localPath).readAsBytes();
   }
 
-  /// Fetches Telegram's server-generated thumbnail for a document (if any),
-  /// avoiding downloading the full video or large image file.
-  Future<Uint8List?> downloadDocumentThumbnail({
-    required StorageChannel channel,
-    required int messageId,
-  }) async {
-    final msgRes = await _callWithRetry(
-      (c) => c.channels.getMessages(
-        channel: _inputChannelFor(channel),
-        id: [t.InputMessageID(id: messageId)],
-      ),
-    );
-    if (msgRes.error != null) return null;
-
-    t.Document? doc;
-    final payload = msgRes.result;
-    List<t.MessageBase> messages = const [];
-    if (payload is t.MessagesChannelMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessagesSlice) {
-      messages = payload.messages;
-    }
-
-    for (final m in messages) {
-      if (m is t.Message &&
-          m.id == messageId &&
-          m.media is t.MessageMediaDocument) {
-        final media = m.media as t.MessageMediaDocument;
-        if (media.document is t.Document) {
-          doc = media.document as t.Document;
-          break;
-        }
-      }
-    }
-
-    final thumbs = doc?.thumbs;
-    if (doc == null || thumbs == null || thumbs.isEmpty) return null;
-
-    String? bestType;
-    int bestWidth = 0;
-    for (final thumb in thumbs) {
-      if (thumb is t.PhotoSize) {
-        if (bestType == null || (thumb.w >= 120 && (bestWidth < 120 || thumb.w < bestWidth))) {
-          bestType = thumb.type;
-          bestWidth = thumb.w;
-        }
-      } else if (thumb is t.PhotoSizeProgressive) {
-        if (bestType == null || (thumb.w >= 120 && (bestWidth < 120 || thumb.w < bestWidth))) {
-          bestType = thumb.type;
-          bestWidth = thumb.w;
-        }
-      }
-    }
-    if (bestType == null) return null;
-
-    final location = t.InputDocumentFileLocation(
-      id: doc.id,
-      accessHash: doc.accessHash,
-      fileReference: doc.fileReference,
-      thumbSize: bestType,
-    );
-
-    final res = await _callWithRetry(
-      (c) => c.upload.getFile(
-        precise: true,
-        cdnSupported: false,
-        location: location,
-        offset: 0,
-        limit: partSize,
-      ),
-    );
-    if (res.error != null || res.result is! t.UploadFile) return null;
-    final bytes = (res.result as t.UploadFile).bytes;
-    return bytes.isEmpty ? null : bytes;
-  }
-
-  final Map<String, t.Document> _documentCache = {};
-  final Map<String, Future<t.Document>> _documentInFlight = {};
-
-  /// Fetches and caches the [t.Document] handle for [messageId] in [channel].
-  /// Deduplicates concurrent lookups for the same message so parallel block
-  /// requests share a single `channels.getMessages` round-trip.
-  Future<t.Document> _resolveDocument({
-    required StorageChannel channel,
-    required int messageId,
-    bool forceRefresh = false,
-  }) {
-    final key = '${channel.id}:$messageId';
-    if (!forceRefresh) {
-      final cached = _documentCache[key];
-      if (cached != null) return Future.value(cached);
-      final existing = _documentInFlight[key];
-      if (existing != null) return existing;
-    }
-
-    late final Future<t.Document> future;
-    future = _fetchDocument(channel: channel, messageId: messageId, key: key);
-    if (!forceRefresh) {
-      _documentInFlight[key] = future;
-      future.whenComplete(() {
-        if (identical(_documentInFlight[key], future)) {
-          _documentInFlight.remove(key);
-        }
-      });
-    }
-    return future;
-  }
-
-  Future<t.Document> _fetchDocument({
-    required StorageChannel channel,
-    required int messageId,
-    required String key,
-  }) async {
-    final msgRes = await _callWithRetry(
-      (c) => c.channels.getMessages(
-        channel: _inputChannelFor(channel),
-        id: [t.InputMessageID(id: messageId)],
-      ),
-    );
-    if (msgRes.error != null) {
-      throw TelegramAuthException(
-        'Failed to fetch file metadata: ${msgRes.error!.errorMessage}',
-        code: msgRes.error!.errorCode,
-        rawMessage: msgRes.error!.errorMessage,
-      );
-    }
-
-    t.Document? doc;
-    final payload = msgRes.result;
-    List<t.MessageBase> messages = const [];
-    if (payload is t.MessagesChannelMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessages) {
-      messages = payload.messages;
-    } else if (payload is t.MessagesMessagesSlice) {
-      messages = payload.messages;
-    }
-
-    for (final m in messages) {
-      if (m is t.Message &&
-          m.id == messageId &&
-          m.media is t.MessageMediaDocument) {
-        final media = m.media as t.MessageMediaDocument;
-        if (media.document is t.Document) {
-          doc = media.document as t.Document;
-          break;
-        }
-      }
-    }
-
-    if (doc == null) {
-      throw TelegramAuthException(
-        'Message #$messageId does not contain a downloadable document.',
-      );
-    }
-    if (_documentCache.length >= 256) {
-      _documentCache.remove(_documentCache.keys.first);
-    }
-    _documentCache[key] = doc;
-    return doc;
-  }
-
-  /// Downloads a single 512 KB-aligned block [blockIndex] from [messageId].
-  /// Used by the local HTTP Range-streaming server for instant video playback
-  /// and seeking without downloading multi-GB files upfront.
+  /// Downloads a single 512 KB-aligned block [blockIndex] from [messageId] via
+  /// TDLib's native partial file downloader (for instant video streaming/seeking).
   Future<Uint8List> downloadDocumentBlock({
     required StorageChannel channel,
     required int messageId,
     required int blockIndex,
   }) async {
     if (blockIndex < 0) return Uint8List(0);
+    final client = _requireReadyClient();
+    final info = await _resolveFileForMessage(
+      channel: channel,
+      messageId: messageId,
+    );
     final offset = blockIndex * partSize;
-    for (var attempt = 0; attempt < 2; attempt++) {
-      if (attempt > 0) {
-        _documentCache.remove('${channel.id}:$messageId');
-      }
-      final doc = await _resolveDocument(
-        channel: channel,
-        messageId: messageId,
-        forceRefresh: attempt > 0,
+    if (info.size > 0 && offset >= info.size) return Uint8List(0);
+
+    try {
+      final downloaded = await client.api.downloadFile(
+        fileId: info.fileId,
+        priority: 32,
+        offset: offset,
+        limit: partSize,
+        synchronous: true,
       );
-      if (offset >= doc.size) return Uint8List(0);
+      if (downloaded.local.path.isEmpty) return Uint8List(0);
 
-      final location = t.InputDocumentFileLocation(
-        id: doc.id,
-        accessHash: doc.accessHash,
-        fileReference: doc.fileReference,
-        thumbSize: '',
-      );
-
-      final res = await _callWithRetry(
-        (c) => c.upload.getFile(
-          precise: true,
-          cdnSupported: false,
-          location: location,
-          offset: offset,
-          limit: partSize,
-        ),
-        maxRetries: 2,
-        timeout: const Duration(seconds: 15),
-      );
-
-      final err = res.error;
-      if (err != null) {
-        if (attempt == 0 && err.errorMessage.contains('FILE_REFERENCE')) {
-          continue;
-        }
-        throw TelegramAuthException(
-          'Stream read failed at byte $offset: ${err.errorMessage}',
-          code: err.errorCode,
-          rawMessage: err.errorMessage,
-        );
+      final file = File(downloaded.local.path);
+      final raf = await file.open(mode: FileMode.read);
+      try {
+        final actualLen = await raf.length();
+        if (offset >= actualLen) return Uint8List(0);
+        final available = min(partSize, actualLen - offset);
+        await raf.setPosition(offset);
+        return await raf.read(available);
+      } finally {
+        await raf.close();
       }
-
-      final file = res.result;
-      if (file is! t.UploadFile) {
-        throw TelegramAuthException(
-          'Unexpected stream response type: ${file.runtimeType}',
-        );
-      }
-      return file.bytes;
+    } on td.TdException catch (e) {
+      _fileCache.remove('${channel.id}:${_toServerMessageId(messageId)}');
+      throw TelegramAuthException(
+        'Stream read failed at byte $offset: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
+      );
     }
-    throw TelegramAuthException('Could not read block $blockIndex.');
+  }
+
+  /// Fetches Telegram's server-generated thumbnail for a document (if any).
+  Future<Uint8List?> downloadDocumentThumbnail({
+    required StorageChannel channel,
+    required int messageId,
+  }) async {
+    final client = _requireReadyClient();
+    try {
+      final msg = await client.api.getMessage(
+        chatId: _chatIdFor(channel),
+        messageId: _toTdMessageId(messageId),
+      );
+      final content = msg.content;
+      if (content is! td.MessageDocument) return null;
+      final thumb = content.document.thumbnail;
+      if (thumb == null) return null;
+
+      final downloaded = await client.api.downloadFile(
+        fileId: thumb.file.id,
+        priority: 16,
+        offset: 0,
+        limit: 0,
+        synchronous: true,
+      );
+      if (downloaded.local.path.isEmpty) return null;
+      final bytes = await File(downloaded.local.path).readAsBytes();
+      return bytes.isEmpty ? null : bytes;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> deleteChannelMessages({
@@ -1684,28 +1211,29 @@ class TelegramService {
     required List<int> messageIds,
   }) async {
     if (messageIds.isEmpty) return;
+    final client = _requireReadyClient();
+    final chatId = _chatIdFor(channel);
 
-    // Telegram limits channels.deleteMessages to 100 IDs per request.
     const batchSize = 100;
     final uniqueIds = messageIds.toSet().toList();
     for (var i = 0; i < uniqueIds.length; i += batchSize) {
       final end = min(i + batchSize, uniqueIds.length);
       final batch = uniqueIds.sublist(i, end);
-      final res = await _callWithRetry(
-        (c) => c.channels.deleteMessages(
-          channel: _inputChannelFor(channel),
-          id: batch,
-        ),
-      );
-      if (res.error != null) {
+      try {
+        await client.api.deleteMessages(
+          chatId: chatId,
+          messageIds: batch.map(_toTdMessageId).toList(),
+          revoke: true,
+        );
+      } on td.TdException catch (e) {
         throw TelegramAuthException(
-          'Failed to delete Telegram messages: ${res.error!.errorMessage}',
-          code: res.error!.errorCode,
-          rawMessage: res.error!.errorMessage,
+          'Failed to delete Telegram messages: ${e.message}',
+          code: e.code,
+          rawMessage: e.message,
         );
       }
       for (final id in batch) {
-        _documentCache.remove('${channel.id}:$id');
+        _fileCache.remove('${channel.id}:${_toServerMessageId(id)}');
       }
     }
   }
@@ -1748,60 +1276,42 @@ class TelegramService {
           channel: channel,
           messageIds: [previousIndexMessageId],
         );
-      } catch (_) {
-        // Non-fatal: new pinned index is already safely committed.
-      }
+      } catch (_) {}
     }
 
     return uploaded.messageId;
   }
 
-  /// Finds the message ID of the latest pinned FerroGram index snapshot
-  /// without downloading the snapshot file itself.
+  /// Finds the message ID of the latest pinned FerroGram index snapshot.
   Future<int?> findLatestIndexMessageId({
     required StorageChannel channel,
   }) async {
-    final res = await _callWithRetry(
-      (c) => c.messages.search(
-        peer: _peerFor(channel),
-        q: '',
-        filter: const t.InputMessagesFilterPinned(),
-        minDate: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-        maxDate: DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
-        offsetId: 0,
-        addOffset: 0,
+    final client = _requireReadyClient();
+    final td.FoundChatMessages res;
+    try {
+      res = await client.api.searchChatMessages(
+        chatId: _chatIdFor(channel),
+        query: '',
+        offset: 0,
         limit: 50,
-        maxId: 0,
-        minId: 0,
-        hash: 0,
-      ),
-    );
-
-    if (res.error != null) {
+        filter: const td.SearchMessagesFilterPinned(),
+      );
+    } on td.TdException catch (e) {
       throw TelegramAuthException(
-        'Failed to search pinned index: ${res.error!.errorMessage}',
-        code: res.error!.errorCode,
-        rawMessage: res.error!.errorMessage,
+        'Failed to search pinned index: ${e.message}',
+        code: e.code,
+        rawMessage: e.message,
       );
     }
 
-    List<t.MessageBase> messages = const [];
-    final data = res.result;
-    if (data is t.MessagesChannelMessages) {
-      messages = data.messages;
-    } else if (data is t.MessagesMessages) {
-      messages = data.messages;
-    } else if (data is t.MessagesMessagesSlice) {
-      messages = data.messages;
-    }
-
     int? latestId;
-    for (final m in messages) {
-      if (m is t.Message &&
-          m.message.startsWith(indexMagicCaption) &&
-          m.media is t.MessageMediaDocument) {
-        if (latestId == null || m.id > latestId) {
-          latestId = m.id;
+    for (final m in res.messages) {
+      final content = m.content;
+      if (content is td.MessageDocument &&
+          content.caption.text.startsWith(indexMagicCaption)) {
+        final serverId = _toServerMessageId(m.id);
+        if (latestId == null || serverId > latestId) {
+          latestId = serverId;
         }
       }
     }
@@ -1809,8 +1319,6 @@ class TelegramService {
   }
 
   /// Finds and downloads the latest pinned FerroGram index snapshot from [channel].
-  /// If [knownMessageId] vanished concurrently (replaced by another device),
-  /// re-queries the latest pinned snapshot ID once and retries.
   Future<({List<DriveItem> items, int messageId})?> pullLatestIndexSnapshot({
     required StorageChannel channel,
     String? passphrase,
@@ -1829,6 +1337,7 @@ class TelegramService {
     } on TelegramAuthException catch (e) {
       final vanished = knownMessageId != null &&
           (e.message.contains('does not contain a downloadable document') ||
+              e.code == 404 ||
               (e.rawMessage?.contains('MESSAGE_ID_INVALID') ?? false));
       if (!vanished) rethrow;
       final freshId = await findLatestIndexMessageId(channel: channel);

@@ -14,6 +14,20 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _passphraseCtrl = TextEditingController();
   bool _obscure = true;
+  int? _cacheBytes;
+  bool _clearingCache = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshCacheSize();
+  }
+
+  Future<void> _refreshCacheSize() async {
+    final bytes = await context.read<DriveController>().getLocalCacheSizeBytes();
+    if (!mounted) return;
+    setState(() => _cacheBytes = bytes);
+  }
 
   @override
   void dispose() {
@@ -42,7 +56,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final encryptionCard =
                     _buildEncryptionSection(controller, theme);
                 final syncCard = _buildSyncSection(controller, theme);
-                final transfersCard = _buildTransfersSection(controller, theme);
+                final cacheCard = _buildCacheSection(controller, theme);
                 final appearanceCard =
                     _buildAppearanceSection(controller, theme);
                 final logoutButton = _buildLogoutButton(controller);
@@ -73,7 +87,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           const SizedBox(height: 24),
                                           syncCard,
                                           const SizedBox(height: 24),
-                                          transfersCard,
+                                          cacheCard,
                                           const SizedBox(height: 24),
                                           appearanceCard,
                                         ],
@@ -104,7 +118,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 const SizedBox(height: 22),
                                 syncCard,
                                 const SizedBox(height: 22),
-                                transfersCard,
+                                cacheCard,
                                 const SizedBox(height: 22),
                                 appearanceCard,
                                 const SizedBox(height: 26),
@@ -313,54 +327,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildTransfersSection(DriveController controller, ThemeData theme) {
+  Widget _buildCacheSection(DriveController controller, ThemeData theme) {
+    final sizeLabel = _cacheBytes == null
+        ? 'Calculating…'
+        : '${FormatUtils.formatBytes(_cacheBytes!)} used locally';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _sectionLabel(theme, 'PARALLEL TRANSFERS'),
+        _sectionLabel(theme, 'STORAGE & CACHE'),
         Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  'Concurrent uploads & downloads',
-                  style: theme.textTheme.bodyLarge?.copyWith(
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Higher values speed up large batches (like 200+ files). Lower it if Telegram rate-limits your account.',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                SegmentedButton<int>(
-                  showSelectedIcon: false,
-                  segments: const [
-                    ButtonSegment<int>(value: 1, label: Text('1')),
-                    ButtonSegment<int>(value: 2, label: Text('2')),
-                    ButtonSegment<int>(value: 3, label: Text('3')),
-                    ButtonSegment<int>(value: 4, label: Text('4')),
-                    ButtonSegment<int>(value: 6, label: Text('6')),
-                  ],
-                  selected: {
-                    const [1, 2, 3, 4, 6]
-                            .contains(controller.maxConcurrentTransfers)
-                        ? controller.maxConcurrentTransfers
-                        : 4,
-                  },
-                  onSelectionChanged: (selection) {
-                    if (selection.isNotEmpty) {
-                      controller.setMaxConcurrentTransfers(selection.first);
-                    }
-                  },
-                ),
-              ],
+          child: ListTile(
+            leading: const Icon(Icons.cleaning_services_outlined),
+            title: const Text('Clear local cache'),
+            subtitle: Text(
+              '$sizeLabel. Clears downloaded previews and thumbnails without affecting files in Telegram.',
             ),
+            trailing: _clearingCache
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : TextButton(
+                    onPressed: () async {
+                      setState(() => _clearingCache = true);
+                      await controller.clearLocalCache();
+                      if (!mounted) return;
+                      await _refreshCacheSize();
+                      if (!mounted) return;
+                      setState(() => _clearingCache = false);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Local cache cleared.'),
+                        ),
+                      );
+                    },
+                    child: const Text('Clear'),
+                  ),
           ),
         ),
       ],

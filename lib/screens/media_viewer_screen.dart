@@ -273,8 +273,6 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           _loading = false;
         });
       } else if (_isPdf) {
-        await controller.waitForIdlePdfRender();
-        if (!mounted || token != _loadToken) return;
         setState(() => _loading = false);
       } else if (_isVideo && _supportsInlineVideo) {
         await _disposingVideo;

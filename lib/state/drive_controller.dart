@@ -3,13 +3,11 @@ import 'dart:collection';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:pdfrx/pdfrx.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/drive_item.dart';
@@ -23,6 +21,7 @@ import '../services/format_utils.dart';
 import '../services/media_stream_server.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
+import '../services/thumbnail_service.dart';
 
 enum AuthStep { credentials, phone, code, password, channelSelect, ready }
 
@@ -113,8 +112,6 @@ class DriveController extends ChangeNotifier {
   bool _disposed = false;
   int _sessionGeneration = 0;
   int _reloadGeneration = 0;
-  Future<void>? _pdfrxInitFuture;
-  Future<void> _pdfRenderQueue = Future.value();
   int _viewerActiveCount = 0;
   final Map<String, Future<File>> _cacheInFlight = {};
   int _maxConcurrentTransfers = 4;
@@ -165,22 +162,20 @@ class DriveController extends ChangeNotifier {
     return completer.future;
   }
 
-  // Thumbnail cache (in-memory lookup + disk cache + serialized PDFium renders).
+  // Thumbnail cache (in-memory lookup + disk cache for images and video thumbs).
   final Map<String, File?> _thumbnailCache = {};
   final Set<String> _thumbnailChecked = {};
   final List<DriveItem> _thumbnailQueue = [];
   int _activeThumbFetches = 0;
-  // On Android, limit thumbnail downloads to 1 at a time to prevent OOM when
-  // opening folders with dozens of large PDFs (e.g., 41+ books).
   static final int _maxConcurrentThumbs = Platform.isAndroid ? 1 : 2;
   static final int _maxAutoImageThumbBytes =
       (Platform.isAndroid ? 10 : 15) * 1024 * 1024;
-  static final int _maxAutoPdfThumbBytes =
-      (Platform.isAndroid ? 12 : 20) * 1024 * 1024;
+  static final int _maxMediaCacheBytes =
+      (Platform.isAndroid ? 150 : 350) * 1024 * 1024;
 
-  /// Pauses background thumbnail downloads and PDFium renders while a full-screen
-  /// viewer (video player / PDF reader) is open so it never competes for memory,
-  /// bandwidth, or PDFium access on mobile.
+  /// Pauses background thumbnail downloads while a full-screen viewer
+  /// (video player / PDF reader) is open so it never competes for memory
+  /// or bandwidth on mobile.
   void pauseBackgroundThumbnails() {
     _viewerActiveCount++;
   }
@@ -192,40 +187,12 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  /// Completes once any currently running background PDFium thumbnail render finishes.
-  Future<void> waitForIdlePdfRender() => _pdfRenderQueue;
-
-  Future<void> _ensurePdfrxInitialized() {
-    return _pdfrxInitFuture ??= pdfrxFlutterInitialize().catchError((Object e) {
-      _pdfrxInitFuture = null;
-      throw e;
-    });
-  }
-
-  Future<T> _runSerializedPdfRender<T>(Future<T> Function() task) {
-    final completer = Completer<T>();
-    final next = _pdfRenderQueue.then((_) async {
-      try {
-        completer.complete(await task());
-      } catch (e, st) {
-        completer.completeError(e, st);
-      }
-    });
-    _pdfRenderQueue = next.catchError((Object _) {});
-    return completer.future;
-  }
-
   void _clearPendingThumbnailQueue() {
     if (_thumbnailQueue.isEmpty) return;
     for (final queued in _thumbnailQueue) {
       _thumbnailChecked.remove(queued.id);
     }
     _thumbnailQueue.clear();
-  }
-
-  static bool _isPdfItem(DriveItem item) {
-    final mime = (item.mimeType ?? '').toLowerCase();
-    return mime == 'application/pdf' || item.name.toLowerCase().endsWith('.pdf');
   }
 
   // Getters
@@ -303,7 +270,12 @@ class DriveController extends ChangeNotifier {
       _session = await _prefs.loadSession();
 
       if (_session != null && _session!.isAuthorized) {
-        if (_session!.hasChannel) {
+        if (TelegramService.isLegacyMtprotoSession(_session)) {
+          // One-time migration from legacy pure-Dart `tg` session to native TDLib.
+          _authStep = AuthStep.credentials;
+          _statusMessage =
+              'FerroGram upgraded to native TDLib for faster, smoother transfers. Please sign in once again (your files in Telegram are safe).';
+        } else if (_session!.hasChannel) {
           _authStep = AuthStep.ready;
           await _reloadItems();
           _startPeriodicSync();
@@ -1595,8 +1567,38 @@ class DriveController extends ChangeNotifier {
       final chunks = <FileChunk>[];
       final chunkSize = shouldEncrypt
           ? TelegramService.encryptedChunkSize
-          : TelegramService.defaultChunkSize;
+          : TelegramService.singleDocumentMaxSize;
       final totalChunks = max(1, (fileSize / chunkSize).ceil());
+      final uploadedCat = StorageCategory.classify(
+        mimeType: mimeType,
+        fileName: effectiveName,
+      );
+
+      // Generate a small (~15 KB) JPEG thumbnail once for unencrypted images so
+      // Telegram stores it server-side and grids load instantly on all devices.
+      GeneratedThumbnail? generatedThumb;
+      File? stagedThumbFile;
+      if (!shouldEncrypt && uploadedCat == StorageCategory.images) {
+        generatedThumb = await ThumbnailService.generateJpegFromFile(filePath);
+        if (generatedThumb != null) {
+          try {
+            final tempDir = await getTemporaryDirectory();
+            final stagingDir =
+                Directory(p.join(tempDir.path, 'ferrogram_tdlib_staging'));
+            await stagingDir.create(recursive: true);
+            stagedThumbFile = File(
+              p.join(stagingDir.path, '${_uuid.v4()}_thumb.jpg'),
+            );
+            await stagedThumbFile.writeAsBytes(
+              generatedThumb.bytes,
+              flush: true,
+            );
+          } catch (_) {
+            stagedThumbFile = null;
+          }
+        }
+      }
+
       final raf = await file.open(mode: FileMode.read);
       int uploadedRawTotal = 0;
 
@@ -1630,12 +1632,26 @@ class DriveController extends ChangeNotifier {
           }
 
           final TelegramUploadedChunk uploaded;
-          if (!shouldEncrypt && rawLength > TelegramService.bigFileThreshold) {
-            // Stream large unencrypted chunks directly from disk in 512 KB slices
-            // so peak RAM stays flat (~3 MB) even for dozens of 100+ MB files.
-            task.detail = totalChunks == 1
-                ? 'Uploading…'
-                : 'Uploading chunk ${i + 1}/$totalChunks…';
+          if (!shouldEncrypt && totalChunks == 1) {
+            // Zero-copy native TDLib upload straight from the source file path.
+            task.detail = 'Uploading…';
+            _notifyTransferProgress();
+
+            uploaded = await _telegram.uploadFilePathToChannel(
+              channel: channel,
+              filePath: filePath,
+              fileName: tgFileName,
+              caption: caption,
+              thumbnailPath: stagedThumbFile?.path,
+              thumbnailWidth: generatedThumb?.width ?? 0,
+              thumbnailHeight: generatedThumb?.height ?? 0,
+              onProgress: handleChunkProgress,
+              onFloodWait: handleFloodWait,
+              checkpoint: task.control.checkpoint,
+            );
+          } else if (!shouldEncrypt && rawLength > TelegramService.bigFileThreshold) {
+            // Stream large unencrypted chunks via TDLib without buffering in Dart RAM.
+            task.detail = 'Uploading chunk ${i + 1}/$totalChunks…';
             _notifyTransferProgress();
 
             uploaded = await _telegram.uploadFileSliceToChannel(
@@ -1644,6 +1660,7 @@ class DriveController extends ChangeNotifier {
               offset: uploadedRawTotal,
               length: rawLength,
               fileName: tgFileName,
+              sourcePath: filePath,
               mimeType: mimeType,
               caption: caption,
               onProgress: handleChunkProgress,
@@ -1732,6 +1749,13 @@ class DriveController extends ChangeNotifier {
         }
       } finally {
         await raf.close();
+        if (stagedThumbFile != null) {
+          try {
+            if (await stagedThumbFile.exists()) {
+              await stagedThumbFile.delete();
+            }
+          } catch (_) {}
+        }
       }
 
       if (task.control.isCancelled) {
@@ -1768,15 +1792,20 @@ class DriveController extends ChangeNotifier {
         }
       }
 
-      // Cache newly uploaded images/PDFs locally so thumbnails appear immediately.
-      final uploadedCat = StorageCategory.classify(
-        mimeType: mimeType,
-        fileName: effectiveName,
-      );
-      final isUploadedPdf = _isPdfItem(item);
-      if ((uploadedCat == StorageCategory.images &&
-              fileSize <= _maxAutoImageThumbBytes) ||
-          (isUploadedPdf && fileSize <= _maxAutoPdfThumbBytes)) {
+      // Persist the tiny generated thumbnail (or cache small images) locally.
+      if (generatedThumb != null) {
+        try {
+          final tempDir = await getTemporaryDirectory();
+          final thumbDir =
+              Directory(p.join(tempDir.path, 'ferrogram_thumb_cache'));
+          await thumbDir.create(recursive: true);
+          final thumbFile = File(p.join(thumbDir.path, '${item.id}.jpg'));
+          await thumbFile.writeAsBytes(generatedThumb.bytes, flush: true);
+          _thumbnailCache[item.id] = thumbFile;
+          _thumbnailChecked.add(item.id);
+        } catch (_) {}
+      } else if (uploadedCat == StorageCategory.images &&
+          fileSize <= _maxAutoImageThumbBytes) {
         try {
           final tempDir = await getTemporaryDirectory();
           final cacheDir =
@@ -1787,10 +1816,9 @@ class DriveController extends ChangeNotifier {
           final cachedCopy = await file.copy(
             p.join(cacheDir.path, '${item.id}_$safeName'),
           );
-          if (uploadedCat == StorageCategory.images) {
-            _thumbnailCache[item.id] = cachedCopy;
-            _thumbnailChecked.add(item.id);
-          }
+          _thumbnailCache[item.id] = cachedCopy;
+          _thumbnailChecked.add(item.id);
+          unawaited(_pruneMediaCache());
         } catch (_) {}
       }
 
@@ -2344,7 +2372,7 @@ class DriveController extends ChangeNotifier {
               : 'Downloading chunk ${i + 1}/${ordered.length}…';
           notifyListeners();
 
-          var bytes = await _telegram.downloadMessageDocument(
+          final localPath = await _telegram.downloadMessageDocumentToLocalPath(
             channel: channel,
             messageId: chunk.messageId,
             onProgress: (received, total) {
@@ -2363,7 +2391,16 @@ class DriveController extends ChangeNotifier {
 
           await task.control.checkpoint();
 
-          if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+          final localFile = File(localPath);
+          var needsDecrypt = chunk.encrypted;
+          if (!needsDecrypt) {
+            final header = await localFile.openRead(0, 64).expand((b) => b).toList();
+            if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
+              needsDecrypt = true;
+            }
+          }
+
+          if (needsDecrypt) {
             final passphrase = _passphrase;
             if (passphrase == null || passphrase.isEmpty) {
               throw TelegramAuthException(
@@ -2374,18 +2411,22 @@ class DriveController extends ChangeNotifier {
             notifyListeners();
             await _acquireEncryptedChunkSlot();
             try {
+              var bytes = await localFile.readAsBytes();
               bytes = await _runSerializedEncryption(
                 () => _crypto.decrypt(bytes, passphrase),
               );
+              await task.control.checkpoint();
+              sink.add(bytes);
+              totalReceived += bytes.length;
             } finally {
               _releaseEncryptedChunkSlot();
             }
+          } else {
+            await task.control.checkpoint();
+            final chunkLen = await localFile.length();
+            await sink.addStream(localFile.openRead());
+            totalReceived += chunkLen;
           }
-
-          await task.control.checkpoint();
-
-          sink.add(bytes);
-          totalReceived += bytes.length;
           task.transferredBytes = min(totalReceived, item.size > 0 ? item.size : totalReceived);
           notifyListeners();
         }
@@ -2446,30 +2487,45 @@ class DriveController extends ChangeNotifier {
       return;
     }
 
-    final current = active.firstWhere(
-      (t) => t.status == TransferStatus.running,
-      orElse: () => active.first,
-    );
+    final running = active.where((t) => t.status == TransferStatus.running).toList();
+    running.sort((a, b) {
+      final bySpeed = b.bytesPerSecond.compareTo(a.bytesPerSecond);
+      if (bySpeed != 0) return bySpeed;
+      return b.progress.compareTo(a.progress);
+    });
+    final current = running.isNotEmpty ? running.first : active.first;
+    final totalActiveBytes =
+        active.fold<int>(0, (sum, t) => sum + t.totalBytes);
+    final doneActiveBytes =
+        active.fold<int>(0, (sum, t) => sum + t.transferredBytes);
+    final overallProgress = totalActiveBytes > 0
+        ? (doneActiveBytes / totalActiveBytes).clamp(0.0, 1.0)
+        : current.progress;
+    final isIndeterminate =
+        totalActiveBytes <= 0 ||
+        (current.status == TransferStatus.queued && doneActiveBytes == 0);
     final verb = current.direction == TransferDirection.upload
         ? 'Uploading'
         : 'Downloading';
-    final pct = (current.progress * 100).toStringAsFixed(0);
+    final pct = (overallProgress * 100).toStringAsFixed(0);
     final title = active.length == 1
         ? '$verb ${current.fileName}'
-        : '$verb ${active.length} files';
+        : '$verb ${active.length} files ($pct%)';
     final speedText = current.status == TransferStatus.running
         ? FormatUtils.formatSpeed(current.bytesPerSecond)
         : '';
     final text = current.status == TransferStatus.paused
         ? 'Paused · $pct%'
         : speedText.isNotEmpty
-            ? '${current.detail ?? verb} · $pct% · $speedText'
+            ? '${current.fileName} · $speedText'
             : '${current.detail ?? verb} · $pct%';
 
     _background.sync(
       activeCount: active.length,
       title: title,
       text: text,
+      progress: overallProgress,
+      indeterminate: isIndeterminate,
       force: force,
     );
   }
@@ -2603,7 +2659,7 @@ class DriveController extends ChangeNotifier {
               : 'Loading chunk ${i + 1}/${ordered.length}…',
         );
 
-        var bytes = await _telegram.downloadMessageDocument(
+        final localPath = await _telegram.downloadMessageDocumentToLocalPath(
           channel: channel,
           messageId: chunk.messageId,
           checkpoint: control?.checkpoint,
@@ -2629,7 +2685,16 @@ class DriveController extends ChangeNotifier {
 
         await control?.checkpoint();
 
-        if (chunk.encrypted || _crypto.isEncryptedBlob(bytes)) {
+        final localFile = File(localPath);
+        var needsDecrypt = chunk.encrypted;
+        if (!needsDecrypt) {
+          final header = await localFile.openRead(0, 64).expand((b) => b).toList();
+          if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
+            needsDecrypt = true;
+          }
+        }
+
+        if (needsDecrypt) {
           final passphrase = _passphrase;
           if (passphrase == null || passphrase.isEmpty) {
             throw TelegramAuthException(
@@ -2639,17 +2704,22 @@ class DriveController extends ChangeNotifier {
           onProgress?.call(totalReceived, item.size, 'Decrypting…');
           await _acquireEncryptedChunkSlot();
           try {
+            var bytes = await localFile.readAsBytes();
             bytes = await _runSerializedEncryption(
               () => _crypto.decrypt(bytes, passphrase),
             );
+            await control?.checkpoint();
+            sink.add(bytes);
+            totalReceived += bytes.length;
           } finally {
             _releaseEncryptedChunkSlot();
           }
+        } else {
+          await control?.checkpoint();
+          final chunkLen = await localFile.length();
+          await sink.addStream(localFile.openRead());
+          totalReceived += chunkLen;
         }
-
-        await control?.checkpoint();
-        sink.add(bytes);
-        totalReceived += bytes.length;
       }
       await sink.flush();
       await sink.close();
@@ -2662,11 +2732,12 @@ class DriveController extends ChangeNotifier {
         mimeType: item.mimeType,
         fileName: item.name,
       );
-      if (cat == StorageCategory.images) {
+      if (cat == StorageCategory.images && !_thumbnailCache.containsKey(item.id)) {
         _thumbnailCache[item.id] = saved;
         _thumbnailChecked.add(item.id);
         notifyListeners();
       }
+      unawaited(_pruneMediaCache());
       return saved;
     } catch (e) {
       try {
@@ -2691,22 +2762,19 @@ class DriveController extends ChangeNotifier {
   /// Synchronous thumbnail lookup for smooth 60fps list/grid rendering.
   File? getCachedThumbnail(DriveItem item) => _thumbnailCache[item.id];
 
-  /// Lazily resolves a thumbnail for an image, video, or PDF item in the background.
+  /// Lazily resolves a thumbnail for an image or video item in the background.
   /// - Checks local media/thumbnail cache first (instant, zero network).
-  /// - For uncached images (<= 15 MB), downloads & caches the image.
-  /// - For uncached PDFs (<= 20 MB), downloads/caches and renders page 1 to PNG via PDFium.
+  /// - For uncached images, downloads & caches the image.
   /// - For uncached videos, fetches ONLY Telegram's server-generated thumbnail
   ///   (never downloads the full video).
+  /// - PDFs intentionally skip thumbnail generation to keep large folders fast.
   void ensureThumbnail(DriveItem item) {
     if (!item.isFile || _thumbnailChecked.contains(item.id)) return;
     final cat = StorageCategory.classify(
       mimeType: item.mimeType,
       fileName: item.name,
     );
-    final isPdf = _isPdfItem(item);
-    if (!isPdf &&
-        cat != StorageCategory.images &&
-        cat != StorageCategory.videos) {
+    if (cat != StorageCategory.images && cat != StorageCategory.videos) {
       return;
     }
     if (item.chunks.isEmpty) return;
@@ -2733,60 +2801,6 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  Future<File?> _renderPdfFirstPageThumbnail(
-    File pdfFile,
-    File outputPng,
-  ) {
-    return _runSerializedPdfRender(() async {
-      if (_disposed || _viewerActiveCount > 0) return null;
-      PdfDocument? doc;
-      try {
-        await _ensurePdfrxInitialized();
-        if (_disposed || _viewerActiveCount > 0) return null;
-        doc = await PdfDocument.openFile(pdfFile.path);
-        if (doc.pages.isEmpty) return null;
-        final page = doc.pages.first;
-        final targetWidth = Platform.isAndroid ? 280.0 : 360.0;
-        final rawAspect = page.width > 0 ? (page.height / page.width) : 1.414;
-        final aspect = (rawAspect.isFinite && rawAspect > 0) ? rawAspect : 1.414;
-        final targetHeight = (targetWidth * aspect).clamp(120.0, 640.0);
-
-        final rendered = await page.render(
-          fullWidth: targetWidth,
-          fullHeight: targetHeight,
-          backgroundColor: 0xFFFFFFFF,
-        );
-        if (rendered == null) return null;
-        try {
-          final image = await rendered.createImage();
-          try {
-            final byteData =
-                await image.toByteData(format: ui.ImageByteFormat.png);
-            if (byteData == null) return null;
-            await outputPng.parent.create(recursive: true);
-            await outputPng.writeAsBytes(
-              byteData.buffer.asUint8List(
-                byteData.offsetInBytes,
-                byteData.lengthInBytes,
-              ),
-              flush: true,
-            );
-            return outputPng;
-          } finally {
-            image.dispose();
-          }
-        } finally {
-          rendered.dispose();
-        }
-      } catch (e) {
-        debugPrint('[FerroGram] PDF thumbnail failed: $e');
-        return null;
-      } finally {
-        await doc?.dispose();
-      }
-    });
-  }
-
   Future<void> _fetchThumbnailFor(DriveItem item) async {
     try {
       if (_disposed || _viewerActiveCount > 0) {
@@ -2797,52 +2811,25 @@ class DriveController extends ChangeNotifier {
         mimeType: item.mimeType,
         fileName: item.name,
       );
-      final isPdf = _isPdfItem(item);
       final tempDir = await getTemporaryDirectory();
       final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
 
-      // 1. Check full media cache first (already viewed or just uploaded).
+      // 1. Check dedicated thumbnail cache first (~15 KB JPEG thumbs for images & videos).
+      final thumbDir = Directory(p.join(tempDir.path, 'ferrogram_thumb_cache'));
+      final thumbFile = File(p.join(thumbDir.path, '${item.id}.jpg'));
+      if (await thumbFile.exists()) {
+        _thumbnailCache[item.id] = thumbFile;
+        notifyListeners();
+        return;
+      }
+
+      // 2. Check full media cache fallback (already viewed images).
       final mediaFile = File(
         p.join(tempDir.path, 'ferrogram_media_cache', '${item.id}_$safeName'),
       );
       if (cat == StorageCategory.images && await mediaFile.exists()) {
         _thumbnailCache[item.id] = mediaFile;
         notifyListeners();
-        return;
-      }
-
-      // 2. Check dedicated thumbnail cache (videos & rendered PDF page-1 PNGs).
-      final thumbDir = Directory(p.join(tempDir.path, 'ferrogram_thumb_cache'));
-      final pdfThumbFile = File(p.join(thumbDir.path, '${item.id}_pdf.png'));
-      if (isPdf && await pdfThumbFile.exists()) {
-        _thumbnailCache[item.id] = pdfThumbFile;
-        notifyListeners();
-        return;
-      }
-
-      final thumbFile = File(p.join(thumbDir.path, '${item.id}.jpg'));
-      if (cat == StorageCategory.videos && await thumbFile.exists()) {
-        _thumbnailCache[item.id] = thumbFile;
-        notifyListeners();
-        return;
-      }
-
-      // 3. Render PDF thumbnail directly if PDF is already in local media cache.
-      if (isPdf && await mediaFile.exists()) {
-        if (_viewerActiveCount > 0) {
-          _thumbnailChecked.remove(item.id);
-          return;
-        }
-        final rendered = await _renderPdfFirstPageThumbnail(
-          mediaFile,
-          pdfThumbFile,
-        );
-        if (_viewerActiveCount > 0 && rendered == null) {
-          _thumbnailChecked.remove(item.id);
-          return;
-        }
-        _thumbnailCache[item.id] = rendered;
-        if (rendered != null) notifyListeners();
         return;
       }
 
@@ -2863,26 +2850,24 @@ class DriveController extends ChangeNotifier {
         return;
       }
 
-      if (isPdf) {
-        if (item.size > _maxAutoPdfThumbBytes ||
+      if (cat == StorageCategory.images) {
+        // Prefer Telegram's tiny (~15 KB) server-side thumbnail first.
+        if (!item.encrypted) {
+          final thumbBytes = await _telegram.downloadDocumentThumbnail(
+            channel: channel,
+            messageId: item.chunks.first.messageId,
+          );
+          if (thumbBytes != null && thumbBytes.isNotEmpty) {
+            await thumbDir.create(recursive: true);
+            await thumbFile.writeAsBytes(thumbBytes, flush: true);
+            if (_disposed || gen != _sessionGeneration) return;
+            _thumbnailCache[item.id] = thumbFile;
+            notifyListeners();
+            return;
+          }
+        }
+        if (item.size > _maxAutoImageThumbBytes ||
             (item.encrypted && !hasPassphrase)) {
-          _thumbnailCache[item.id] = null;
-          return;
-        }
-        final cachedPdf = await downloadItemToCache(item);
-        if (_disposed || gen != _sessionGeneration || _viewerActiveCount > 0) {
-          _thumbnailChecked.remove(item.id);
-          return;
-        }
-        final rendered = await _renderPdfFirstPageThumbnail(
-          cachedPdf,
-          pdfThumbFile,
-        );
-        if (_disposed || gen != _sessionGeneration) return;
-        _thumbnailCache[item.id] = rendered;
-        if (rendered != null) notifyListeners();
-      } else if (cat == StorageCategory.images) {
-        if (item.size > _maxAutoImageThumbBytes || item.encrypted && !hasPassphrase) {
           _thumbnailCache[item.id] = null;
           return;
         }
@@ -2910,6 +2895,85 @@ class DriveController extends ChangeNotifier {
     } catch (_) {
       _thumbnailCache[item.id] = null;
     }
+  }
+
+  /// Evicts oldest files in `ferrogram_media_cache` once total size exceeds
+  /// [_maxMediaCacheBytes] so mobile storage never grows unbounded.
+  Future<void> _pruneMediaCache() async {
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final cacheDir = Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+      if (!await cacheDir.exists()) return;
+
+      final files = <({File file, int size, DateTime modified})>[];
+      var totalBytes = 0;
+      await for (final entity in cacheDir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        if (entity.path.endsWith('.part')) continue;
+        try {
+          final stat = await entity.stat();
+          totalBytes += stat.size;
+          files.add((file: entity, size: stat.size, modified: stat.modified));
+        } catch (_) {}
+      }
+      if (totalBytes <= _maxMediaCacheBytes) return;
+
+      files.sort((a, b) => a.modified.compareTo(b.modified));
+      for (final entry in files) {
+        if (totalBytes <= _maxMediaCacheBytes) break;
+        try {
+          await entry.file.delete();
+          totalBytes -= entry.size;
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  /// Returns total bytes used by FerroGram's local preview/thumbnail caches.
+  Future<int> getLocalCacheSizeBytes() async {
+    var total = 0;
+    try {
+      final tempDir = await getTemporaryDirectory();
+      for (final name in const [
+        'ferrogram_media_cache',
+        'ferrogram_thumb_cache',
+        'ferrogram_tdlib_staging',
+      ]) {
+        final dir = Directory(p.join(tempDir.path, name));
+        if (!await dir.exists()) continue;
+        await for (final entity in dir.list(recursive: true, followLinks: false)) {
+          if (entity is File) {
+            try {
+              total += await entity.length();
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  /// Clears local cached previews and thumbnails without affecting Telegram files
+  /// or your SQLite metadata index.
+  Future<void> clearLocalCache() async {
+    try {
+      final tempDir = await getTemporaryDirectory();
+      for (final name in const [
+        'ferrogram_media_cache',
+        'ferrogram_thumb_cache',
+        'ferrogram_tdlib_staging',
+      ]) {
+        final dir = Directory(p.join(tempDir.path, name));
+        if (await dir.exists()) {
+          await dir.delete(recursive: true);
+        }
+      }
+    } catch (_) {}
+    _thumbnailCache.clear();
+    _thumbnailChecked.clear();
+    _thumbnailQueue.clear();
+    _statusMessage = 'Local cache cleared.';
+    notifyListeners();
   }
 
   // -------------------- PINNED INDEX SYNC --------------------
