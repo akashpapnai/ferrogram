@@ -1,5 +1,11 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/drive_item.dart';
 import '../models/telegram_session.dart';
@@ -42,6 +48,15 @@ class PreloadedPrefs {
 /// Persists sensitive Telegram credentials, session auth key, and optional
 /// client-side encryption passphrase using the OS keychain/keystore.
 class SecurePrefsService {
+  SecurePrefsService({
+    FlutterSecureStorage? storage,
+    Future<File> Function()? fallbackFileProvider,
+    bool? enableLinuxFallback,
+  })  : _storage = storage ?? const FlutterSecureStorage(),
+        _fallbackFileProvider = fallbackFileProvider ?? _defaultFallbackFile,
+        _enableLinuxFallback = enableLinuxFallback ?? Platform.isLinux;
+
+  static const _fallbackFileName = 'secure_prefs_fallback.json';
   static const _sessionKey = 'ferrogram_session_v1';
   static const _passphraseKey = 'ferrogram_encryption_passphrase_v1';
   static const _encryptByDefaultKey = 'ferrogram_encrypt_default_v1';
@@ -59,26 +74,132 @@ class SecurePrefsService {
   static const _appLockPinHashKey = 'ferrogram_app_lock_pin_hash_v1';
   static const _appLockTimeoutKey = 'ferrogram_app_lock_timeout_seconds_v1';
 
-  final FlutterSecureStorage _storage = const FlutterSecureStorage();
+  final FlutterSecureStorage _storage;
+  final Future<File> Function() _fallbackFileProvider;
+  final bool _enableLinuxFallback;
+
+  Map<String, String>? _fallbackCache;
+  Future<void> _fallbackLock = Future<void>.value();
+
+  static Future<File> _defaultFallbackFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File(p.join(dir.path, _fallbackFileName));
+  }
+
+  Future<T> _withFallbackLock<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _fallbackLock = _fallbackLock.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<Map<String, String>> _loadFallbackMapLocked() async {
+    final cached = _fallbackCache;
+    if (cached != null) return cached;
+    try {
+      final file = await _fallbackFileProvider();
+      if (!await file.exists()) {
+        return _fallbackCache = <String, String>{};
+      }
+      final raw = await file.readAsString();
+      if (raw.trim().isEmpty) {
+        return _fallbackCache = <String, String>{};
+      }
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final map = <String, String>{};
+        decoded.forEach((k, v) {
+          if (k is String && v is String) {
+            map[k] = v;
+          }
+        });
+        return _fallbackCache = map;
+      }
+    } catch (_) {}
+    return _fallbackCache = <String, String>{};
+  }
+
+  Future<void> _saveFallbackMapLocked(Map<String, String> map) async {
+    try {
+      final file = await _fallbackFileProvider();
+      if (map.isEmpty) {
+        if (await file.exists()) {
+          await file.delete();
+        }
+        return;
+      }
+      await file.parent.create(recursive: true);
+      final tmpFile = File('${file.path}.tmp');
+      await tmpFile.create();
+      try {
+        await Process.run('chmod', ['600', tmpFile.path]);
+      } catch (_) {}
+      await tmpFile.writeAsString(jsonEncode(map), flush: true);
+      await tmpFile.rename(file.path);
+    } catch (_) {}
+  }
+
+  Future<String?> _fallbackRead(String key) {
+    return _withFallbackLock(() async {
+      final map = await _loadFallbackMapLocked();
+      return map[key];
+    });
+  }
+
+  Future<void> _fallbackWrite(String key, String value) {
+    return _withFallbackLock(() async {
+      final map = await _loadFallbackMapLocked();
+      map[key] = value;
+      await _saveFallbackMapLocked(map);
+    });
+  }
+
+  Future<void> _fallbackDelete(String key) {
+    return _withFallbackLock(() async {
+      final map = await _loadFallbackMapLocked();
+      if (!map.containsKey(key)) return;
+      map.remove(key);
+      await _saveFallbackMapLocked(map);
+    });
+  }
 
   Future<String?> _safeRead(String key) async {
     try {
-      return await _storage.read(key: key);
-    } catch (_) {
-      return null;
+      final value = await _storage.read(key: key);
+      if (value != null) return value;
+    } catch (_) {}
+    if (_enableLinuxFallback) {
+      return _fallbackRead(key);
     }
+    return null;
   }
 
   Future<void> _safeWrite(String key, String value) async {
     try {
       await _storage.write(key: key, value: value);
+      if (_enableLinuxFallback) {
+        // Remove any legacy fallback copy once the OS keyring succeeds.
+        await _fallbackDelete(key);
+      }
+      return;
     } catch (_) {}
+    if (_enableLinuxFallback) {
+      await _fallbackWrite(key, value);
+    }
   }
 
   Future<void> _safeDelete(String key) async {
     try {
       await _storage.delete(key: key);
     } catch (_) {}
+    if (_enableLinuxFallback) {
+      await _fallbackDelete(key);
+    }
   }
 
   Future<PreloadedPrefs> loadStartupPrefs() async {

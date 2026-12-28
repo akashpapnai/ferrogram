@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=FerroGram
+Comment=Personal cloud drive backed by Telegram
+Exec=ferrogram %U
+Icon=${SNAP}/meta/gui/ferrogram.png
+Terminal=false
+Categories=Network;Utility;
+StartupWMClass=com.ferrogram.ferrogram
