@@ -1,7 +1,129 @@
 import 'package:flutter/material.dart';
 
+enum AppAccentTheme {
+  amber(
+    label: 'Amber',
+    darkPrimary: Color(0xFFE87A3E),
+    lightPrimary: Color(0xFFD46224),
+    secondary: Color(0xFF2AB7A9),
+    logoTop: Color(0xFFFFB25E),
+    logoMid: Color(0xFFEB7A3C),
+    logoBottom: Color(0xFFBF4A1B),
+    logoSheen: Color(0xFFFFE0B5),
+    logoShadow: Color(0xFF5C1F0A),
+  ),
+  ocean(
+    label: 'Ocean',
+    darkPrimary: Color(0xFF4C9AFF),
+    lightPrimary: Color(0xFF1F6FEB),
+    secondary: Color(0xFF2AB7A9),
+    logoTop: Color(0xFF8CC5FF),
+    logoMid: Color(0xFF3B8BFF),
+    logoBottom: Color(0xFF1B4FBF),
+    logoSheen: Color(0xFFD6ECFF),
+    logoShadow: Color(0xFF0A245C),
+  ),
+  emerald(
+    label: 'Emerald',
+    darkPrimary: Color(0xFF34D399),
+    lightPrimary: Color(0xFF0D9468),
+    secondary: Color(0xFF38BDF8),
+    logoTop: Color(0xFF6EE7B7),
+    logoMid: Color(0xFF10B981),
+    logoBottom: Color(0xFF047857),
+    logoSheen: Color(0xFFD1FAE5),
+    logoShadow: Color(0xFF064E3B),
+  ),
+  violet(
+    label: 'Violet',
+    darkPrimary: Color(0xFFA78BFA),
+    lightPrimary: Color(0xFF6D28D9),
+    secondary: Color(0xFF2DD4BF),
+    logoTop: Color(0xFFC4B5FD),
+    logoMid: Color(0xFF8B5CF6),
+    logoBottom: Color(0xFF5B21B6),
+    logoSheen: Color(0xFFEDE9FE),
+    logoShadow: Color(0xFF2E1065),
+  ),
+  rose(
+    label: 'Rose',
+    darkPrimary: Color(0xFFFB7185),
+    lightPrimary: Color(0xFFE11D48),
+    secondary: Color(0xFF38BDF8),
+    logoTop: Color(0xFFFDA4AF),
+    logoMid: Color(0xFFF43F5E),
+    logoBottom: Color(0xFFBE123C),
+    logoSheen: Color(0xFFFFE4E6),
+    logoShadow: Color(0xFF4C0519),
+  ),
+  teal(
+    label: 'Teal',
+    darkPrimary: Color(0xFF2DD4BF),
+    lightPrimary: Color(0xFF0F766E),
+    secondary: Color(0xFFF59E0B),
+    logoTop: Color(0xFF5EEAD4),
+    logoMid: Color(0xFF14B8A6),
+    logoBottom: Color(0xFF0F766E),
+    logoSheen: Color(0xFFCCFBF1),
+    logoShadow: Color(0xFF042F2E),
+  );
+
+  const AppAccentTheme({
+    required this.label,
+    required this.darkPrimary,
+    required this.lightPrimary,
+    required this.secondary,
+    required this.logoTop,
+    required this.logoMid,
+    required this.logoBottom,
+    required this.logoSheen,
+    required this.logoShadow,
+  });
+
+  final String label;
+  final Color darkPrimary;
+  final Color lightPrimary;
+  final Color secondary;
+  final Color logoTop;
+  final Color logoMid;
+  final Color logoBottom;
+  final Color logoSheen;
+  final Color logoShadow;
+
+  static AppAccentTheme fromName(String? raw) {
+    for (final value in AppAccentTheme.values) {
+      if (value.name == raw) return value;
+    }
+    return AppAccentTheme.amber;
+  }
+}
+
+class FerroAccentExtension extends ThemeExtension<FerroAccentExtension> {
+  const FerroAccentExtension(this.accent);
+
+  final AppAccentTheme accent;
+
+  static AppAccentTheme of(BuildContext context) {
+    return Theme.of(context).extension<FerroAccentExtension>()?.accent ??
+        AppAccentTheme.amber;
+  }
+
+  @override
+  FerroAccentExtension copyWith({AppAccentTheme? accent}) =>
+      FerroAccentExtension(accent ?? this.accent);
+
+  @override
+  FerroAccentExtension lerp(
+    ThemeExtension<FerroAccentExtension>? other,
+    double t,
+  ) {
+    if (other is! FerroAccentExtension) return this;
+    return t < 0.5 ? this : other;
+  }
+}
+
 class AppTheme {
-  // FerroGram modern palette: deep obsidian-slate + copper-amber + crisp teal.
+  // Default FerroGram palette: deep obsidian-slate + copper-amber + crisp teal.
   static const Color accentAmber = Color(0xFFE87A3E);
   static const Color accentTeal = Color(0xFF2AB7A9);
 
@@ -86,14 +208,21 @@ class AppTheme {
     required Color surfaceHigh,
     required Color border,
     required Color primary,
+    required Color secondary,
+    required AppAccentTheme accent,
     required Color onSurface,
   }) {
     final isDark = brightness == Brightness.dark;
+    final onPrimary =
+        ThemeData.estimateBrightnessForColor(primary) == Brightness.dark
+            ? Colors.white
+            : const Color(0xFF0A0F18);
     final colorScheme = ColorScheme.fromSeed(
-      seedColor: accentAmber,
+      seedColor: primary,
       brightness: brightness,
       primary: primary,
-      secondary: accentTeal,
+      onPrimary: onPrimary,
+      secondary: secondary,
       surface: surface,
       surfaceContainerHighest: surfaceHigh,
       outline: border,
@@ -104,6 +233,7 @@ class AppTheme {
       useMaterial3: true,
       brightness: brightness,
       colorScheme: colorScheme,
+      extensions: [FerroAccentExtension(accent)],
       textTheme: textTheme,
       scaffoldBackgroundColor: bg,
       appBarTheme: AppBarTheme(
@@ -256,7 +386,7 @@ class AppTheme {
       dividerTheme: DividerThemeData(color: border, thickness: 1),
       floatingActionButtonTheme: FloatingActionButtonThemeData(
         backgroundColor: primary,
-        foregroundColor: Colors.white,
+        foregroundColor: onPrimary,
         iconSize: 26,
         elevation: 3,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
@@ -276,23 +406,29 @@ class AppTheme {
     );
   }
 
-  static ThemeData dark() => _build(
+  static ThemeData dark({AppAccentTheme accent = AppAccentTheme.amber}) =>
+      _build(
         brightness: Brightness.dark,
         bg: const Color(0xFF090C12),
         surface: const Color(0xFF121722),
         surfaceHigh: const Color(0xFF1A2130),
         border: const Color(0xFF232C3D),
-        primary: accentAmber,
+        primary: accent.darkPrimary,
+        secondary: accent.secondary,
+        accent: accent,
         onSurface: const Color(0xFFF3F6FB),
       );
 
-  static ThemeData light() => _build(
+  static ThemeData light({AppAccentTheme accent = AppAccentTheme.amber}) =>
+      _build(
         brightness: Brightness.light,
         bg: const Color(0xFFF5F7FB),
         surface: const Color(0xFFFFFFFF),
         surfaceHigh: const Color(0xFFEDF1F7),
         border: const Color(0xFFE1E7F0),
-        primary: const Color(0xFFD46224),
+        primary: accent.lightPrimary,
+        secondary: accent.secondary,
+        accent: accent,
         onSurface: const Color(0xFF141A24),
       );
 }

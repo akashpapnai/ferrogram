@@ -14,6 +14,7 @@ import '../models/drive_item.dart';
 import '../models/storage_breakdown.dart';
 import '../models/telegram_session.dart';
 import '../models/transfer_task.dart';
+import '../services/app_icon_service.dart';
 import '../services/background_transfer_service.dart';
 import '../services/crypto_service.dart';
 import '../services/database_service.dart';
@@ -22,6 +23,7 @@ import '../services/media_stream_server.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
 import '../services/thumbnail_service.dart';
+import '../theme/app_theme.dart';
 
 enum AuthStep { credentials, phone, code, password, channelSelect, ready }
 
@@ -46,15 +48,27 @@ class DriveController extends ChangeNotifier {
     SecurePrefsService? prefsService,
     CryptoService? cryptoService,
     BackgroundTransferService? backgroundService,
+    PreloadedPrefs? initialPrefs,
   })  : _telegram = telegramService ?? TelegramService(),
         _db = databaseService ?? DatabaseService(),
         _prefs = prefsService ?? SecurePrefsService(),
         _crypto = cryptoService ?? CryptoService(),
-        _background = backgroundService ?? BackgroundTransferService() {
+        _background = backgroundService ?? BackgroundTransferService(),
+        _hasPreloadedPrefs = initialPrefs != null {
+    if (initialPrefs != null) {
+      _themeMode = initialPrefs.themeMode;
+      _accentTheme = initialPrefs.accentTheme;
+      _gridView = initialPrefs.gridView;
+      _maxConcurrentTransfers = initialPrefs.maxConcurrentTransfers;
+      _encryptByDefault = initialPrefs.encryptByDefault;
+      _passphrase = initialPrefs.passphrase;
+    }
     _telegram.onRemoteIndexUpdated = (hintMessageId) {
       _handleRealtimeIndexUpdate(hintMessageId);
     };
   }
+
+  final bool _hasPreloadedPrefs;
 
   final TelegramService _telegram;
   final DatabaseService _db;
@@ -84,6 +98,7 @@ class DriveController extends ChangeNotifier {
   bool _pendingProgressTick = false;
   DateTime _lastProgressEmit = DateTime.fromMillisecondsSinceEpoch(0);
   ThemeMode _themeMode = ThemeMode.dark;
+  AppAccentTheme _accentTheme = AppAccentTheme.amber;
   bool _gridView = false;
   bool _encryptByDefault = false;
   String? _passphrase;
@@ -202,6 +217,7 @@ class DriveController extends ChangeNotifier {
   bool get busy => _busy;
   bool get syncing => _syncing;
   ThemeMode get themeMode => _themeMode;
+  AppAccentTheme get accentTheme => _accentTheme;
   bool get gridView => _gridView;
   bool get encryptByDefault => _encryptByDefault;
   bool get hasPassphrase => _passphrase != null && _passphrase!.isNotEmpty;
@@ -262,14 +278,18 @@ class DriveController extends ChangeNotifier {
 
   Future<void> initialize() async {
     _initializing = true;
-    notifyListeners();
     try {
-      _themeMode = await _prefs.loadThemeMode();
-      _gridView = await _prefs.loadGridView();
-      _maxConcurrentTransfers = await _prefs.loadMaxConcurrentTransfers();
-      _encryptByDefault = await _prefs.loadEncryptByDefault();
-      _passphrase = await _prefs.loadPassphrase();
+      if (!_hasPreloadedPrefs) {
+        final prefs = await _prefs.loadStartupPrefs();
+        _themeMode = prefs.themeMode;
+        _accentTheme = prefs.accentTheme;
+        _gridView = prefs.gridView;
+        _maxConcurrentTransfers = prefs.maxConcurrentTransfers;
+        _encryptByDefault = prefs.encryptByDefault;
+        _passphrase = prefs.passphrase;
+      }
       _session = await _prefs.loadSession();
+      unawaited(AppIconService.applyAccentTheme(_accentTheme));
 
       if (_session != null && _session!.isAuthorized) {
         if (TelegramService.isLegacyMtprotoSession(_session)) {
@@ -626,6 +646,14 @@ class DriveController extends ChangeNotifier {
     if (_themeMode == mode) return;
     _themeMode = mode;
     await _prefs.saveThemeMode(mode);
+    notifyListeners();
+  }
+
+  Future<void> setAccentTheme(AppAccentTheme accent) async {
+    if (_accentTheme == accent) return;
+    _accentTheme = accent;
+    await _prefs.saveAccentTheme(accent);
+    unawaited(AppIconService.applyAccentTheme(accent));
     notifyListeners();
   }
 

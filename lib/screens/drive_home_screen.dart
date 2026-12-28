@@ -23,6 +23,7 @@ import '../state/drive_controller.dart';
 import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
+import '../widgets/ferrogram_logo.dart';
 import '../widgets/text_input_dialog.dart';
 import 'docx_editor_screen.dart';
 import 'markdown_editor_screen.dart';
@@ -357,9 +358,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       ),
                       for (final folder in folders)
                         ListTile(
-                          leading: const Icon(
+                          leading: Icon(
                             Icons.folder_rounded,
-                            color: Color(0xFFE07A3F),
+                            color: Theme.of(ctx).colorScheme.primary,
                           ),
                           title: Text(
                             folder.name,
@@ -2314,14 +2315,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               children: [
                 Row(
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(compact ? 10 : 12),
-                      child: Image.asset(
-                        'assets/images/ferrogram_logo.png',
-                        width: logoSize,
-                        height: logoSize,
-                        filterQuality: FilterQuality.high,
-                      ),
+                    FerroGramLogo(
+                      size: logoSize,
+                      borderRadius: compact ? 10 : 12,
                     ),
                     const SizedBox(width: 12),
                     Expanded(

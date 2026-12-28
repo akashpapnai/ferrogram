@@ -3,6 +3,8 @@ import 'package:provider/provider.dart';
 
 import '../services/format_utils.dart';
 import '../state/drive_controller.dart';
+import '../theme/app_theme.dart';
+import '../widgets/ferrogram_logo.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -371,6 +373,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildAppearanceSection(DriveController controller, ThemeData theme) {
+    final activeAccent = controller.accentTheme;
+    final isDark = theme.brightness == Brightness.dark;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -382,7 +387,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  'Theme',
+                  'Mode',
                   style: theme.textTheme.bodyLarge?.copyWith(
                     fontWeight: FontWeight.w500,
                   ),
@@ -414,11 +419,128 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     }
                   },
                 ),
+                const Divider(height: 28),
+                Row(
+                  children: [
+                    FerroGramLogo(
+                      size: 46,
+                      borderRadius: 12,
+                      accentTheme: activeAccent,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Accent theme',
+                            style: theme.textTheme.bodyLarge?.copyWith(
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          Text(
+                            '${activeAccent.label} · updates buttons, folders & logo',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final option in AppAccentTheme.values)
+                      _buildAccentSwatch(
+                        theme: theme,
+                        option: option,
+                        isDark: isDark,
+                        selected: option == activeAccent,
+                        onTap: () => controller.setAccentTheme(option),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildAccentSwatch({
+    required ThemeData theme,
+    required AppAccentTheme option,
+    required bool isDark,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final swatchColor = isDark ? option.darkPrimary : option.lightPrimary;
+    final onSwatch =
+        ThemeData.estimateBrightnessForColor(swatchColor) == Brightness.dark
+            ? Colors.white
+            : const Color(0xFF0A0F18);
+
+    return Material(
+      color: selected
+          ? swatchColor.withValues(alpha: isDark ? 0.18 : 0.12)
+          : theme.colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: selected ? swatchColor : theme.colorScheme.outline,
+              width: selected ? 1.6 : 1,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [option.logoTop, option.logoBottom],
+                  ),
+                  boxShadow: selected
+                      ? [
+                          BoxShadow(
+                            color: swatchColor.withValues(alpha: 0.42),
+                            blurRadius: 8,
+                            spreadRadius: 0.5,
+                          ),
+                        ]
+                      : null,
+                ),
+                child: selected
+                    ? Icon(Icons.check_rounded, size: 15, color: onSwatch)
+                    : null,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                option.label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? (isDark ? option.logoTop : option.lightPrimary)
+                      : theme.colorScheme.onSurface,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 

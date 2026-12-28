@@ -40,6 +40,7 @@ Future<void> showDriveItemContextMenu({
     item.mimeType,
     isFolder: item.isFolder,
     fileName: item.name,
+    folderColor: Theme.of(context).colorScheme.primary,
   );
   final cat = StorageCategory.classify(
     mimeType: item.mimeType,
@@ -324,6 +325,7 @@ class _DriveItemTileState extends State<DriveItemTile> {
       item.mimeType,
       isFolder: item.isFolder,
       fileName: item.name,
+      folderColor: theme.colorScheme.primary,
     );
     final thumb = widget.thumbnailFile;
     final selected = widget.selected;

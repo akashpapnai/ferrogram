@@ -2,6 +2,27 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/telegram_session.dart';
+import '../theme/app_theme.dart';
+
+/// Snapshot of user preferences preloaded before `runApp` so the very first
+/// rendered frame already uses the user's saved theme, accent, and settings.
+class PreloadedPrefs {
+  const PreloadedPrefs({
+    required this.themeMode,
+    required this.accentTheme,
+    required this.gridView,
+    required this.maxConcurrentTransfers,
+    required this.encryptByDefault,
+    required this.passphrase,
+  });
+
+  final ThemeMode themeMode;
+  final AppAccentTheme accentTheme;
+  final bool gridView;
+  final int maxConcurrentTransfers;
+  final bool encryptByDefault;
+  final String? passphrase;
+}
 
 /// Persists sensitive Telegram credentials, session auth key, and optional
 /// client-side encryption passphrase using the OS keychain/keystore.
@@ -11,6 +32,7 @@ class SecurePrefsService {
   static const _encryptByDefaultKey = 'ferrogram_encrypt_default_v1';
   static const _darkModeKey = 'ferrogram_dark_mode_v1';
   static const _themeModeKey = 'ferrogram_theme_mode_v1';
+  static const _accentThemeKey = 'ferrogram_accent_theme_v1';
   static const _gridViewKey = 'ferrogram_grid_view_v1';
   static const _maxConcurrentTransfersKey = 'ferrogram_max_concurrent_transfers_v1';
 
@@ -34,6 +56,25 @@ class SecurePrefsService {
     try {
       await _storage.delete(key: key);
     } catch (_) {}
+  }
+
+  Future<PreloadedPrefs> loadStartupPrefs() async {
+    final results = await Future.wait<Object?>([
+      loadThemeMode(),
+      loadAccentTheme(),
+      loadGridView(),
+      loadMaxConcurrentTransfers(),
+      loadEncryptByDefault(),
+      loadPassphrase(),
+    ]);
+    return PreloadedPrefs(
+      themeMode: results[0]! as ThemeMode,
+      accentTheme: results[1]! as AppAccentTheme,
+      gridView: results[2]! as bool,
+      maxConcurrentTransfers: results[3]! as int,
+      encryptByDefault: results[4]! as bool,
+      passphrase: results[5] as String?,
+    );
   }
 
   Future<TelegramSessionData?> loadSession() async {
@@ -92,6 +133,15 @@ class SecurePrefsService {
 
   Future<void> saveThemeMode(ThemeMode mode) {
     return _safeWrite(_themeModeKey, mode.name);
+  }
+
+  Future<AppAccentTheme> loadAccentTheme() async {
+    final raw = await _safeRead(_accentThemeKey);
+    return AppAccentTheme.fromName(raw);
+  }
+
+  Future<void> saveAccentTheme(AppAccentTheme accent) {
+    return _safeWrite(_accentThemeKey, accent.name);
   }
 
   Future<bool> loadGridView() async {

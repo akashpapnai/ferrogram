@@ -11,8 +11,10 @@ import 'screens/drive_home_screen.dart';
 import 'screens/onboarding_screen.dart';
 import 'services/background_transfer_service.dart';
 import 'services/database_service.dart';
+import 'services/secure_prefs_service.dart';
 import 'state/drive_controller.dart';
 import 'theme/app_theme.dart';
+import 'widgets/ferrogram_logo.dart';
 
 void _logCrash(String source, Object error, StackTrace? stack) {
   final entry =
@@ -29,7 +31,7 @@ void _logCrash(String source, Object error, StackTrace? stack) {
 }
 
 void main() {
-  runZonedGuarded(() {
+  runZonedGuarded(() async {
     WidgetsFlutterBinding.ensureInitialized();
     FlutterError.onError = (details) {
       FlutterError.presentError(details);
@@ -41,27 +43,44 @@ void main() {
     };
     DatabaseService.ensureInitializedForPlatform();
     BackgroundTransferService.init();
-    runApp(const FerroGramApp());
+    final prefsService = SecurePrefsService();
+    final initialPrefs = await prefsService.loadStartupPrefs();
+    runApp(
+      FerroGramApp(
+        prefsService: prefsService,
+        initialPrefs: initialPrefs,
+      ),
+    );
   }, (error, stack) {
     _logCrash('Zone', error, stack);
   });
 }
 
 class FerroGramApp extends StatelessWidget {
-  const FerroGramApp({super.key});
+  const FerroGramApp({
+    super.key,
+    this.prefsService,
+    this.initialPrefs,
+  });
+
+  final SecurePrefsService? prefsService;
+  final PreloadedPrefs? initialPrefs;
 
   @override
   Widget build(BuildContext context) {
     return ChangeNotifierProvider(
-      create: (_) => DriveController()..initialize(),
+      create: (_) => DriveController(
+        prefsService: prefsService,
+        initialPrefs: initialPrefs,
+      )..initialize(),
       child: Consumer<DriveController>(
         builder: (context, controller, _) {
           return MaterialApp(
             title: 'FerroGram',
             debugShowCheckedModeBanner: false,
             themeMode: controller.themeMode,
-            theme: AppTheme.light(),
-            darkTheme: AppTheme.dark(),
+            theme: AppTheme.light(accent: controller.accentTheme),
+            darkTheme: AppTheme.dark(accent: controller.accentTheme),
             home: controller.initializing
                 ? const _SplashScreen()
                 : controller.isReady
@@ -85,14 +104,9 @@ class _SplashScreen extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(22),
-              child: Image.asset(
-                'assets/images/ferrogram_logo.png',
-                width: 88,
-                height: 88,
-                filterQuality: FilterQuality.high,
-              ),
+            FerroGramLogo(
+              size: 88,
+              borderRadius: 22,
             ),
             const SizedBox(height: 16),
             Text(
