@@ -19,6 +19,7 @@ import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
 import '../services/pptx_codec.dart';
 import '../services/xlsx_codec.dart';
+import '../services/zip_service.dart';
 import '../state/drive_controller.dart';
 import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
@@ -717,11 +718,338 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
   }
 
+  Future<void> _handleOpenWith(
+    DriveController controller,
+    DriveItem item,
+  ) async {
+    final control = TransferControl();
+    var dialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(Platform.isAndroid ? 'Preparing to share…' : 'Opening file…'),
+        content: Row(
+          children: [
+            const SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(strokeWidth: 2.5),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                item.encrypted
+                    ? 'Downloading & decrypting "${item.name}"…'
+                    : 'Downloading "${item.name}"…',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              control.cancel();
+              Navigator.of(ctx).pop();
+            },
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    ).then((_) => dialogOpen = false);
+
+    try {
+      final file = await controller.downloadItemToCache(item, control: control);
+      if (dialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: false).pop();
+      }
+      if (!mounted) return;
+      if (Platform.isAndroid) {
+        await _appRetainChannel.invokeMethod<void>('shareFile', {
+          'path': file.path,
+          'mimeType': item.mimeType ?? '*/*',
+          'title': 'Share "${item.name}"',
+        });
+      } else if (Platform.isLinux) {
+        await Process.run('xdg-open', [file.path]);
+      } else if (Platform.isMacOS) {
+        await Process.run('open', [file.path]);
+      } else if (Platform.isWindows) {
+        await Process.run('cmd', ['/c', 'start', '', file.path]);
+      }
+    } on TransferCancelledException {
+      // User cancelled cleanly.
+    } catch (e) {
+      if (dialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: false).pop();
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not open "${item.name}": $e')),
+      );
+    }
+  }
+
+  Future<void> _showEditTagsDialog(
+    DriveController controller,
+    DriveItem item,
+  ) async {
+    final current = [...item.tags];
+    final existingAll = controller.availableTags;
+    final inputCtrl = TextEditingController();
+
+    final saved = await showDialog<List<String>>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          void addTag(String raw) {
+            final clean = raw.trim().replaceAll('#', '');
+            if (clean.isEmpty) return;
+            if (!current.any((t) => t.toLowerCase() == clean.toLowerCase())) {
+              setDialogState(() {
+                current.add(clean);
+                inputCtrl.clear();
+              });
+            } else {
+              inputCtrl.clear();
+            }
+          }
+
+          final suggestions = existingAll
+              .where((t) =>
+                  !current.any((c) => c.toLowerCase() == t.toLowerCase()))
+              .toList();
+
+          return AlertDialog(
+            title: Text('Tags · ${item.name}'),
+            content: SizedBox(
+              width: 380,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: inputCtrl,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            hintText: 'Add a tag (e.g. work, tax-2026)',
+                            prefixText: '#',
+                          ),
+                          onSubmitted: addTag,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton.filledTonal(
+                        onPressed: () => addTag(inputCtrl.text),
+                        icon: const Icon(Icons.add_rounded),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  if (current.isEmpty)
+                    Text(
+                      'No tags yet.',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    )
+                  else
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final t in current)
+                          InputChip(
+                            label: Text('#$t'),
+                            onDeleted: () =>
+                                setDialogState(() => current.remove(t)),
+                          ),
+                      ],
+                    ),
+                  if (suggestions.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    Text(
+                      'Existing tags',
+                      style: Theme.of(ctx).textTheme.labelSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final s in suggestions.take(12))
+                          ActionChip(
+                            label: Text('#$s'),
+                            onPressed: () => addTag(s),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, current),
+                child: const Text('Save'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    Future<void>.delayed(
+      const Duration(milliseconds: 350),
+      inputCtrl.dispose,
+    );
+    if (saved == null || !mounted) return;
+    await controller.setItemTags(item, saved);
+  }
+
+  Future<void> _showFolderColorDialog(
+    DriveController controller,
+    DriveItem folder,
+  ) async {
+    const palette = <({String label, String hex})>[
+      (label: 'Amber', hex: '#F5B301'),
+      (label: 'Blue', hex: '#58A6FF'),
+      (label: 'Green', hex: '#3FB950'),
+      (label: 'Teal', hex: '#2AB7A9'),
+      (label: 'Purple', hex: '#A371F7'),
+      (label: 'Pink', hex: '#EC6CB9'),
+      (label: 'Coral', hex: '#E07A3F'),
+      (label: 'Red', hex: '#F85149'),
+    ];
+
+    final picked = await showDialog<String?>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Folder color · ${folder.name}'),
+        content: Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            for (final entry in palette)
+              InkWell(
+                borderRadius: BorderRadius.circular(24),
+                onTap: () => Navigator.pop(ctx, entry.hex),
+                child: Tooltip(
+                  message: entry.label,
+                  child: Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: parseFolderColorHex(entry.hex),
+                      shape: BoxShape.circle,
+                      border: folder.colorHex?.toUpperCase() == entry.hex
+                          ? Border.all(color: Colors.white, width: 3)
+                          : null,
+                    ),
+                    child: folder.colorHex?.toUpperCase() == entry.hex
+                        ? const Icon(Icons.check_rounded, color: Colors.white)
+                        : null,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('Reset default'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await controller.setFolderColor(folder, picked.isEmpty ? null : picked);
+  }
+
   Future<void> _handleDownload(
     DriveController controller,
     DriveItem item,
   ) async {
     await _handleDownloadMultiple(controller, [item]);
+  }
+
+  Future<void> _handleDownloadFolderAsZip(
+    DriveController controller,
+    DriveItem folder,
+  ) async {
+    final entries = await controller.collectFolderFilesForZip(folder);
+    if (!mounted) return;
+    if (entries.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Folder "${folder.name}" has no files to zip.')),
+      );
+      return;
+    }
+
+    final totalBytes = entries.fold<int>(0, (s, e) => s + e.item.size);
+    final isLarge = totalBytes >= ZipService.warnFolderZipBytes;
+    final hasEncrypted = entries.any((e) => e.item.encrypted);
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Download "${folder.name}.zip"?'),
+        content: Text(
+          '${entries.length} ${entries.length == 1 ? 'file' : 'files'} · '
+          '${FormatUtils.formatBytes(totalBytes)}'
+          '${isLarge ? '\n\nLarge folder warning: this will download and compress a lot of data. Make sure you have enough free disk space.' : ''}'
+          '${hasEncrypted ? '\n\nEncrypted files inside this folder will be decrypted locally before adding to the ZIP.' : ''}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.folder_zip_outlined),
+            label: const Text('Create ZIP'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final safeZipName =
+        '${folder.name.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}.zip';
+    String? targetDir;
+    try {
+      final dirUri = await FilePicker.pickDirectory(
+        dialogTitle: 'Choose folder to save "$safeZipName"',
+      );
+      if (dirUri != null && dirUri.scheme == 'file') {
+        targetDir = dirUri.toFilePath();
+      }
+    } catch (_) {
+      targetDir = null;
+    }
+
+    if (targetDir == null) {
+      final fallback = Platform.isAndroid || Platform.isIOS
+          ? await getApplicationDocumentsDirectory()
+          : (await getDownloadsDirectory() ??
+              await getApplicationDocumentsDirectory());
+      targetDir = fallback.path;
+    }
+
+    final savePath = p.join(targetDir, safeZipName);
+    if (!mounted) return;
+    await controller.downloadFolderAsZip(folder, savePath);
   }
 
   Future<void> _handleDownloadMultiple(
@@ -2718,18 +3046,67 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     required bool isWide,
   }) {
     final activeFilter = controller.activeFilter;
+    final activeTag = controller.activeTag;
+    final tags = controller.availableTags;
     final availableFilters = controller.activeView == DriveView.offline
         ? DriveFilter.values.where((f) => f != DriveFilter.offline).toList()
         : DriveFilter.values;
+    final totalItems =
+        availableFilters.length + (tags.isEmpty ? 0 : tags.length + 1);
 
     return SizedBox(
       height: 44,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.fromLTRB(isWide ? 16 : 12, 2, isWide ? 16 : 12, 8),
-        itemCount: availableFilters.length,
+        itemCount: totalItems,
         separatorBuilder: (_, _) => const SizedBox(width: 8),
         itemBuilder: (context, index) {
+          if (index == availableFilters.length) {
+            return Center(
+              child: Container(
+                width: 1,
+                height: 20,
+                color: theme.colorScheme.outline.withValues(alpha: 0.6),
+              ),
+            );
+          }
+          if (index > availableFilters.length) {
+            final tag = tags[index - availableFilters.length - 1];
+            final selected = activeTag != null &&
+                activeTag.toLowerCase() == tag.toLowerCase();
+            return FilterChip(
+              selected: selected,
+              showCheckmark: false,
+              avatar: Icon(
+                Icons.label_outline_rounded,
+                size: 15,
+                color: selected
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurface.withValues(alpha: 0.65),
+              ),
+              label: Text('#$tag'),
+              labelStyle: theme.textTheme.labelSmall?.copyWith(
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.onSurface.withValues(alpha: 0.8),
+              ),
+              visualDensity: VisualDensity.compact,
+              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              selectedColor: theme.colorScheme.primary.withValues(alpha: 0.14),
+              side: BorderSide(
+                color: selected
+                    ? theme.colorScheme.primary.withValues(alpha: 0.55)
+                    : theme.colorScheme.outline.withValues(alpha: 0.7),
+              ),
+              onSelected: (_) {
+                _clearSelection();
+                controller.setTagFilter(selected ? null : tag);
+              },
+            );
+          }
           final filter = availableFilters[index];
           final selected = filter == activeFilter;
           final icon = switch (filter) {
@@ -3524,7 +3901,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
   void _openMediaPreview(DriveController controller, DriveItem item) {
     if (MediaViewerScreen.isPdf(item) ||
-        MediaViewerScreen.isSpreadsheet(item)) {
+        MediaViewerScreen.isSpreadsheet(item) ||
+        MediaViewerScreen.isTextCode(item) ||
+        MediaViewerScreen.isZip(item)) {
       Navigator.push(
         context,
         MaterialPageRoute<void>(
@@ -3543,7 +3922,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         .where((e) =>
             MediaViewerScreen.canPreview(e) &&
             !MediaViewerScreen.isPdf(e) &&
-            !MediaViewerScreen.isSpreadsheet(e))
+            !MediaViewerScreen.isSpreadsheet(e) &&
+            !MediaViewerScreen.isTextCode(e) &&
+            !MediaViewerScreen.isZip(e))
         .toList();
     final initialIndex = mediaItems.indexWhere((e) => e.id == item.id);
     if (mediaItems.isEmpty || initialIndex == -1) {
@@ -3806,10 +4187,18 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         } else if (MediaViewerScreen.canPreview(item)) {
           _openMediaPreview(controller, item);
         }
+      case DriveItemAction.openWith:
+        _handleOpenWith(controller, item);
+      case DriveItemAction.editTags:
+        _showEditTagsDialog(controller, item);
+      case DriveItemAction.setFolderColor:
+        _showFolderColorDialog(controller, item);
       case DriveItemAction.select:
         _toggleSelection(item, visibleItems: controller.items);
       case DriveItemAction.download:
         _handleDownload(controller, item);
+      case DriveItemAction.downloadAsZip:
+        _handleDownloadFolderAsZip(controller, item);
       case DriveItemAction.toggleStar:
         controller.toggleStar(item);
       case DriveItemAction.toggleOffline:
@@ -3841,7 +4230,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         !controller.isThumbnailChecked(item) &&
         MediaViewerScreen.canPreview(item) &&
         !MediaViewerScreen.isSpreadsheet(item) &&
-        !MediaViewerScreen.isPdf(item)) {
+        !MediaViewerScreen.isPdf(item) &&
+        !MediaViewerScreen.isAudio(item) &&
+        !MediaViewerScreen.isTextCode(item) &&
+        !MediaViewerScreen.isZip(item)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) controller.ensureThumbnail(item);
       });

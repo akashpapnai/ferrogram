@@ -5,6 +5,7 @@
 #include <gdk/gdkx.h>
 #endif
 
+#include "desktop_video_player.h"
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
@@ -119,6 +120,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  desktop_video_player_register(view);
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   g_clear_object(&self->icon_channel);

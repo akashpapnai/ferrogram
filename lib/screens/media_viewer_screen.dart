@@ -10,10 +10,17 @@ import 'package:video_player/video_player.dart';
 import '../models/drive_item.dart';
 import '../models/storage_breakdown.dart';
 import '../models/transfer_task.dart';
+import '../services/desktop_video_controller.dart';
 import '../services/format_utils.dart';
 import '../services/spreadsheet_parser.dart';
+import '../services/text_preview_service.dart';
+import '../services/zip_service.dart';
 import '../state/drive_controller.dart';
+import '../widgets/audio_preview.dart';
+import '../widgets/code_preview.dart';
 import '../widgets/spreadsheet_preview.dart';
+import '../widgets/video_player_view.dart';
+import '../widgets/zip_preview.dart';
 
 class PdfTooLargeException implements Exception {
   const PdfTooLargeException(this.message);
@@ -73,14 +80,43 @@ class MediaViewerScreen extends StatefulWidget {
         mime == 'text/tab-separated-values';
   }
 
+  static bool isAudio(DriveItem item) {
+    if (!item.isFile) return false;
+    return StorageCategory.classify(
+          mimeType: item.mimeType,
+          fileName: item.name,
+        ) ==
+        StorageCategory.audio;
+  }
+
+  static bool isTextCode(DriveItem item) {
+    if (!item.isFile) return false;
+    return TextPreviewService.isTextOrCode(
+      mimeType: item.mimeType,
+      fileName: item.name,
+    );
+  }
+
+  static bool isZip(DriveItem item) {
+    if (!item.isFile) return false;
+    return ZipService.isZipFile(
+      mimeType: item.mimeType,
+      fileName: item.name,
+    );
+  }
+
   static bool canPreview(DriveItem item) {
     if (!item.isFile) return false;
-    if (isPdf(item) || isSpreadsheet(item)) return true;
+    if (isPdf(item) || isSpreadsheet(item) || isZip(item) || isTextCode(item)) {
+      return true;
+    }
     final cat = StorageCategory.classify(
       mimeType: item.mimeType,
       fileName: item.name,
     );
-    return cat == StorageCategory.images || cat == StorageCategory.videos;
+    return cat == StorageCategory.images ||
+        cat == StorageCategory.videos ||
+        cat == StorageCategory.audio;
   }
 
   static bool isVideo(DriveItem item) {
@@ -112,12 +148,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   File? _previewThumb;
   Uri? _streamUri;
   SpreadsheetWorkbook? _workbook;
+  TextPreviewResult? _textPreview;
+  ZipListing? _zipListing;
   VideoPlayerController? _videoCtrl;
+  DesktopVideoController? _desktopVideoCtrl;
   Future<void>? _disposingVideo;
   DriveController? _driveController;
   bool _loading = true;
   bool _isStreaming = false;
   bool _showControls = true;
+  bool _isFullscreen = false;
   int? _pdfPage;
   int? _pdfPageCount;
   String _stage = 'Preparing…';
@@ -126,16 +166,26 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   String? _error;
   bool _tooLargeSpreadsheet = false;
   bool _tooLargePdf = false;
+  bool _tooLargeZip = false;
+  bool _binaryTextFile = false;
 
   DriveItem get _item => widget.items[_currentIndex];
   bool get _isVideo => MediaViewerScreen.isVideo(_item);
+  bool get _isAudio => MediaViewerScreen.isAudio(_item);
   bool get _isPdf => MediaViewerScreen.isPdf(_item);
   bool get _isSpreadsheet => MediaViewerScreen.isSpreadsheet(_item);
-  bool get _isStandaloneDoc => _isPdf || _isSpreadsheet;
-  bool get _supportsInlineVideo =>
+  bool get _isTextCode => MediaViewerScreen.isTextCode(_item);
+  bool get _isZip => MediaViewerScreen.isZip(_item);
+  bool get _isStandaloneDoc =>
+      _isPdf || _isSpreadsheet || _isTextCode || _isZip;
+  bool get _supportsMobileVideo =>
       Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
-  bool get _canStreamDirectly =>
-      _isVideo && !_item.encrypted && _item.chunks.isNotEmpty;
+  bool get _supportsDesktopVideo => DesktopVideoController.isSupported;
+  bool get _canStreamDirectly {
+    if ((!_isVideo && !_isAudio) || _item.chunks.isEmpty) return false;
+    if (!_item.encrypted) return true;
+    return _driveController?.hasPassphrase ?? false;
+  }
   bool get _hasPrev => !_isStandaloneDoc && _currentIndex > 0;
   bool get _hasNext =>
       !_isStandaloneDoc && _currentIndex < widget.items.length - 1;
@@ -182,6 +232,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         } catch (_) {}
       }();
     }
+    _desktopVideoCtrl?.removeListener(_onDesktopVideoTick);
+    _desktopVideoCtrl?.dispose();
+    _desktopVideoCtrl = null;
+
     _lastVideoPlaying = false;
     _lastVideoBuffering = false;
     _lastVideoMuted = false;
@@ -196,6 +250,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _cachedFile = null;
       _streamUri = null;
       _workbook = null;
+      _textPreview = null;
+      _zipListing = null;
       _isStreaming = false;
       _pdfPage = null;
       _pdfPageCount = null;
@@ -204,6 +260,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _error = null;
       _tooLargeSpreadsheet = false;
       _tooLargePdf = false;
+      _tooLargeZip = false;
+      _binaryTextFile = false;
+      _isFullscreen = false;
       _showControls = true;
     });
     _loadCurrentItem();
@@ -220,27 +279,63 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _error = null;
       _tooLargeSpreadsheet = false;
       _tooLargePdf = false;
+      _tooLargeZip = false;
+      _binaryTextFile = false;
       _previewThumb = controller.getCachedThumbnail(currentItem);
       _total = currentItem.size;
-      _stage = _canStreamDirectly ? 'Starting stream…' : 'Connecting…';
+      _stage = _canStreamDirectly
+          ? (currentItem.encrypted
+              ? 'Preparing encrypted stream…'
+              : 'Starting stream…')
+          : 'Connecting…';
     });
 
     try {
-      // Fail fast for oversized spreadsheets and PDFs before downloading.
+      // Fail fast for oversized spreadsheets, PDFs, and ZIP archives.
       if (_isSpreadsheet) {
         SpreadsheetParser.checkSizeLimit(currentItem.name, currentItem.size);
       } else if (_isPdf) {
         MediaViewerScreen.checkPdfSizeLimit(currentItem);
+      } else if (_isZip) {
+        ZipService.checkPreviewSizeLimit(currentItem.size);
       }
 
-      // Instant streaming for unencrypted videos (even multi-GB files).
+      // Large text/code files (> 5 MB) fetch ONLY the first 256 KB via Range
+      // request so previewing a 500 MB log never stalls or exhausts RAM.
+      if (_isTextCode &&
+          currentItem.size > TextPreviewService.maxFullDownloadBytes &&
+          currentItem.chunks.isNotEmpty &&
+          (!currentItem.encrypted || controller.hasPassphrase)) {
+        setState(() => _stage = 'Loading preview slice…');
+        final uri = await controller.getVideoStreamUri(currentItem);
+        if (!mounted || token != _loadToken) return;
+        final preview = await TextPreviewService.loadFromStreamUri(
+          uri,
+          fileName: currentItem.name,
+          totalFileBytes: currentItem.size,
+        );
+        if (!mounted || token != _loadToken) return;
+        setState(() {
+          _textPreview = preview;
+          _isStreaming = true;
+          _loading = false;
+        });
+        return;
+      }
+
+      // Direct HTTP Range streaming for video & audio (unencrypted AND encrypted).
       if (_canStreamDirectly) {
         final uri = await controller.getVideoStreamUri(currentItem);
         if (!mounted || token != _loadToken) return;
         _streamUri = uri;
         _isStreaming = true;
 
-        if (_supportsInlineVideo) {
+        if (_isAudio) {
+          setState(() => _loading = false);
+          return;
+        }
+
+        if (_supportsMobileVideo) {
           // Wait for any previous MediaCodec decoder to release before opening
           // a new one (prevents native decoder exhaustion crashes on Android).
           await _disposingVideo;
@@ -269,14 +364,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             await vp.dispose().catchError((Object _) {});
             rethrow;
           }
+        } else if (_supportsDesktopVideo) {
+          try {
+            final dvc = await DesktopVideoController.openUri(uri);
+            if (!mounted || token != _loadToken) {
+              dvc.dispose();
+              return;
+            }
+            dvc.addListener(_onDesktopVideoTick);
+            setState(() {
+              _desktopVideoCtrl = dvc;
+              _loading = false;
+            });
+          } catch (_) {
+            if (!mounted || token != _loadToken) return;
+            setState(() => _loading = false);
+          }
         } else {
           setState(() => _loading = false);
         }
         return;
       }
 
-      // Images & encrypted videos use cached full download (with progressive
-      // thumbnail placeholder shown instantly for images).
+      // Images, docs, ZIPs, and fallback media use cached download.
       final file = await controller.downloadItemToCache(
         currentItem,
         control: currentControl,
@@ -301,9 +411,29 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           _workbook = parsed;
           _loading = false;
         });
-      } else if (_isPdf) {
+      } else if (_isTextCode) {
+        setState(() => _stage = 'Reading text preview…');
+        final preview = await TextPreviewService.loadFromFile(
+          file,
+          fileName: currentItem.name,
+          totalFileBytes: currentItem.size,
+        );
+        if (!mounted || token != _loadToken) return;
+        setState(() {
+          _textPreview = preview;
+          _loading = false;
+        });
+      } else if (_isZip) {
+        setState(() => _stage = 'Reading archive index…');
+        final listing = await ZipService.listEntries(file);
+        if (!mounted || token != _loadToken) return;
+        setState(() {
+          _zipListing = listing;
+          _loading = false;
+        });
+      } else if (_isPdf || _isAudio) {
         setState(() => _loading = false);
-      } else if (_isVideo && _supportsInlineVideo) {
+      } else if (_isVideo && _supportsMobileVideo) {
         await _disposingVideo;
         if (!mounted || token != _loadToken) return;
 
@@ -331,6 +461,22 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           await vp.dispose().catchError((Object _) {});
           rethrow;
         }
+      } else if (_isVideo && _supportsDesktopVideo) {
+        try {
+          final dvc = await DesktopVideoController.openFile(file);
+          if (!mounted || token != _loadToken) {
+            dvc.dispose();
+            return;
+          }
+          dvc.addListener(_onDesktopVideoTick);
+          setState(() {
+            _desktopVideoCtrl = dvc;
+            _loading = false;
+          });
+        } catch (_) {
+          if (!mounted || token != _loadToken) return;
+          setState(() => _loading = false);
+        }
       } else {
         setState(() => _loading = false);
       }
@@ -355,6 +501,20 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         _error = e.message;
         _loading = false;
       });
+    } on ZipTooLargeException catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _tooLargeZip = true;
+        _error = e.message;
+        _loading = false;
+      });
+    } on BinaryPreviewException catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _binaryTextFile = true;
+        _error = e.message;
+        _loading = false;
+      });
     } catch (e) {
       if (!mounted || token != _loadToken) return;
       setState(() {
@@ -362,6 +522,23 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         _loading = false;
       });
     }
+  }
+
+  void _onDesktopVideoTick() {
+    final dvc = _desktopVideoCtrl;
+    if (!mounted || dvc == null) return;
+    if (dvc.error != null) {
+      final message = dvc.error!;
+      dvc.removeListener(_onDesktopVideoTick);
+      dvc.dispose();
+      _desktopVideoCtrl = null;
+      setState(() {
+        _error = message;
+        _loading = false;
+      });
+      return;
+    }
+    setState(() {});
   }
 
   bool _lastVideoPlaying = false;
@@ -423,18 +600,24 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         : Matrix4.diagonal3Values(2.5, 2.5, 1.0);
   }
 
-  String _formatDuration(Duration d) {
-    final totalSeconds = d.inSeconds;
-    final hours = totalSeconds ~/ 3600;
-    final minutes = (totalSeconds % 3600) ~/ 60;
-    final seconds = totalSeconds % 60;
-    final mm = minutes.toString().padLeft(hours > 0 ? 2 : 1, '0');
-    final ss = seconds.toString().padLeft(2, '0');
-    return hours > 0 ? '$hours:$mm:$ss' : '$mm:$ss';
+  void _toggleFullscreen() {
+    setState(() => _isFullscreen = !_isFullscreen);
+    if (Platform.isAndroid || Platform.isIOS) {
+      unawaited(
+        SystemChrome.setEnabledSystemUIMode(
+          _isFullscreen
+              ? SystemUiMode.immersiveSticky
+              : SystemUiMode.edgeToEdge,
+        ),
+      );
+    }
   }
 
   @override
   void dispose() {
+    if (_isFullscreen && (Platform.isAndroid || Platform.isIOS)) {
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
     _loadToken++;
     _control.cancel();
     _videoCtrl?.removeListener(_onVideoTick);
@@ -443,6 +626,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     if (vp != null) {
       unawaited(vp.dispose().catchError((Object _) {}));
     }
+    _desktopVideoCtrl?.removeListener(_onDesktopVideoTick);
+    _desktopVideoCtrl?.dispose();
+    _desktopVideoCtrl = null;
     _zoomCtrl.removeListener(_onZoomChanged);
     _zoomCtrl.dispose();
     _focusNode.dispose();
@@ -462,19 +648,28 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       autofocus: true,
       onKeyEvent: (event) {
         if (event is! KeyDownEvent) return;
-        if (event.logicalKey == LogicalKeyboardKey.arrowRight && _hasNext) {
+        if (event.logicalKey == LogicalKeyboardKey.escape) {
+          if (_isFullscreen) {
+            _toggleFullscreen();
+          } else {
+            Navigator.of(context).maybePop();
+          }
+        } else if (!_isVideo &&
+            event.logicalKey == LogicalKeyboardKey.arrowRight &&
+            _hasNext) {
           _goToIndex(_currentIndex + 1);
-        } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+        } else if (!_isVideo &&
+            event.logicalKey == LogicalKeyboardKey.arrowLeft &&
             _hasPrev) {
           _goToIndex(_currentIndex - 1);
-        } else if (event.logicalKey == LogicalKeyboardKey.escape) {
-          Navigator.of(context).maybePop();
         }
       },
       child: Scaffold(
         backgroundColor: const Color(0xFF090C10),
         extendBodyBehindAppBar: !_loading && _error == null && !_isStandaloneDoc,
-        appBar: AppBar(
+        appBar: (_isFullscreen || (_isVideo && !_loading && _error == null && !_showControls))
+            ? null
+            : AppBar(
           backgroundColor: const Color(0xB8090C10),
           foregroundColor: Colors.white,
           iconTheme: const IconThemeData(color: Colors.white),
@@ -627,7 +822,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                   ),
                 ),
               ),
-              if (_hasPrev)
+              if (_hasPrev && !_isFullscreen)
                 Positioned(
                   left: 12,
                   top: 0,
@@ -644,7 +839,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                     ),
                   ),
                 ),
-              if (_hasNext)
+              if (_hasNext && !_isFullscreen)
                 Positioned(
                   right: 12,
                   top: 0,
@@ -826,7 +1021,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (_error != null) {
-      final isTooLarge = _tooLargeSpreadsheet || _tooLargePdf;
+      final isTooLarge = _tooLargeSpreadsheet || _tooLargePdf || _tooLargeZip;
+      final isInfoNotice = isTooLarge || _binaryTextFile;
       return Padding(
         padding: const EdgeInsets.all(32),
         child: ConstrainedBox(
@@ -839,8 +1035,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                     ? Icons.table_chart_outlined
                     : (_tooLargePdf
                         ? Icons.picture_as_pdf_outlined
-                        : Icons.error_outline_rounded),
-                color: isTooLarge ? Colors.amberAccent : Colors.redAccent,
+                        : (_tooLargeZip
+                            ? Icons.folder_zip_outlined
+                            : (_binaryTextFile
+                                ? Icons.description_outlined
+                                : Icons.error_outline_rounded))),
+                color: isInfoNotice ? Colors.amberAccent : Colors.redAccent,
                 size: 56,
               ),
               const SizedBox(height: 14),
@@ -849,7 +1049,11 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                     ? 'Spreadsheet is too large to open'
                     : (_tooLargePdf
                         ? 'PDF is too large to open'
-                        : 'Could not preview media'),
+                        : (_tooLargeZip
+                            ? 'Archive is too large to browse'
+                            : (_binaryTextFile
+                                ? 'Cannot preview binary file'
+                                : 'Could not preview media'))),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
@@ -867,7 +1071,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 ),
               ),
               const SizedBox(height: 22),
-              if (isTooLarge)
+              if (isInfoNotice)
                 FilledButton.icon(
                   onPressed: () => widget.onDownload(_item),
                   icon: const Icon(Icons.download_rounded),
@@ -894,6 +1098,45 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             ],
           ),
         ),
+      );
+    }
+
+    if (_isAudio) {
+      return AudioPreview(
+        item: _item,
+        streamUri: _streamUri,
+        file: _cachedFile,
+        isStreaming: _isStreaming,
+      );
+    }
+
+    if (_isTextCode) {
+      final preview = _textPreview;
+      if (preview == null) {
+        return const Center(
+          child: Text('No text loaded.',
+              style: TextStyle(color: Colors.white70)),
+        );
+      }
+      return CodePreview(
+        result: preview,
+        onDownload: () => widget.onDownload(_item),
+      );
+    }
+
+    if (_isZip) {
+      final file = _cachedFile;
+      final listing = _zipListing;
+      if (file == null || listing == null) {
+        return const Center(
+          child: Text('No archive loaded.',
+              style: TextStyle(color: Colors.white70)),
+        );
+      }
+      return ZipPreview(
+        zipFile: file,
+        listing: listing,
+        archiveName: _item.name,
       );
     }
 
@@ -1004,165 +1247,88 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       );
     }
 
-    final vp = _videoCtrl;
-    if (vp == null || !vp.value.isInitialized) {
-      // Desktop Linux/Windows fallback (video_player has no built-in Linux backend).
-      return Padding(
-        padding: const EdgeInsets.all(32),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 84,
-                height: 84,
-                decoration: BoxDecoration(
-                  color: const Color(0xFFA371F7).withValues(alpha: 0.18),
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: const Icon(
-                  Icons.movie_rounded,
-                  color: Color(0xFFA371F7),
-                  size: 44,
-                ),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                _item.name,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _isStreaming
-                    ? 'Ready to stream directly from Telegram without downloading the whole file first. Open it in your system video player (e.g., VLC / mpv).'
-                    : 'Video is ready in cache. Open it in your system video player.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white.withValues(alpha: 0.7)),
-              ),
-              const SizedBox(height: 22),
-              FilledButton.icon(
-                onPressed: _openInSystemPlayer,
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: Text(
-                  _isStreaming
-                      ? 'Stream in system player'
-                      : 'Open in system player',
-                ),
-              ),
-            ],
-          ),
-        ),
+    final dvc = _desktopVideoCtrl;
+    if (dvc != null) {
+      return VideoPlayerView(
+        item: _item,
+        backend: DesktopVideoBackend(dvc),
+        isStreaming: _isStreaming,
+        isFullscreen: _isFullscreen,
+        onToggleFullscreen: _toggleFullscreen,
+        onControlsVisibilityChanged: (v) {
+          if (mounted && _showControls != v) setState(() => _showControls = v);
+        },
+        onOpenExternal: _openInSystemPlayer,
       );
     }
 
-    final value = vp.value;
-    final isPlaying = value.isPlaying;
-    final isMuted = value.volume == 0;
-    final duration = value.duration;
-    final position = value.position;
+    final vp = _videoCtrl;
+    if (vp != null && vp.value.isInitialized) {
+      return VideoPlayerView(
+        item: _item,
+        backend: MobileVideoBackend(vp),
+        isStreaming: _isStreaming,
+        isFullscreen: _isFullscreen,
+        onToggleFullscreen: _toggleFullscreen,
+        onControlsVisibilityChanged: (v) {
+          if (mounted && _showControls != v) setState(() => _showControls = v);
+        },
+        onOpenExternal:
+            (Platform.isLinux || Platform.isWindows) ? _openInSystemPlayer : null,
+      );
+    }
 
-    return GestureDetector(
-      onTap: () => setState(() => _showControls = !_showControls),
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Center(
-            child: AspectRatio(
-              aspectRatio: (value.aspectRatio.isFinite && value.aspectRatio > 0)
-                  ? value.aspectRatio
-                  : 16 / 9,
-              child: VideoPlayer(vp),
-            ),
-          ),
-          if (value.isBuffering)
-            const CircularProgressIndicator(strokeWidth: 3),
-          if (_showControls) ...[
-            Material(
-              color: Colors.black.withValues(alpha: 0.45),
-              shape: const CircleBorder(),
-              child: IconButton(
-                iconSize: 48,
-                color: Colors.white,
-                icon: Icon(
-                  isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                ),
-                onPressed: () {
-                  if (isPlaying) {
-                    vp.pause();
-                  } else {
-                    if (position >= duration && duration > Duration.zero) {
-                      vp.seekTo(Duration.zero);
-                    }
-                    vp.play();
-                  }
-                },
+    // Windows fallback (or Linux if GStreamer plugin cannot decode this codec).
+    return Padding(
+      padding: const EdgeInsets.all(32),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 84,
+              height: 84,
+              decoration: BoxDecoration(
+                color: const Color(0xFFA371F7).withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: const Icon(
+                Icons.movie_rounded,
+                color: Color(0xFFA371F7),
+                size: 44,
               ),
             ),
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 24,
-              child: SafeArea(
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.65),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      VideoProgressIndicator(
-                        vp,
-                        allowScrubbing: true,
-                        colors: VideoProgressColors(
-                          playedColor: Theme.of(context).colorScheme.primary,
-                          bufferedColor: Colors.white.withValues(alpha: 0.3),
-                          backgroundColor: Colors.white.withValues(alpha: 0.16),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          ValueListenableBuilder<VideoPlayerValue>(
-                            valueListenable: vp,
-                            builder: (_, v, _) => Text(
-                              '${_formatDuration(v.position)} / ${_formatDuration(v.duration)}',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ),
-                          const Spacer(),
-                          IconButton(
-                            visualDensity: VisualDensity.compact,
-                            color: Colors.white,
-                            icon: Icon(
-                              isMuted
-                                  ? Icons.volume_off_rounded
-                                  : Icons.volume_up_rounded,
-                            ),
-                            onPressed: () => vp.setVolume(isMuted ? 1.0 : 0.0),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
+            const SizedBox(height: 18),
+            Text(
+              _item.name,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              _isStreaming
+                  ? 'Ready to stream directly from Telegram without downloading the whole file first. Open it in your system video player (e.g., VLC / mpv).'
+                  : 'Video is ready in cache. Open it in your system video player.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.7)),
+            ),
+            const SizedBox(height: 22),
+            FilledButton.icon(
+              onPressed: _openInSystemPlayer,
+              icon: const Icon(Icons.play_arrow_rounded),
+              label: Text(
+                _isStreaming
+                    ? 'Stream in system player'
+                    : 'Open in system player',
               ),
             ),
           ],
-        ],
+        ),
       ),
     );
   }

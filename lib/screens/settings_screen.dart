@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/telegram_session.dart';
 import '../services/format_utils.dart';
 import '../state/drive_controller.dart';
 import '../theme/app_theme.dart';
@@ -197,11 +198,161 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 subtitle: Text(
                   'Stored index: ${FormatUtils.formatBytes(controller.totalBytes)}',
                 ),
+                trailing: TextButton.icon(
+                  onPressed: controller.busy
+                      ? null
+                      : () => _showChannelSwitcher(controller),
+                  icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+                  label: const Text('Switch'),
+                ),
               ),
             ],
           ),
         ),
       ],
+    );
+  }
+
+  Future<void> _showChannelSwitcher(DriveController controller) async {
+    final currentId = controller.session?.channel?.id;
+    List<StorageChannel>? channels;
+    String? loadErr;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          if (channels == null && loadErr == null) {
+            controller.listAvailableChannels().then((list) {
+              if (ctx.mounted) setDialogState(() => channels = list);
+            }).catchError((Object e) {
+              if (ctx.mounted) setDialogState(() => loadErr = e.toString());
+            });
+          }
+
+          return AlertDialog(
+            title: const Text('Storage Workspaces'),
+            content: SizedBox(
+              width: 380,
+              child: loadErr != null
+                  ? Text('Could not load channels: $loadErr')
+                  : channels == null
+                      ? const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Center(child: CircularProgressIndicator()),
+                        )
+                      : channels!.isEmpty
+                          ? const Text('No private channels found.')
+                          : ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 320),
+                              child: ListView.builder(
+                                shrinkWrap: true,
+                                itemCount: channels!.length,
+                                itemBuilder: (_, idx) {
+                                  final ch = channels![idx];
+                                  final isCurrent = ch.id == currentId;
+                                  return ListTile(
+                                    dense: true,
+                                    leading: Icon(
+                                      isCurrent
+                                          ? Icons.check_circle_rounded
+                                          : Icons.forum_outlined,
+                                      color: isCurrent
+                                          ? Theme.of(ctx).colorScheme.primary
+                                          : null,
+                                    ),
+                                    title: Text(
+                                      ch.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                    subtitle: isCurrent
+                                        ? const Text('Active workspace')
+                                        : null,
+                                    onTap: isCurrent
+                                        ? () => Navigator.pop(ctx)
+                                        : () async {
+                                            Navigator.pop(ctx);
+                                            final ok = await controller
+                                                .switchStorageChannel(ch);
+                                            if (!mounted) return;
+                                            ScaffoldMessenger.of(context)
+                                                .showSnackBar(
+                                              SnackBar(
+                                                content: Text(
+                                                  ok
+                                                      ? 'Switched to "${ch.title}"'
+                                                      : (controller.error ??
+                                                          'Could not switch workspace'),
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                  );
+                                },
+                              ),
+                            ),
+            ),
+            actions: [
+              TextButton.icon(
+                onPressed: () async {
+                  final nameCtrl = TextEditingController(text: 'FerroGram Work');
+                  final name = await showDialog<String>(
+                    context: ctx,
+                    builder: (dCtx) => AlertDialog(
+                      title: const Text('New workspace channel'),
+                      content: TextField(
+                        controller: nameCtrl,
+                        autofocus: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Channel name',
+                        ),
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(dCtx),
+                          child: const Text('Cancel'),
+                        ),
+                        FilledButton(
+                          onPressed: () =>
+                              Navigator.pop(dCtx, nameCtrl.text.trim()),
+                          child: const Text('Create'),
+                        ),
+                      ],
+                    ),
+                  );
+                  Future<void>.delayed(
+                    const Duration(milliseconds: 350),
+                    nameCtrl.dispose,
+                  );
+                  if (name == null || name.isEmpty || !ctx.mounted) return;
+                  try {
+                    final created = await controller.createWorkspaceChannel(name);
+                    if (!ctx.mounted) return;
+                    Navigator.pop(ctx);
+                    await controller.switchStorageChannel(created);
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Created & switched to "${created.title}"')),
+                    );
+                  } catch (e) {
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Could not create channel: $e')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('New channel'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Close'),
+              ),
+            ],
+          );
+        },
+      ),
     );
   }
 

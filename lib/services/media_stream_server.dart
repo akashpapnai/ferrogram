@@ -5,9 +5,12 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:mime/mime.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/drive_item.dart';
 import '../models/telegram_session.dart';
+import 'crypto_service.dart';
 import 'telegram_service.dart';
 
 class _BlockSlice {
@@ -24,9 +27,29 @@ class _BlockSlice {
   final int sliceEnd;
 }
 
+class _EncryptedChunkSpan {
+  const _EncryptedChunkSpan({
+    required this.chunk,
+    required this.plainStart,
+    required this.plainLength,
+  });
+
+  final FileChunk chunk;
+  final int plainStart;
+  final int plainLength;
+}
+
+class _DecryptedChunkEntry {
+  _DecryptedChunkEntry({required this.file, required this.plainLength});
+
+  final File file;
+  final int plainLength;
+}
+
 /// Local loopback HTTP server (`127.0.0.1`) that translates HTTP `Range`
 /// requests (`206 Partial Content`) into 512 KB-aligned Telegram MTProto
-/// `upload.getFile` block reads.
+/// `upload.getFile` block reads (unencrypted) or on-demand, AES-256-GCM
+/// authenticated chunk reads backed by a small LRU disk cache (encrypted).
 ///
 /// Key streaming properties:
 /// - Open-ended `Range: bytes=start-` requests stream continuously to EOF
@@ -34,8 +57,11 @@ class _BlockSlice {
 /// - Continuous sliding-window parallel fetching keeps up to [_parallelBlocks]
 ///   MTProto requests in flight ahead of playback while flushing each block
 ///   immediately with socket backpressure so paused playback stops downloading.
+/// - Encrypted streams authenticate each 32 MB chunk before emitting a single
+///   plaintext byte, store at most [_maxDecryptedChunksOnDisk] chunks on disk
+///   (LRU evicted), and wipe that temp cache on [dispose].
 /// - Allows player-side buffering (`Cache-Control: private, max-age=3600`) and
-///   infers proper video MIME types for reliable demuxing.
+///   infers proper media MIME types for reliable demuxing.
 /// - Retries transient block errors cleanly before aborting a stream.
 class MediaStreamServer {
   MediaStreamServer({
@@ -43,11 +69,17 @@ class MediaStreamServer {
     required this._ensureConnected,
     required this._getChannel,
     this.maxOpenRangeBytes,
-  });
+    CryptoService? crypto,
+    this._getPassphrase,
+    Directory? decryptedCacheDir,
+  })  : _crypto = crypto ?? CryptoService(),
+        _decryptedCacheDirOverride = decryptedCacheDir;
 
   static const int _blockSize = TelegramService.partSize; // 512 KB
   // Keep smaller LRU on Android to leave RAM for MediaCodec.
   static final int _maxBlocksInMemory = Platform.isAndroid ? 32 : 96; // 16 MB / 48 MB
+  // Keep at most 3 decrypted 32 MB chunks on disk (~96 MB cap, LRU evicted).
+  static const int _maxDecryptedChunksOnDisk = 3;
   // TDLib manages parallel MTProto connections internally per fileId; sending
   // multiple concurrent offset/limit calls cancels the active download window.
   static const int _parallelBlocks = 1;
@@ -56,6 +88,9 @@ class MediaStreamServer {
   final TelegramService _telegram;
   final Future<void> Function() _ensureConnected;
   final StorageChannel? Function() _getChannel;
+  final CryptoService _crypto;
+  final String? Function()? _getPassphrase;
+  final Directory? _decryptedCacheDirOverride;
 
   /// Optional cap for open-ended Range requests (defaults to full remaining
   /// file so video players never stall hitting artificial chunk boundaries).
@@ -63,14 +98,18 @@ class MediaStreamServer {
 
   HttpServer? _server;
   bool _disposed = false;
+  Directory? _decryptedCacheDir;
   final Map<String, DriveItem> _items = {};
   final LinkedHashMap<String, Uint8List> _blockCache =
       LinkedHashMap<String, Uint8List>();
   final Map<String, Future<Uint8List>> _inFlight = {};
+  final LinkedHashMap<String, _DecryptedChunkEntry> _decryptedChunkCache =
+      LinkedHashMap<String, _DecryptedChunkEntry>();
+  final Map<String, Future<_DecryptedChunkEntry>> _decryptedInFlight = {};
   int _activeStreams = 0;
   DateTime? _lastStreamActivity;
 
-  /// Returns `true` while a video stream request is open or recently active,
+  /// Returns `true` while a media stream request is open or recently active,
   /// allowing background sync polls to avoid interrupting MTProto throughput.
   bool get hasActiveStreams {
     if (_activeStreams > 0) return true;
@@ -79,14 +118,20 @@ class MediaStreamServer {
     return DateTime.now().difference(last) < const Duration(seconds: 10);
   }
 
-  /// Registers [item], starts non-blocking head/tail prewarming, and returns a
-  /// loopback URL the video player can stream from.
+  /// Registers [item], starts non-blocking head prewarming, and returns a
+  /// loopback URL the media player can stream from.
   Future<Uri> registerAndGetStreamUri(DriveItem item) async {
     if (_disposed) {
       throw StateError('MediaStreamServer has been disposed.');
     }
-    if (item.encrypted) {
-      throw UnsupportedError('Encrypted media cannot be streamed directly.');
+    final hasEncrypted = item.encrypted || item.chunks.any((c) => c.encrypted);
+    if (hasEncrypted) {
+      final pass = _getPassphrase?.call();
+      if (pass == null || pass.isEmpty) {
+        throw StateError(
+          'This file is AES-256-GCM encrypted. Set your passphrase in Settings before streaming.',
+        );
+      }
     }
     await _ensureStarted();
     final server = _server;
@@ -95,7 +140,9 @@ class MediaStreamServer {
     }
     _items[item.id] = item;
     _lastStreamActivity = DateTime.now();
-    _prewarmItem(item);
+    if (!hasEncrypted) {
+      _prewarmItem(item);
+    }
     final encodedName = Uri.encodeComponent(item.name);
     return Uri.parse(
         'http://127.0.0.1:${server.port}/stream/${item.id}/$encodedName');
@@ -241,6 +288,22 @@ class MediaStreamServer {
           onError: (_) => clientClosed = true,
         ),
       );
+
+      final hasEncrypted = item.encrypted || item.chunks.any((c) => c.encrypted);
+      if (hasEncrypted) {
+        await _streamEncryptedRange(
+          request: request,
+          item: item,
+          channel: channel,
+          start: start,
+          end: end,
+          isClientClosed: () => clientClosed,
+        );
+        if (!clientClosed) {
+          await request.response.close();
+        }
+        return;
+      }
 
       // Build ordered block slices across FerroGram's ordered chunks.
       final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
@@ -434,13 +497,176 @@ class MediaStreamServer {
     return future;
   }
 
+  List<_EncryptedChunkSpan> _buildEncryptedSpans(DriveItem item) {
+    final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
+    final totalRaw = ordered.fold<int>(0, (s, c) => s + c.size);
+    final encCount = ordered.where((c) => c.encrypted || item.encrypted).length;
+    final hasHeaderOverhead =
+        encCount > 0 && totalRaw >= item.size + encCount * CryptoService.headerLength;
+
+    final spans = <_EncryptedChunkSpan>[];
+    var cursor = 0;
+    for (final chunk in ordered) {
+      final isEnc = chunk.encrypted || item.encrypted;
+      final plainLen = (isEnc && hasHeaderOverhead)
+          ? max(0, chunk.size - CryptoService.headerLength)
+          : chunk.size;
+      spans.add(
+        _EncryptedChunkSpan(
+          chunk: chunk,
+          plainStart: cursor,
+          plainLength: plainLen,
+        ),
+      );
+      cursor += plainLen;
+    }
+    return spans;
+  }
+
+  Future<void> _streamEncryptedRange({
+    required HttpRequest request,
+    required DriveItem item,
+    required StorageChannel channel,
+    required int start,
+    required int end,
+    required bool Function() isClientClosed,
+  }) async {
+    final passphrase = _getPassphrase?.call();
+    if (passphrase == null || passphrase.isEmpty) {
+      throw StateError('Missing encryption passphrase for streaming.');
+    }
+
+    final spans = _buildEncryptedSpans(item);
+    for (final span in spans) {
+      if (isClientClosed() || _disposed) return;
+      final spanEnd = span.plainStart + span.plainLength - 1;
+      if (spanEnd < start) continue;
+      if (span.plainStart > end) break;
+
+      final entry = await _getDecryptedChunkFile(
+        item: item,
+        channel: channel,
+        chunk: span.chunk,
+        passphrase: passphrase,
+      );
+      _lastStreamActivity = DateTime.now();
+      if (isClientClosed() || _disposed) return;
+
+      final readFrom = max(start, span.plainStart) - span.plainStart;
+      final readToExclusive =
+          min(end, spanEnd) - span.plainStart + 1;
+      final clampedEnd = min(entry.plainLength, readToExclusive);
+      if (clampedEnd <= readFrom) continue;
+
+      await for (final bytes in entry.file.openRead(readFrom, clampedEnd)) {
+        if (isClientClosed() || _disposed) return;
+        request.response.add(bytes);
+        await request.response.flush();
+        _lastStreamActivity = DateTime.now();
+      }
+    }
+  }
+
+  Future<Directory> _ensureDecryptedCacheDir() async {
+    final existing = _decryptedCacheDir;
+    if (existing != null) return existing;
+    final base = _decryptedCacheDirOverride ??
+        Directory(p.join(
+            (await getTemporaryDirectory()).path, 'ferrogram_stream_cache'));
+    await base.create(recursive: true);
+    _decryptedCacheDir = base;
+    return base;
+  }
+
+  Future<_DecryptedChunkEntry> _getDecryptedChunkFile({
+    required DriveItem item,
+    required StorageChannel channel,
+    required FileChunk chunk,
+    required String passphrase,
+  }) {
+    final key = '${channel.id}:${item.id}:${chunk.messageId}';
+    final cached = _decryptedChunkCache.remove(key);
+    if (cached != null) {
+      if (cached.file.existsSync()) {
+        _decryptedChunkCache[key] = cached;
+        return Future.value(cached);
+      }
+    }
+
+    final existing = _decryptedInFlight[key];
+    if (existing != null) return existing;
+
+    final future = () async {
+      final cacheDir = await _ensureDecryptedCacheDir();
+      final localPath = await _telegram.downloadMessageDocumentToLocalPath(
+        channel: channel,
+        messageId: chunk.messageId,
+      );
+      if (_disposed) {
+        throw StateError('MediaStreamServer has been disposed.');
+      }
+      final rawFile = File(localPath);
+      final rawBytes = await rawFile.readAsBytes();
+      final needsDecrypt =
+          chunk.encrypted || item.encrypted || _crypto.isEncryptedBlob(rawBytes);
+      final plainBytes =
+          needsDecrypt ? await _crypto.decrypt(rawBytes, passphrase) : rawBytes;
+
+      final safeId = item.id.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+      final outFile =
+          File(p.join(cacheDir.path, '${safeId}_${chunk.messageId}.dec'));
+      final tmpFile = File('${outFile.path}.part');
+      await tmpFile.writeAsBytes(plainBytes, flush: true);
+      if (_disposed) {
+        await tmpFile.delete().catchError((Object _) => tmpFile);
+        throw StateError('MediaStreamServer has been disposed.');
+      }
+      await tmpFile.rename(outFile.path);
+
+      final entry = _DecryptedChunkEntry(
+        file: outFile,
+        plainLength: plainBytes.length,
+      );
+      _decryptedChunkCache[key] = entry;
+      while (_decryptedChunkCache.length > _maxDecryptedChunksOnDisk) {
+        final oldestKey = _decryptedChunkCache.keys.first;
+        final oldest = _decryptedChunkCache.remove(oldestKey);
+        if (oldest != null) {
+          unawaited(oldest.file.delete().catchError((Object _) => oldest.file));
+        }
+      }
+      return entry;
+    }()
+        .whenComplete(() {
+      _decryptedInFlight.remove(key);
+    });
+
+    _decryptedInFlight[key] = future;
+    return future;
+  }
+
   Future<void> dispose() async {
     _disposed = true;
     _blockCache.clear();
     _inFlight.clear();
+    final entries = _decryptedChunkCache.values.toList();
+    _decryptedChunkCache.clear();
+    _decryptedInFlight.clear();
     _items.clear();
     final server = _server;
     _server = null;
     await server?.close(force: true);
+    for (final e in entries) {
+      try {
+        if (await e.file.exists()) await e.file.delete();
+      } catch (_) {}
+    }
+    final cacheDir = _decryptedCacheDir;
+    _decryptedCacheDir = null;
+    if (cacheDir != null && _decryptedCacheDirOverride == null) {
+      try {
+        if (await cacheDir.exists()) await cacheDir.delete(recursive: true);
+      } catch (_) {}
+    }
   }
 }

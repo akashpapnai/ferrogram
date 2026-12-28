@@ -3,20 +3,44 @@ import 'dart:typed_data';
 
 import 'package:ferrogram/models/drive_item.dart';
 import 'package:ferrogram/models/telegram_session.dart';
+import 'package:ferrogram/services/crypto_service.dart';
 import 'package:ferrogram/services/media_stream_server.dart';
 import 'package:ferrogram/services/telegram_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeTelegramService extends TelegramService {
-  _FakeTelegramService(this.chunksByMsg, {this.failOnceKey, this.emptyKey});
+  _FakeTelegramService(
+    this.chunksByMsg, {
+    this.failOnceKey,
+    this.emptyKey,
+    this.tempDir,
+  });
 
   final Map<int, Uint8List> chunksByMsg;
   final String? failOnceKey;
   final String? emptyKey;
+  final Directory? tempDir;
   final Set<String> _failedOnce = {};
+  final List<int> downloadedMessageIds = [];
   int blockCalls = 0;
   int activeCalls = 0;
   int maxConcurrentCalls = 0;
+
+  @override
+  Future<String> downloadMessageDocumentToLocalPath({
+    required StorageChannel channel,
+    required int messageId,
+    void Function(int received, int total)? onProgress,
+    void Function(int seconds)? onFloodWait,
+    Future<void> Function()? checkpoint,
+  }) async {
+    downloadedMessageIds.add(messageId);
+    final dir = tempDir ?? Directory.systemTemp;
+    final file = File('${dir.path}/tg_fake_$messageId.bin');
+    final data = chunksByMsg[messageId] ?? Uint8List(0);
+    await file.writeAsBytes(data, flush: true);
+    return file.path;
+  }
 
   @override
   Future<Uint8List> downloadDocumentBlock({
@@ -202,5 +226,87 @@ void main() {
     final res = await req.close();
 
     await expectLater(_readAll(res), throwsA(isA<HttpException>()));
+  });
+
+  test('streams encrypted multi-chunk media and seeks across chunk boundary',
+      () async {
+    final tmpDir = await Directory.systemTemp.createTemp('fg_enc_stream_test');
+    final cacheDir = await Directory.systemTemp.createTemp('fg_enc_cache_test');
+    addTearDown(() async {
+      if (await tmpDir.exists()) await tmpDir.delete(recursive: true);
+      if (await cacheDir.exists()) await cacheDir.delete(recursive: true);
+    });
+
+    final crypto = CryptoService();
+    const passphrase = 'correct-horse-battery-staple';
+    final plain0 = _patternBytes(600 * 1024, 11);
+    final plain1 = _patternBytes(400 * 1024, 23);
+    final enc0 = await crypto.encrypt(plain0, passphrase);
+    final enc1 = await crypto.encrypt(plain1, passphrase);
+
+    final fakeTg = _FakeTelegramService(
+      {501: enc0, 502: enc1},
+      tempDir: tmpDir,
+    );
+    String? activePass = passphrase;
+    final server = MediaStreamServer(
+      telegram: fakeTg,
+      ensureConnected: () async {},
+      getChannel: () => channel,
+      crypto: crypto,
+      getPassphrase: () => activePass,
+      decryptedCacheDir: cacheDir,
+    );
+    addTearDown(server.dispose);
+
+    final now = DateTime.now().toUtc();
+    final item = DriveItem(
+      id: 'enc_vid_1',
+      name: 'secret.mp4',
+      type: DriveItemType.file,
+      size: plain0.length + plain1.length,
+      mimeType: 'video/mp4',
+      encrypted: true,
+      chunks: [
+        FileChunk(index: 0, messageId: 501, size: enc0.length, encrypted: true),
+        FileChunk(index: 1, messageId: 502, size: enc1.length, encrypted: true),
+      ],
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    // Rejects missing passphrase cleanly.
+    activePass = null;
+    await expectLater(
+      server.registerAndGetStreamUri(item),
+      throwsA(isA<StateError>()),
+    );
+
+    activePass = passphrase;
+    final uri = await server.registerAndGetStreamUri(item);
+    final client = HttpClient();
+    addTearDown(() => client.close(force: true));
+
+    // Seeking directly into chunk 1 downloads ONLY chunk 1 (not chunk 0).
+    final seekStart = plain0.length + 100;
+    final seekEnd = plain0.length + 1099;
+    final seekReq = await client.getUrl(uri);
+    seekReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$seekStart-$seekEnd');
+    final seekRes = await seekReq.close();
+    expect(seekRes.statusCode, HttpStatus.partialContent);
+    final seekBytes = await _readAll(seekRes);
+    expect(seekBytes, equals(plain1.sublist(100, 1100)));
+    expect(fakeTg.downloadedMessageIds, equals([502]));
+
+    // Full stream reads both chunks seamlessly and reuses cached chunk 1.
+    final req = await client.getUrl(uri);
+    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+    final res = await req.close();
+    expect(res.statusCode, HttpStatus.partialContent);
+    final all = await _readAll(res);
+    expect(all.length, plain0.length + plain1.length);
+    expect(all.sublist(0, plain0.length), equals(plain0));
+    expect(all.sublist(plain0.length), equals(plain1));
+    expect(fakeTg.downloadedMessageIds, equals([502, 501]));
   });
 }

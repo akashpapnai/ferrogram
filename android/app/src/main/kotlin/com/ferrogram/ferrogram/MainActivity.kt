@@ -11,6 +11,7 @@ import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -37,6 +38,32 @@ class MainActivity : FlutterActivity() {
                     "moveToBackground" -> {
                         moveTaskToBack(true)
                         result.success(null)
+                    }
+                    "shareFile" -> {
+                        val filePath = call.argument<String>("path")
+                        val mimeType = call.argument<String>("mimeType") ?: "*/*"
+                        val title = call.argument<String>("title") ?: "Share file"
+                        if (filePath.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "Missing file path", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val file = File(filePath)
+                            val uri = FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                file
+                            )
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = mimeType
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            startActivity(Intent.createChooser(intent, title))
+                            result.success(null)
+                        } catch (e: Exception) {
+                            result.error("SHARE_FAILED", e.message, null)
+                        }
                     }
                     else -> result.notImplemented()
                 }
