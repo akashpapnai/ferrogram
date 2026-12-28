@@ -319,6 +319,38 @@ jobs:
           Remove-Item "out\*.wixpdb" -ErrorAction SilentlyContinue
           Get-ChildItem out/
 
+      - name: Build Windows MSIX (Microsoft Store)
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $numVer = ($ver.TrimStart('v') -split '[-+]')[0]
+          $msixVer = "$numVer.0"
+          $pubspec = Get-Content -Raw pubspec.yaml
+          $hasConfig = ($env:MSIX_IDENTITY_NAME -and $env:MSIX_PUBLISHER -and $env:MSIX_PUBLISHER_DISPLAY_NAME) -or `
+            ($pubspec -notmatch 'YOUR_IDENTITY_NAME' -and $pubspec -notmatch 'YOUR_PUBLISHER_GUID' -and $pubspec -notmatch 'YOUR_PUBLISHER_DISPLAY_NAME')
+          if (-not $hasConfig) {
+            Write-Warning "Skipping MSIX build: set MSIX_IDENTITY_NAME, MSIX_PUBLISHER, and MSIX_PUBLISHER_DISPLAY_NAME repo variables (or update msix_config in pubspec.yaml)."
+            exit 0
+          }
+          $argsList = @(
+            'run', 'msix:create',
+            '--store',
+            '--build-windows', 'false',
+            '--version', $msixVer,
+            '--output-path', 'out',
+            '--output-name', "ferrogram-$ver-windows-x64"
+          )
+          if ($env:MSIX_IDENTITY_NAME) { $argsList += @('--identity-name', $env:MSIX_IDENTITY_NAME) }
+          if ($env:MSIX_PUBLISHER) { $argsList += @('--publisher', $env:MSIX_PUBLISHER) }
+          if ($env:MSIX_PUBLISHER_DISPLAY_NAME) { $argsList += @('--publisher-display-name', $env:MSIX_PUBLISHER_DISPLAY_NAME) }
+          dart @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem out/
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
@@ -426,6 +458,7 @@ jobs:
             | **Linux (DEB)** | `ferrogram-${{ needs.prepare.outputs.version }}-linux-amd64.deb` | Debian / Ubuntu package (`sudo apt install ./ferrogram-*.deb`) |
             | **Windows Setup** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe` | Unsigned installer (Inno Setup) |
             | **Windows MSI** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.msi` | Unsigned MSI package (WiX) |
+            | **Windows MSIX** | `ferrogram-${{ needs.prepare.outputs.version }}-windows-x64.msix` | Microsoft Store package (built when MSIX identity is configured) |
             | **macOS** | `ferrogram-${{ needs.prepare.outputs.version }}-macos.dmg` | Ad-hoc signed; right-click → Open or remove quarantine if Gatekeeper warns |
             | **iOS (unsigned)** | `ferrogram-${{ needs.prepare.outputs.version }}-ios-unsigned.ipa` | Unsigned IPA for sideloading (AltStore / Sideloadly / TrollStore) |
             | **Checksums** | `SHA256SUMS.txt` | Verify integrity of downloaded files |
