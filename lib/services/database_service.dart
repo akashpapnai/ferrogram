@@ -10,7 +10,7 @@ import '../models/drive_item.dart';
 /// Cross-platform SQLite metadata index for FerroGram.
 /// Uses `sqflite_common_ffi` on Windows/Linux/macOS and native `sqflite` on Android/iOS.
 class DatabaseService {
-  static const int _schemaVersion = 5;
+  static const int _schemaVersion = 6;
   static const String _dbFileName = 'ferrogram_index.db';
   static const String _table = 'drive_items';
   static const String _tombstonesTable = 'index_tombstones';
@@ -69,6 +69,8 @@ class DatabaseService {
             encrypted INTEGER NOT NULL DEFAULT 0,
             starred INTEGER NOT NULL DEFAULT 0,
             pinned_offline INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            color_hex TEXT,
             chunks_json TEXT NOT NULL DEFAULT '[]',
             revisions_json TEXT NOT NULL DEFAULT '[]',
             created_at INTEGER NOT NULL,
@@ -164,6 +166,14 @@ class DatabaseService {
             'CREATE INDEX IF NOT EXISTS idx_drive_items_encrypted ON $_table(encrypted, type, deleted_at)',
           );
         }
+        if (oldVersion < 6) {
+          await db.execute(
+            "ALTER TABLE $_table ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+          );
+          await db.execute(
+            'ALTER TABLE $_table ADD COLUMN color_hex TEXT',
+          );
+        }
       },
     );
   }
@@ -189,6 +199,8 @@ class DatabaseService {
               encrypted INTEGER NOT NULL DEFAULT 0,
               starred INTEGER NOT NULL DEFAULT 0,
               pinned_offline INTEGER NOT NULL DEFAULT 0,
+              tags_json TEXT NOT NULL DEFAULT '[]',
+              color_hex TEXT,
               chunks_json TEXT NOT NULL DEFAULT '[]',
               revisions_json TEXT NOT NULL DEFAULT '[]',
               created_at INTEGER NOT NULL,
@@ -603,11 +615,58 @@ class DatabaseService {
     final escaped = _escapeLike(query);
     final rows = await db.query(
       _table,
-      where: r"deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
-      whereArgs: ['%$escaped%'],
+      where:
+          r"deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\' OR LOWER(tags_json) LIKE ? ESCAPE '\')",
+      whereArgs: ['%$escaped%', '%$escaped%'],
       orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
     );
     return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  /// Returns all unique tag labels across active (non-trashed) items.
+  Future<List<String>> listAllTags() async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      columns: const ['tags_json'],
+      where: "deleted_at IS NULL AND tags_json != '[]'",
+    );
+    final byLower = <String, String>{};
+    for (final row in rows) {
+      final raw = row['tags_json'] as String?;
+      if (raw == null || raw.length <= 2) continue;
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          for (final t in decoded.whereType<String>()) {
+            final clean = t.trim();
+            if (clean.isNotEmpty) {
+              byLower.putIfAbsent(clean.toLowerCase(), () => clean);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    final out = byLower.values.toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return out;
+  }
+
+  /// Lists all active items tagged with [tag] (case-insensitive).
+  Future<List<DriveItem>> listByTag(String tag) async {
+    final db = await _database();
+    final targetLower = tag.trim().toLowerCase();
+    final escaped = _escapeLike(targetLower);
+    final rows = await db.query(
+      _table,
+      where: r"deleted_at IS NULL AND LOWER(tags_json) LIKE ? ESCAPE '\'",
+      whereArgs: ['%$escaped%'],
+      orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
+    );
+    return rows
+        .map(DriveItem.fromDbMap)
+        .where((i) => i.tags.any((t) => t.toLowerCase() == targetLower))
+        .toList();
   }
 
   Future<List<DriveItem>> listTrashedTopLevel({String? query}) async {

@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:tdlib/td_lifecycle.dart';
@@ -90,6 +92,7 @@ class TelegramService {
   static td.Tdlib? _sharedTdlib;
   static Future<td.Tdlib>? _tdlibInitFuture;
   static TdLifecycle? _sharedLifecycle;
+  static AppLifecycleListener? _sharedExitListener;
 
   final CryptoService _crypto;
   final Random _random = Random.secure();
@@ -169,7 +172,23 @@ class TelegramService {
           const td.SetLogVerbosityLevel(newVerbosityLevel: 1),
         );
       } catch (_) {}
-      _sharedLifecycle ??= TdLifecycle(runtime);
+      // Disable TdLifecycle's built-in closeOnExit because TdFfiTransport.close()
+      // blocks waiting for the idle receive isolate's td_receive(1.0) timeout
+      // (~1s lag on Linux/macOS/Windows close button). Instead, flush every
+      // active TDLib client cleanly here and exit immediately once closed.
+      _sharedLifecycle ??= TdLifecycle(runtime, closeOnExit: false);
+      _sharedExitListener ??= AppLifecycleListener(
+        onExitRequested: () async {
+          try {
+            final clients = runtime.clients.toList();
+            if (clients.isNotEmpty) {
+              await Future.wait(clients.map((c) => c.close()))
+                  .timeout(const Duration(milliseconds: 500));
+            }
+          } catch (_) {}
+          return AppExitResponse.exit;
+        },
+      );
       _sharedTdlib = runtime;
       return runtime;
     }();

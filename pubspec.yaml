@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.1.0+2
+version: 1.2.0+3
 
 environment:
   sdk: ^3.13.5
@@ -51,6 +51,7 @@ dependencies:
   receive_sharing_intent: ^1.9.0
   flutter_foreground_task: ^11.0.3
   video_player: ^2.14.1
+  audioplayers: ^6.8.1
   pdfrx: ^3.0.0
   archive: ^4.8.0
   xml: ^7.1.0
@@ -70,6 +71,7 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+  msix: ^3.18.0
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -84,6 +86,20 @@ flutter:
 
   assets:
     - assets/images/ferrogram_logo.png
+
+# Microsoft Store MSIX packaging configuration.
+# Replace identity_name, publisher, and publisher_display_name with the exact
+# values from Microsoft Partner Center -> Product management -> Product identity.
+msix_config:
+  display_name: FerroGram
+  publisher_display_name: YOUR_PUBLISHER_DISPLAY_NAME
+  identity_name: YOUR_IDENTITY_NAME
+  publisher: CN=YOUR_PUBLISHER_GUID
+  msix_version: 1.2.0.0
+  logo_path: assets/images/ferrogram_logo.png
+  capabilities: internetClient
+  architecture: x64
+  store: true
 
   # To add assets to your application, add an assets section, like this:
   # assets:

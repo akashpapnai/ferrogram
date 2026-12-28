@@ -23,7 +23,8 @@ class CryptoService {
   static const int _saltLength = 16;
   static const int _nonceLength = 12;
   static const int _macLength = 16;
-  static const int _headerLength = 4 + 1 + _saltLength + _nonceLength + _macLength;
+  static const int headerLength = 4 + 1 + _saltLength + _nonceLength + _macLength;
+  static const int _headerLength = headerLength;
   static const int _pbkdf2Iterations = 100000;
 
   final Random _random = Random.secure();

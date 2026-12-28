@@ -184,12 +184,15 @@ class DriveItem {
     this.encrypted = false,
     this.starred = false,
     this.pinnedOffline = false,
+    this.tags = const [],
+    this.colorHex,
     this.chunks = const [],
     this.revisions = const [],
     this.deletedAt,
   });
 
   static const int maxRevisions = 10;
+  static const int maxTags = 20;
 
   final String id;
   final String? parentId;
@@ -202,6 +205,9 @@ class DriveItem {
   final bool starred;
   /// Device-local flag indicating this file is stored persistently for offline access.
   final bool pinnedOffline;
+  final List<String> tags;
+  /// Optional hex color override for folders (e.g. `#3FB950`).
+  final String? colorHex;
   final List<FileChunk> chunks;
   final List<FileRevision> revisions;
   final DateTime createdAt;
@@ -211,6 +217,21 @@ class DriveItem {
   bool get isFolder => type == DriveItemType.folder;
   bool get isFile => type == DriveItemType.file;
   bool get isTrashed => deletedAt != null;
+
+  static List<String> normalizeTags(Iterable<String> raw) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final entry in raw) {
+      final clean = entry.trim().replaceAll(RegExp(r'\s+'), ' ');
+      if (clean.isEmpty) continue;
+      final limited = clean.length > 32 ? clean.substring(0, 32) : clean;
+      if (seen.add(limited.toLowerCase())) {
+        out.add(limited);
+        if (out.length >= maxTags) break;
+      }
+    }
+    return out;
+  }
 
   DriveItem copyWith({
     String? id,
@@ -224,6 +245,9 @@ class DriveItem {
     bool? encrypted,
     bool? starred,
     bool? pinnedOffline,
+    List<String>? tags,
+    String? colorHex,
+    bool clearColorHex = false,
     List<FileChunk>? chunks,
     List<FileRevision>? revisions,
     DateTime? createdAt,
@@ -242,6 +266,8 @@ class DriveItem {
       encrypted: encrypted ?? this.encrypted,
       starred: starred ?? this.starred,
       pinnedOffline: pinnedOffline ?? this.pinnedOffline,
+      tags: tags ?? this.tags,
+      colorHex: clearColorHex ? null : (colorHex ?? this.colorHex),
       chunks: chunks ?? this.chunks,
       revisions: revisions ?? this.revisions,
       createdAt: createdAt ?? this.createdAt,
@@ -261,6 +287,8 @@ class DriveItem {
         'encrypted': encrypted ? 1 : 0,
         'starred': starred ? 1 : 0,
         'pinned_offline': pinnedOffline ? 1 : 0,
+        'tags_json': jsonEncode(tags),
+        'color_hex': colorHex,
         'chunks_json': jsonEncode(chunks.map((c) => c.toJson()).toList()),
         'revisions_json': jsonEncode(revisions.map((r) => r.toJson()).toList()),
         'created_at': createdAt.toUtc().millisecondsSinceEpoch,
@@ -307,6 +335,18 @@ class DriveItem {
       }
     }
 
+    final rawTags = map['tags_json'] as String?;
+    List<String> parsedTags = const <String>[];
+    if (rawTags != null && rawTags.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawTags);
+        if (decoded is List) {
+          parsedTags = normalizeTags(decoded.whereType<String>());
+        }
+      } catch (_) {}
+    }
+    final rawColor = map['color_hex'] as String?;
+
     final deletedMs = (map['deleted_at'] as num?)?.toInt();
     final createdMs = (map['created_at'] as num?)?.toInt() ?? 0;
     final updatedMs = (map['updated_at'] as num?)?.toInt() ?? createdMs;
@@ -324,6 +364,8 @@ class DriveItem {
       encrypted: ((map['encrypted'] as num?)?.toInt() ?? 0) == 1,
       starred: ((map['starred'] as num?)?.toInt() ?? 0) == 1,
       pinnedOffline: ((map['pinned_offline'] as num?)?.toInt() ?? 0) == 1,
+      tags: parsedTags,
+      colorHex: (rawColor != null && rawColor.isNotEmpty) ? rawColor : null,
       chunks: parsedChunks,
       revisions: parsedRevisions,
       createdAt: DateTime.fromMillisecondsSinceEpoch(createdMs, isUtc: true),
@@ -344,6 +386,8 @@ class DriveItem {
         if (sha256 != null) 'sha256': sha256,
         if (encrypted) 'encrypted': encrypted,
         if (starred) 'starred': starred,
+        if (tags.isNotEmpty) 'tags': tags,
+        if (colorHex != null) 'colorHex': colorHex,
         if (chunks.isNotEmpty) 'chunks': chunks.map((c) => c.toJson()).toList(),
         if (revisions.isNotEmpty)
           'revisions': revisions.map((r) => r.toJson()).toList(),
@@ -355,9 +399,11 @@ class DriveItem {
   factory DriveItem.fromJson(Map<String, dynamic> json) {
     final chunksJson = (json['chunks'] as List<dynamic>?) ?? const [];
     final revisionsJson = (json['revisions'] as List<dynamic>?) ?? const [];
+    final tagsJson = (json['tags'] as List<dynamic>?) ?? const [];
     final deletedRaw = json['deletedAt'] as String?;
     final createdRaw = json['createdAt'] as String?;
     final updatedRaw = json['updatedAt'] as String?;
+    final colorRaw = json['colorHex'] as String?;
     final nowUtc = DateTime.now().toUtc();
     final createdAt =
         (createdRaw == null ? null : DateTime.tryParse(createdRaw))?.toUtc() ??
@@ -396,6 +442,8 @@ class DriveItem {
       sha256: json['sha256'] as String?,
       encrypted: (json['encrypted'] as bool?) ?? false,
       starred: (json['starred'] as bool?) ?? false,
+      tags: normalizeTags(tagsJson.whereType<String>()),
+      colorHex: (colorRaw != null && colorRaw.isNotEmpty) ? colorRaw : null,
       chunks: parsedChunks,
       revisions: parsedRevisions,
       createdAt: createdAt,

@@ -8,15 +8,21 @@ import '../screens/markdown_editor_screen.dart';
 import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
 import '../services/pptx_codec.dart';
+import '../services/text_preview_service.dart';
 import '../services/xlsx_codec.dart';
+import '../services/zip_service.dart';
 import 'context_menu.dart';
 
 enum DriveItemAction {
   open,
+  openWith,
   select,
   download,
+  downloadAsZip,
   toggleStar,
   toggleOffline,
+  editTags,
+  setFolderColor,
   versionHistory,
   rename,
   move,
@@ -24,6 +30,15 @@ enum DriveItemAction {
   delete,
   restore,
   deleteForever,
+}
+
+Color? parseFolderColorHex(String? hex) {
+  if (hex == null || hex.isEmpty) return null;
+  final clean = hex.startsWith('#') ? hex.substring(1) : hex;
+  if (clean.length != 6) return null;
+  final val = int.tryParse(clean, radix: 16);
+  if (val == null) return null;
+  return Color(0xFF000000 | val);
 }
 
 Future<void> showDriveItemContextMenu({
@@ -69,10 +84,20 @@ Future<void> showDriveItemContextMenu({
       isWordDoc || isExcelDoc || isPowerPointDoc || isMarkdownDoc;
   final isPdf = item.isFile &&
       (lowerMime == 'application/pdf' || lowerName.endsWith('.pdf'));
+  final isZip = item.isFile &&
+      ZipService.isZipFile(mimeType: item.mimeType, fileName: item.name);
+  final isTextCode = item.isFile &&
+      TextPreviewService.isTextOrCode(
+        mimeType: item.mimeType,
+        fileName: item.name,
+      );
   final canPreview = item.isFile &&
       (isPdf ||
+          isZip ||
+          isTextCode ||
           cat == StorageCategory.images ||
-          cat == StorageCategory.videos);
+          cat == StorageCategory.videos ||
+          cat == StorageCategory.audio);
 
   final selected = await showFerroContextMenu<DriveItemAction>(
     context: context,
@@ -131,11 +156,36 @@ Future<void> showDriveItemContextMenu({
                 icon: Icons.check_circle_outline_rounded,
                 label: 'Select',
               ),
+            if (item.isFolder)
+              const FerroMenuEntry(
+                value: DriveItemAction.downloadAsZip,
+                icon: Icons.folder_zip_outlined,
+                label: 'Download as ZIP',
+              ),
+            if (item.isFile)
+              FerroMenuEntry(
+                value: DriveItemAction.openWith,
+                icon: Platform.isAndroid
+                    ? Icons.share_outlined
+                    : Icons.open_in_new_rounded,
+                label: Platform.isAndroid ? 'Share…' : 'Open with…',
+              ),
             if (item.isFile)
               const FerroMenuEntry(
                 value: DriveItemAction.download,
                 icon: Icons.download_rounded,
                 label: 'Download',
+              ),
+            FerroMenuEntry(
+              value: DriveItemAction.editTags,
+              icon: Icons.label_outline_rounded,
+              label: item.tags.isEmpty ? 'Add tags…' : 'Tags (${item.tags.length})…',
+            ),
+            if (item.isFolder)
+              const FerroMenuEntry(
+                value: DriveItemAction.setFolderColor,
+                icon: Icons.palette_outlined,
+                label: 'Folder color…',
               ),
             FerroMenuEntry(
               value: DriveItemAction.toggleStar,
@@ -349,12 +399,15 @@ class _DriveItemTileState extends State<DriveItemTile> {
       isFolder: item.isFolder,
       fileName: item.name,
     );
-    final iconColor = FormatUtils.colorForMime(
-      item.mimeType,
-      isFolder: item.isFolder,
-      fileName: item.name,
-      folderColor: theme.colorScheme.primary,
-    );
+    final customFolderColor =
+        item.isFolder ? parseFolderColorHex(item.colorHex) : null;
+    final iconColor = customFolderColor ??
+        FormatUtils.colorForMime(
+          item.mimeType,
+          isFolder: item.isFolder,
+          fileName: item.name,
+          folderColor: theme.colorScheme.primary,
+        );
     final thumb = widget.thumbnailFile;
     final selected = widget.selected;
     final showCheckbox =
@@ -679,6 +732,13 @@ class _DriveItemTileState extends State<DriveItemTile> {
                                 style: theme.textTheme.bodySmall,
                               ),
                             ),
+                            if (item.tags.isNotEmpty) ...[
+                              const SizedBox(height: 5),
+                              Padding(
+                                padding: const EdgeInsets.only(right: 10),
+                                child: _tagChipsRow(theme, item.tags, maxVisible: 2),
+                              ),
+                            ],
                           ],
                         ),
                       ),
@@ -878,13 +938,23 @@ class _DriveItemTileState extends State<DriveItemTile> {
                   ],
                 ],
               ),
-              subtitle: Text(
-                item.isFolder
-                    ? 'Folder · ${FormatUtils.formatDate(item.updatedAt)}'
-                    : '${FormatUtils.formatBytes(item.size)}'
-                        '${item.chunks.length > 1 ? ' · ${item.chunks.length} chunks' : ''}'
-                        ' · ${FormatUtils.formatDate(item.updatedAt)}',
-                style: theme.textTheme.bodySmall,
+              subtitle: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    item.isFolder
+                        ? 'Folder · ${FormatUtils.formatDate(item.updatedAt)}'
+                        : '${FormatUtils.formatBytes(item.size)}'
+                            '${item.chunks.length > 1 ? ' · ${item.chunks.length} chunks' : ''}'
+                            ' · ${FormatUtils.formatDate(item.updatedAt)}',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                  if (item.tags.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    _tagChipsRow(theme, item.tags, maxVisible: 3),
+                  ],
+                ],
               ),
               trailing: widget.selectionMode
                   ? const SizedBox(width: 12)
@@ -893,6 +963,57 @@ class _DriveItemTileState extends State<DriveItemTile> {
           ),
         ),
       ),
+    );
+  }
+
+  Widget _tagChipsRow(
+    ThemeData theme,
+    List<String> tags, {
+    required int maxVisible,
+  }) {
+    final visible = tags.take(maxVisible).toList();
+    final extra = tags.length - visible.length;
+    final chipBg = theme.colorScheme.primary.withValues(alpha: 0.13);
+    final chipFg = theme.colorScheme.primary;
+    return Wrap(
+      spacing: 4,
+      runSpacing: 3,
+      children: [
+        for (final t in visible)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: chipBg,
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              '#$t',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: chipFg,
+              ),
+            ),
+          ),
+        if (extra > 0)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Text(
+              '+$extra',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

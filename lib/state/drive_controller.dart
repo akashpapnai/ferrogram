@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:archive/archive_io.dart';
 import 'package:flutter/material.dart';
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
@@ -89,6 +90,8 @@ class DriveController extends ChangeNotifier {
     telegram: _telegram,
     ensureConnected: _ensureConnected,
     getChannel: () => _session?.channel,
+    crypto: _crypto,
+    getPassphrase: () => _passphrase,
   );
   final Uuid _uuid = const Uuid();
 
@@ -126,6 +129,8 @@ class DriveController extends ChangeNotifier {
   DriveSortField _sortField = DriveSortField.name;
   bool _sortAscending = true;
   DriveFilter _activeFilter = DriveFilter.all;
+  String? _activeTag;
+  List<String> _availableTags = const [];
   bool _deduplicateUploads = true;
   int _trashRetentionDays = 30;
   bool _appLockEnabled = false;
@@ -257,6 +262,8 @@ class DriveController extends ChangeNotifier {
   DriveSortField get sortField => _sortField;
   bool get sortAscending => _sortAscending;
   DriveFilter get activeFilter => _activeFilter;
+  String? get activeTag => _activeTag;
+  List<String> get availableTags => _availableTags;
   bool get deduplicateUploads => _deduplicateUploads;
   int get trashRetentionDays => _trashRetentionDays;
   bool get appLockEnabled => _appLockEnabled;
@@ -1181,7 +1188,9 @@ class DriveController extends ChangeNotifier {
       case DriveView.offline:
         rawItems = await _db.listPinnedOffline(query: _searchQuery);
       case DriveView.myDrive:
-        if (_searchQuery.trim().isNotEmpty) {
+        if (_activeTag != null && _activeTag!.isNotEmpty) {
+          rawItems = await _db.listByTag(_activeTag!);
+        } else if (_searchQuery.trim().isNotEmpty) {
           rawItems = await _db.search(_searchQuery);
         } else if (_activeFilter != DriveFilter.all) {
           // SQL-filtered and capped so drives with 10k–50k+ files stay instant.
@@ -1197,12 +1206,27 @@ class DriveController extends ChangeNotifier {
     }
     final skipInMemoryFilter =
         view == DriveView.myDrive &&
+        _activeTag == null &&
         _searchQuery.trim().isEmpty &&
         _activeFilter != DriveFilter.all;
-    final nextItems = (view == DriveView.trash || skipInMemoryFilter)
+    final tagFiltered = (_activeTag != null && _activeTag!.isNotEmpty)
         ? rawItems
+            .where((i) => i.tags
+                .any((t) => t.toLowerCase() == _activeTag!.toLowerCase()))
+            .toList()
+        : rawItems;
+    final qLower = _searchQuery.trim().toLowerCase();
+    final searchFiltered = (_activeTag != null && qLower.isNotEmpty)
+        ? tagFiltered
+            .where((i) =>
+                i.name.toLowerCase().contains(qLower) ||
+                i.tags.any((t) => t.toLowerCase().contains(qLower)))
+            .toList()
+        : tagFiltered;
+    final nextItems = (view == DriveView.trash || skipInMemoryFilter)
+        ? searchFiltered
         : applyFilterAndSort(
-            rawItems,
+            searchFiltered,
             filter: _activeFilter,
             sortField: _sortField,
             sortAscending: _sortAscending,
@@ -1215,6 +1239,7 @@ class DriveController extends ChangeNotifier {
       final nextTrashCount = await _db.trashCount();
       final nextStarredCount = await _db.starredCount();
       final nextOfflineCount = await _db.offlineCount();
+      final nextTags = await _db.listAllTags();
       final breakdown = activeFiles.length >= 500
           ? await Isolate.run(() => StorageBreakdown.fromFiles(activeFiles))
           : StorageBreakdown.fromFiles(activeFiles);
@@ -1224,6 +1249,11 @@ class DriveController extends ChangeNotifier {
       _trashCount = nextTrashCount;
       _starredCount = nextStarredCount;
       _offlineCount = nextOfflineCount;
+      _availableTags = nextTags;
+      if (_activeTag != null &&
+          !nextTags.any((t) => t.toLowerCase() == _activeTag!.toLowerCase())) {
+        _activeTag = null;
+      }
     }
     notifyListeners();
   }
@@ -1247,6 +1277,112 @@ class DriveController extends ChangeNotifier {
     if (_activeFilter == filter) return;
     _activeFilter = filter;
     await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> setTagFilter(String? tag) async {
+    final normalized = (tag == null || tag.trim().isEmpty) ? null : tag.trim();
+    if (_activeTag == normalized) return;
+    _activeTag = normalized;
+    if (normalized != null && _activeView != DriveView.myDrive) {
+      _activeView = DriveView.myDrive;
+      _currentFolderId = null;
+      _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+    }
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> setItemTags(DriveItem item, List<String> tags) async {
+    final normalized = DriveItem.normalizeTags(tags);
+    final updated = item.copyWith(
+      tags: normalized,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await _db.upsert(updated);
+    _statusMessage = normalized.isEmpty
+        ? 'Cleared tags on "${item.name}"'
+        : 'Updated tags on "${item.name}"';
+    _scheduleAutoPush();
+    await _reloadItems();
+  }
+
+  Future<void> setFolderColor(DriveItem folder, String? colorHex) async {
+    if (!folder.isFolder) return;
+    final clean = (colorHex == null || colorHex.trim().isEmpty)
+        ? null
+        : colorHex.trim().toUpperCase();
+    final updated = folder.copyWith(
+      colorHex: clean,
+      clearColorHex: clean == null,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await _db.upsert(updated);
+    _statusMessage = clean == null
+        ? 'Reset color for "${folder.name}"'
+        : 'Updated color for "${folder.name}"';
+    _scheduleAutoPush();
+    await _reloadItems();
+  }
+
+  // -------------------- MULTI-CHANNEL WORKSPACES --------------------
+
+  Future<List<StorageChannel>> listAvailableChannels() async {
+    await _ensureConnected();
+    return _telegram.listChannels();
+  }
+
+  Future<StorageChannel> createWorkspaceChannel(String title) async {
+    await _ensureConnected();
+    return _telegram.createStorageChannel(title: title.trim());
+  }
+
+  /// Switches the active private Telegram storage channel (workspace) without
+  /// logging out, resetting the local index/cache and syncing from the new channel.
+  Future<bool> switchStorageChannel(StorageChannel target) async {
+    final current = _session;
+    if (current == null) return false;
+    if (current.channel?.id == target.id) return true;
+    if (_transfers.any((t) => t.isActive)) {
+      _error = 'Wait for active transfers to finish or cancel them before switching channels.';
+      notifyListeners();
+      return false;
+    }
+
+    _busy = true;
+    _error = null;
+    notifyListeners();
+    try {
+      _autoPushTimer?.cancel();
+      _pendingAutoPush = false;
+      _autoPushFirstPendingAt = null;
+      _sessionGeneration++;
+      _clearPendingThumbnailQueue();
+      _thumbnailCache.clear();
+      _thumbnailChecked.clear();
+
+      final updatedSession = current.copyWith(channel: target);
+      _session = updatedSession;
+      await _prefs.saveSession(updatedSession);
+
+      _activeView = DriveView.myDrive;
+      _activeFilter = DriveFilter.all;
+      _activeTag = null;
+      _searchQuery = '';
+      _currentFolderId = null;
+      _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
+      _availableTags = const [];
+      await _db.clearAll();
+      await _reloadItems();
+
+      await syncFromTelegramIfNewer(manual: true);
+      _statusMessage = 'Switched workspace to "${target.title}"';
+      return true;
+    } catch (e) {
+      _error = 'Could not switch channel: $e';
+      return false;
+    } finally {
+      _busy = false;
+      notifyListeners();
+    }
   }
 
   Future<void> setDeduplicateUploads(bool enabled) async {
@@ -3251,11 +3387,253 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  /// Returns a local loopback HTTP Range-streaming URL for an unencrypted video
-  /// so playback and seeking start almost instantly without downloading GBs upfront.
+  /// Returns a local loopback HTTP Range-streaming URL for video or audio
+  /// (both unencrypted and AES-256-GCM encrypted) so playback and seeking start
+  /// without downloading the full multi-GB file upfront.
   Future<Uri> getVideoStreamUri(DriveItem item) async {
     await _ensureConnected();
     return _streamServer.registerAndGetStreamUri(item);
+  }
+
+  /// Collects all active (non-trashed) descendant files inside [folder] with
+  /// safe relative archive paths (`folderName/sub/file.ext`).
+  Future<List<({DriveItem item, String relativePath})>>
+      collectFolderFilesForZip(DriveItem folder) async {
+    if (!folder.isFolder) return const [];
+    final subtree = await _db.collectSubtree(folder.id);
+    final byId = {for (final n in subtree) n.id: n};
+    final results = <({DriveItem item, String relativePath})>[];
+    final usedPaths = <String>{};
+
+    for (final node in subtree) {
+      if (!node.isFile || node.isTrashed) continue;
+      final segments = <String>[];
+      DriveItem? cur = node;
+      var skipTrashed = false;
+      var depth = 0;
+      while (cur != null && depth++ < 128) {
+        if (cur.isTrashed) {
+          skipTrashed = true;
+          break;
+        }
+        segments.add(cur.name.replaceAll(RegExp(r'[\\/]'), '_'));
+        if (cur.id == folder.id) break;
+        final pid = cur.parentId;
+        cur = pid == null ? null : byId[pid];
+      }
+      if (skipTrashed || segments.isEmpty) continue;
+      var rel = segments.reversed.join('/');
+      if (!usedPaths.add(rel)) {
+        final ext = p.extension(rel);
+        final stem = ext.isEmpty ? rel : rel.substring(0, rel.length - ext.length);
+        var counter = 2;
+        while (!usedPaths.add('$stem ($counter)$ext')) {
+          counter++;
+        }
+        rel = '$stem ($counter)$ext';
+      }
+      results.add((item: node, relativePath: rel));
+    }
+
+    results.sort((a, b) => a.relativePath.compareTo(b.relativePath));
+    return results;
+  }
+
+  /// Downloads all active files inside [folder] and packs them into a ZIP file
+  /// at [savePath] using streaming disk-to-disk compression (`ZipFileEncoder`)
+  /// so large folders never accumulate in memory.
+  Future<bool> downloadFolderAsZip(
+    DriveItem folder,
+    String savePath,
+  ) async {
+    final channel = _session?.channel;
+    if (channel == null) {
+      _error = 'No Telegram storage channel selected.';
+      notifyListeners();
+      return false;
+    }
+
+    final entries = await collectFolderFilesForZip(folder);
+    if (entries.isEmpty) {
+      _statusMessage = 'Folder "${folder.name}" has no files to archive.';
+      notifyListeners();
+      return false;
+    }
+
+    if (entries.any((e) => e.item.encrypted) && !hasPassphrase) {
+      _error =
+          'This folder contains AES-256-GCM encrypted files. Set your passphrase in Settings first.';
+      notifyListeners();
+      return false;
+    }
+
+    final totalBytes = entries.fold<int>(0, (s, e) => s + e.item.size);
+    final task = TransferTask(
+      id: _uuid.v4(),
+      fileName: '${folder.name}.zip',
+      direction: TransferDirection.download,
+      totalBytes: totalBytes,
+      status: TransferStatus.queued,
+      detail: 'Queued…',
+    );
+    _transfers.insert(0, task);
+    _syncBackgroundService(force: true);
+    notifyListeners();
+
+    await _acquireTransferSlot();
+
+    Directory? stageDir;
+    final tmpZipPath = '$savePath.part';
+    final encoder = ZipFileEncoder();
+    var encoderOpened = false;
+
+    try {
+      if (task.control.isCancelled) throw const TransferCancelledException();
+      task.status = TransferStatus.running;
+      task.detail = 'Preparing archive…';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+
+      await _ensureConnected();
+
+      final tempRoot = await getTemporaryDirectory();
+      stageDir = await Directory(
+        p.join(tempRoot.path, 'ferrogram_zip_stage_${_uuid.v4()}'),
+      ).create(recursive: true);
+      await File(savePath).parent.create(recursive: true);
+
+      encoder.create(tmpZipPath);
+      encoderOpened = true;
+
+      var completedBytes = 0;
+      for (var i = 0; i < entries.length; i++) {
+        await task.control.checkpoint();
+        final entry = entries[i];
+        task.detail = 'Archiving ${i + 1}/${entries.length}: ${entry.item.name}';
+        _notifyTransferProgress();
+
+        final stagedFile = File(p.join(stageDir.path, 'entry_$i'));
+        final sink = stagedFile.openWrite();
+        var fileReceived = 0;
+        try {
+          final ordered = [...entry.item.chunks]
+            ..sort((a, b) => a.index.compareTo(b.index));
+          for (final chunk in ordered) {
+            await task.control.checkpoint();
+            final localPath = await _telegram.downloadMessageDocumentToLocalPath(
+              channel: channel,
+              messageId: chunk.messageId,
+              onProgress: (received, _) {
+                if (task.control.isCancelled) return;
+                task.updateProgress(completedBytes + fileReceived + received);
+                _syncBackgroundService();
+                _notifyTransferProgress();
+              },
+              checkpoint: task.control.checkpoint,
+            );
+            await task.control.checkpoint();
+
+            final localFile = File(localPath);
+            var needsDecrypt = chunk.encrypted || entry.item.encrypted;
+            if (!needsDecrypt) {
+              final header =
+                  await localFile.openRead(0, 64).expand((b) => b).toList();
+              if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
+                needsDecrypt = true;
+              }
+            }
+
+            if (needsDecrypt) {
+              final passphrase = _passphrase;
+              if (passphrase == null || passphrase.isEmpty) {
+                throw TelegramAuthException(
+                  'Missing encryption passphrase for "${entry.item.name}".',
+                );
+              }
+              await _acquireEncryptedChunkSlot();
+              try {
+                var bytes = await localFile.readAsBytes();
+                bytes = await _runSerializedEncryption(
+                  () => _crypto.decrypt(bytes, passphrase),
+                );
+                sink.add(bytes);
+                fileReceived += bytes.length;
+              } finally {
+                _releaseEncryptedChunkSlot();
+              }
+            } else {
+              final len = await localFile.length();
+              await sink.addStream(localFile.openRead());
+              fileReceived += len;
+            }
+          }
+        } finally {
+          await sink.close();
+        }
+
+        await task.control.checkpoint();
+        await encoder.addFile(stagedFile, entry.relativePath);
+        try {
+          if (await stagedFile.exists()) await stagedFile.delete();
+        } catch (_) {}
+
+        completedBytes += entry.item.size > 0 ? entry.item.size : fileReceived;
+        task.transferredBytes =
+            min(completedBytes, totalBytes > 0 ? totalBytes : completedBytes);
+        _notifyTransferProgress();
+      }
+
+      await encoder.close();
+      encoderOpened = false;
+      final outFile = File(savePath);
+      if (await outFile.exists()) await outFile.delete();
+      await File(tmpZipPath).rename(savePath);
+
+      task.status = TransferStatus.completed;
+      task.detail = 'Saved to $savePath';
+      _statusMessage = 'Saved "${folder.name}.zip" (${entries.length} files)';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return true;
+    } on TransferCancelledException {
+      if (encoderOpened) {
+        try {
+          await encoder.close();
+        } catch (_) {}
+      }
+      try {
+        final partial = File(tmpZipPath);
+        if (await partial.exists()) await partial.delete();
+      } catch (_) {}
+      task.status = TransferStatus.cancelled;
+      task.detail = 'Cancelled';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return false;
+    } catch (e) {
+      if (encoderOpened) {
+        try {
+          await encoder.close();
+        } catch (_) {}
+      }
+      try {
+        final partial = File(tmpZipPath);
+        if (await partial.exists()) await partial.delete();
+      } catch (_) {}
+      task.status = TransferStatus.failed;
+      task.detail = e.toString();
+      _error = 'Could not create folder ZIP: $e';
+      _syncBackgroundService(force: true);
+      notifyListeners();
+      return false;
+    } finally {
+      _releaseTransferSlot();
+      if (stageDir != null) {
+        try {
+          if (await stageDir.exists()) await stageDir.delete(recursive: true);
+        } catch (_) {}
+      }
+    }
   }
 
   // -------------------- THUMBNAILS --------------------

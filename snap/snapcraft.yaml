@@ -1,0 +1,45 @@
+name: ferrogram
+title: FerroGram
+version: '1.2.0'
+summary: Serverless personal cloud drive backed by Telegram
+description: |
+  FerroGram is a personal cloud drive backed by your own private Telegram
+  channel. It has no backend server and supports optional client-side
+  AES-256-GCM encryption, chunked transfers, and a local SQLite index that
+  syncs across devices via a pinned snapshot message.
+license: MIT
+base: core24
+grade: stable
+confinement: strict
+icon: snap/gui/ferrogram.png
+
+platforms:
+  amd64:
+
+apps:
+  ferrogram:
+    command: app/ferrogram
+    extensions: [gnome]
+    plugs:
+      - home
+      - network
+      - audio-playback
+      - password-manager-service
+
+parts:
+  ferrogram:
+    plugin: dump
+    source: build/linux/x64/release/bundle
+    organize:
+      '*': app/
+
+  runtime-deps:
+    plugin: nil
+    stage-packages:
+      - libsecret-1-0
+      - libgstreamer1.0-0
+      - libgstreamer-plugins-base1.0-0
+      - gstreamer1.0-plugins-base
+      - gstreamer1.0-plugins-good
+      - gstreamer1.0-libav
+      - gstreamer1.0-pulseaudio
