@@ -15,6 +15,9 @@ enum DriveItemAction {
   open,
   select,
   download,
+  toggleStar,
+  toggleOffline,
+  versionHistory,
   rename,
   move,
   details,
@@ -40,6 +43,7 @@ Future<void> showDriveItemContextMenu({
     item.mimeType,
     isFolder: item.isFolder,
     fileName: item.name,
+    folderColor: Theme.of(context).colorScheme.primary,
   );
   final cat = StorageCategory.classify(
     mimeType: item.mimeType,
@@ -132,6 +136,31 @@ Future<void> showDriveItemContextMenu({
                 value: DriveItemAction.download,
                 icon: Icons.download_rounded,
                 label: 'Download',
+              ),
+            FerroMenuEntry(
+              value: DriveItemAction.toggleStar,
+              icon: item.starred
+                  ? Icons.star_rounded
+                  : Icons.star_outline_rounded,
+              iconColor: item.starred ? const Color(0xFFF5B301) : null,
+              label: item.starred ? 'Remove from Starred' : 'Add to Starred',
+            ),
+            if (item.isFile)
+              FerroMenuEntry(
+                value: DriveItemAction.toggleOffline,
+                icon: item.pinnedOffline
+                    ? Icons.offline_pin_rounded
+                    : Icons.offline_pin_outlined,
+                iconColor: item.pinnedOffline ? const Color(0xFF2AB7A9) : null,
+                label: item.pinnedOffline
+                    ? 'Remove offline copy'
+                    : 'Make available offline',
+              ),
+            if (item.isFile && item.revisions.isNotEmpty)
+              FerroMenuEntry(
+                value: DriveItemAction.versionHistory,
+                icon: Icons.history_rounded,
+                label: 'Version history (${item.revisions.length})',
               ),
             const FerroMenuEntry(
               value: DriveItemAction.rename,
@@ -324,6 +353,7 @@ class _DriveItemTileState extends State<DriveItemTile> {
       item.mimeType,
       isFolder: item.isFolder,
       fileName: item.name,
+      folderColor: theme.colorScheme.primary,
     );
     final thumb = widget.thumbnailFile;
     final selected = widget.selected;
@@ -467,22 +497,62 @@ class _DriveItemTileState extends State<DriveItemTile> {
                                     right: 6,
                                     child: _menuButton(context, overImage: true),
                                   ),
-                                if (item.encrypted)
+                                if (item.starred || item.pinnedOffline || item.encrypted)
                                   Positioned(
                                     bottom: 8,
                                     right: 8,
-                                    child: Container(
-                                      padding: const EdgeInsets.all(5),
-                                      decoration: BoxDecoration(
-                                        color: Colors.black
-                                            .withValues(alpha: 0.55),
-                                        borderRadius: BorderRadius.circular(8),
-                                      ),
-                                      child: Icon(
-                                        Icons.lock_rounded,
-                                        size: 14,
-                                        color: theme.colorScheme.secondary,
-                                      ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (item.starred)
+                                          Container(
+                                            margin: const EdgeInsets.only(left: 4),
+                                            padding: const EdgeInsets.all(4.5),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black
+                                                  .withValues(alpha: 0.58),
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                            child: const Icon(
+                                              Icons.star_rounded,
+                                              size: 14,
+                                              color: Color(0xFFF5B301),
+                                            ),
+                                          ),
+                                        if (item.pinnedOffline)
+                                          Container(
+                                            margin: const EdgeInsets.only(left: 4),
+                                            padding: const EdgeInsets.all(4.5),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black
+                                                  .withValues(alpha: 0.58),
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                            child: const Icon(
+                                              Icons.offline_pin_rounded,
+                                              size: 14,
+                                              color: Color(0xFF2AB7A9),
+                                            ),
+                                          ),
+                                        if (item.encrypted)
+                                          Container(
+                                            margin: const EdgeInsets.only(left: 4),
+                                            padding: const EdgeInsets.all(4.5),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black
+                                                  .withValues(alpha: 0.58),
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                            ),
+                                            child: Icon(
+                                              Icons.lock_rounded,
+                                              size: 14,
+                                              color: theme.colorScheme.secondary,
+                                            ),
+                                          ),
+                                      ],
                                     ),
                                   ),
                               ],
@@ -535,6 +605,30 @@ class _DriveItemTileState extends State<DriveItemTile> {
                                   child: Icon(icon, color: iconColor, size: 26),
                                 ),
                                 const Spacer(),
+                                if (item.starred)
+                                  const Padding(
+                                    padding: EdgeInsets.only(right: 2),
+                                    child: Tooltip(
+                                      message: 'Starred',
+                                      child: Icon(
+                                        Icons.star_rounded,
+                                        size: 18,
+                                        color: Color(0xFFF5B301),
+                                      ),
+                                    ),
+                                  ),
+                                if (item.pinnedOffline)
+                                  const Padding(
+                                    padding: EdgeInsets.only(right: 2),
+                                    child: Tooltip(
+                                      message: 'Available offline',
+                                      child: Icon(
+                                        Icons.offline_pin_rounded,
+                                        size: 17,
+                                        color: Color(0xFF2AB7A9),
+                                      ),
+                                    ),
+                                  ),
                                 if (item.encrypted)
                                   Padding(
                                     padding: const EdgeInsets.only(right: 2),
@@ -727,6 +821,28 @@ class _DriveItemTileState extends State<DriveItemTile> {
                       ),
                     ),
                   ),
+                  if (item.starred) ...[
+                    const SizedBox(width: 6),
+                    const Tooltip(
+                      message: 'Starred',
+                      child: Icon(
+                        Icons.star_rounded,
+                        size: 17,
+                        color: Color(0xFFF5B301),
+                      ),
+                    ),
+                  ],
+                  if (item.pinnedOffline) ...[
+                    const SizedBox(width: 6),
+                    const Tooltip(
+                      message: 'Available offline',
+                      child: Icon(
+                        Icons.offline_pin_rounded,
+                        size: 16,
+                        color: Color(0xFF2AB7A9),
+                      ),
+                    ),
+                  ],
                   if (item.encrypted) ...[
                     const SizedBox(width: 8),
                     Container(

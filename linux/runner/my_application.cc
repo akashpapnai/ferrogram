@@ -10,7 +10,36 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* icon_channel;
 };
+
+static void app_icon_method_call_cb(FlMethodChannel* channel,
+                                    FlMethodCall* method_call,
+                                    gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (g_strcmp0(method, "setWindowIcon") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    const gchar* icon_path = nullptr;
+    if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+      FlValue* path_val = fl_value_lookup_string(args, "path");
+      if (path_val != nullptr &&
+          fl_value_get_type(path_val) == FL_VALUE_TYPE_STRING) {
+        icon_path = fl_value_get_string(path_val);
+      }
+    }
+    if (icon_path != nullptr && g_file_test(icon_path, G_FILE_TEST_EXISTS)) {
+      GtkWindow* window = GTK_WINDOW(user_data);
+      gtk_window_set_default_icon_from_file(icon_path, nullptr);
+      gtk_window_set_icon_from_file(window, icon_path, nullptr);
+      fl_method_call_respond_success(method_call, nullptr, nullptr);
+      return;
+    }
+    fl_method_call_respond_error(method_call, "INVALID_ICON_PATH",
+                                 "Icon file does not exist.", nullptr, nullptr);
+    return;
+  }
+  fl_method_call_respond_not_implemented(method_call, nullptr);
+}
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
@@ -91,6 +120,14 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&self->icon_channel);
+  self->icon_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "com.ferrogram.ferrogram/app_icon", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      self->icon_channel, app_icon_method_call_cb, window, nullptr);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -136,6 +173,7 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  g_clear_object(&self->icon_channel);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }

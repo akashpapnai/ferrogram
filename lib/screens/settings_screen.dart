@@ -1,8 +1,13 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../services/format_utils.dart';
 import '../state/drive_controller.dart';
+import '../theme/app_theme.dart';
+import '../widgets/app_lock_screen.dart';
+import '../widgets/ferro_dropdown.dart';
+import '../widgets/ferrogram_logo.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -15,7 +20,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _passphraseCtrl = TextEditingController();
   bool _obscure = true;
   int? _cacheBytes;
+  int? _offlineBytes;
   bool _clearingCache = false;
+  bool _clearingOffline = false;
 
   @override
   void initState() {
@@ -24,9 +31,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _refreshCacheSize() async {
-    final bytes = await context.read<DriveController>().getLocalCacheSizeBytes();
+    final controller = context.read<DriveController>();
+    final bytes = await controller.getLocalCacheSizeBytes();
+    final offlineBytes = await controller.getOfflineCacheSizeBytes();
     if (!mounted) return;
-    setState(() => _cacheBytes = bytes);
+    setState(() {
+      _cacheBytes = bytes;
+      _offlineBytes = offlineBytes;
+    });
   }
 
   @override
@@ -55,6 +67,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final accountCard = _buildAccountSection(controller, theme);
                 final encryptionCard =
                     _buildEncryptionSection(controller, theme);
+                final appLockCard = _buildAppLockSection(controller, theme);
                 final syncCard = _buildSyncSection(controller, theme);
                 final cacheCard = _buildCacheSection(controller, theme);
                 final appearanceCard =
@@ -101,6 +114,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         children: [
                                           encryptionCard,
                                           const SizedBox(height: 24),
+                                          appLockCard,
+                                          const SizedBox(height: 24),
                                           logoutButton,
                                         ],
                                       ),
@@ -115,6 +130,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 accountCard,
                                 const SizedBox(height: 22),
                                 encryptionCard,
+                                const SizedBox(height: 22),
+                                appLockCard,
                                 const SizedBox(height: 22),
                                 syncCard,
                                 const SizedBox(height: 22),
@@ -249,6 +266,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     if (controller.hasPassphrase)
                       TextButton(
                         onPressed: () async {
+                          final ok = await controller.verifyPassphrase();
+                          if (!mounted) return;
+                          final message = switch (ok) {
+                            true => 'Passphrase check succeeded.',
+                            false =>
+                              'Passphrase does NOT match the stored verification check!',
+                            null =>
+                              'No verification check saved yet. Re-save your passphrase to create one.',
+                          };
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(message)),
+                          );
+                        },
+                        child: const Text('Verify'),
+                      ),
+                    if (controller.hasPassphrase)
+                      TextButton(
+                        onPressed: () async {
                           await controller.setEncryptionSettings(
                             encryptByDefault: false,
                             passphrase: '',
@@ -268,6 +303,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onPressed: () async {
                         final value = _passphraseCtrl.text;
                         if (value.isEmpty) return;
+                        final existingCheck =
+                            await controller.verifyPassphrase(candidate: value);
+                        if (!mounted) return;
+                        if (existingCheck == false) {
+                          final override = await showDialog<bool>(
+                            context: context,
+                            builder: (ctx) => AlertDialog(
+                              title: const Text('Passphrase mismatch'),
+                              content: const Text(
+                                'This passphrase does not match your previously saved verification check. Replace it anyway? Existing encrypted files require the old passphrase to decrypt.',
+                              ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.pop(ctx, false),
+                                  child: const Text('Cancel'),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.pop(ctx, true),
+                                  child: const Text('Replace anyway'),
+                                ),
+                              ],
+                            ),
+                          );
+                          if (override != true || !mounted) return;
+                        }
                         await controller.setEncryptionSettings(
                           encryptByDefault: true,
                           passphrase: value,
@@ -277,7 +337,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(
                             content: Text(
-                              'Passphrase saved securely. Keep a backup — lost passphrases cannot be recovered!',
+                              'Passphrase saved with verification check. Keep a backup — lost passphrases cannot be recovered!',
                             ),
                           ),
                         );
@@ -294,11 +354,101 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Widget _buildAppLockSection(DriveController controller, ThemeData theme) {
+    final enabled = controller.appLockEnabled && controller.hasAppLockPin;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionLabel(theme, 'APP LOCK (PIN)'),
+        Card(
+          child: Column(
+            children: [
+              SwitchListTile(
+                secondary: const Icon(Icons.pin_outlined),
+                value: enabled,
+                title: const Text('Require PIN on launch'),
+                subtitle: const Text(
+                  'Protects local access to your drive and stored encryption passphrase.',
+                ),
+                onChanged: (next) async {
+                  if (next) {
+                    await Navigator.of(context).push<bool>(
+                      MaterialPageRoute(
+                        builder: (_) => AppLockScreen(
+                          mode: AppLockMode.setup,
+                          onPinSet: (pin) => controller.setAppLockPin(pin),
+                        ),
+                      ),
+                    );
+                  } else {
+                    await controller.disableAppLock();
+                  }
+                },
+              ),
+              if (enabled) ...[
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.password_rounded),
+                  title: const Text('Change PIN'),
+                  onTap: () async {
+                    await Navigator.of(context).push<bool>(
+                      MaterialPageRoute(
+                        builder: (_) => AppLockScreen(
+                          mode: AppLockMode.setup,
+                          onPinSet: (pin) => controller.setAppLockPin(pin),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.timer_outlined),
+                  title: const Text('Auto-lock after background'),
+                  trailing: FerroDropdown<int>(
+                    value: const [0, 60, 300, 900]
+                            .contains(controller.appLockTimeoutSeconds)
+                        ? controller.appLockTimeoutSeconds
+                        : 60,
+                    minMenuWidth: 180,
+                    options: const [
+                      FerroDropdownOption(
+                        value: 0,
+                        label: 'Immediately',
+                        icon: Icons.bolt_rounded,
+                      ),
+                      FerroDropdownOption(
+                        value: 60,
+                        label: '1 minute',
+                        icon: Icons.timer_outlined,
+                      ),
+                      FerroDropdownOption(
+                        value: 300,
+                        label: '5 minutes',
+                        icon: Icons.timer_outlined,
+                      ),
+                      FerroDropdownOption(
+                        value: 900,
+                        label: '15 minutes',
+                        icon: Icons.schedule_rounded,
+                      ),
+                    ],
+                    onChanged: controller.setAppLockTimeoutSeconds,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildSyncSection(DriveController controller, ThemeData theme) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _sectionLabel(theme, 'MULTI-DEVICE SYNC'),
+        _sectionLabel(theme, 'MULTI-DEVICE SYNC & BACKUPS'),
         Card(
           child: Column(
             children: [
@@ -306,19 +456,88 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 leading: const Icon(Icons.cloud_upload_outlined),
                 title: const Text('Backup index to Telegram'),
                 subtitle: const Text(
-                  'Pins a snapshot of your folders and chunk map in your storage channel.',
+                  'Pins a snapshot of your folders, revisions, and tombstones in your storage channel.',
                 ),
                 onTap: controller.busy ? null : controller.pushIndexToTelegram,
               ),
               const Divider(height: 1),
               ListTile(
                 leading: const Icon(Icons.cloud_download_outlined),
-                title: const Text('Restore index from Telegram'),
+                title: const Text('Sync & merge from Telegram'),
                 subtitle: const Text(
-                  'Replaces the local index with the latest pinned snapshot.',
+                  'Smart-merges the latest pinned snapshot with local edits using timestamps and tombstones.',
                 ),
                 onTap:
                     controller.busy ? null : controller.pullIndexFromTelegram,
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.download_for_offline_outlined),
+                title: const Text('Export local index (.json)'),
+                subtitle: const Text(
+                  'Saves a portable backup of your SQLite index outside Telegram.',
+                ),
+                onTap: controller.busy
+                    ? null
+                    : () async {
+                        try {
+                          final bytes = await controller.buildIndexBackupBytes(
+                            encrypt: controller.encryptByDefault &&
+                                controller.hasPassphrase,
+                          );
+                          final uri = await FilePicker.saveFile(
+                            dialogTitle: 'Export FerroGram index backup',
+                            fileName: 'ferrogram_backup.json',
+                            bytes: bytes,
+                          );
+                          if (uri == null || !mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Index backup exported.'),
+                            ),
+                          );
+                        } catch (e) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Export failed: $e')),
+                          );
+                        }
+                      },
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.file_open_outlined),
+                title: const Text('Import local index (.json)'),
+                subtitle: const Text(
+                  'Smart-merges a saved backup file into your local index without wiping newer files.',
+                ),
+                onTap: controller.busy
+                    ? null
+                    : () async {
+                        final picked = await FilePicker.pickFiles(
+                          dialogTitle: 'Import FerroGram index backup',
+                          type: FileType.custom,
+                          allowedExtensions: const ['json'],
+                        );
+                        final path = picked.firstOrNull?.path;
+                        if (path == null || !mounted) return;
+                        try {
+                          final result = await controller.importIndexJson(path);
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                'Merged backup (+${result.addedFromRemote} added, ${result.updatedFromRemote} updated).',
+                              ),
+                            ),
+                          );
+                        } catch (e) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text('Import failed: $e')),
+                          );
+                        }
+                      },
               ),
             ],
           ),
@@ -331,39 +550,132 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final sizeLabel = _cacheBytes == null
         ? 'Calculating…'
         : '${FormatUtils.formatBytes(_cacheBytes!)} used locally';
+    final offlineLabel = _offlineBytes == null
+        ? 'Calculating…'
+        : '${FormatUtils.formatBytes(_offlineBytes!)} pinned (${controller.offlineCount} ${controller.offlineCount == 1 ? 'file' : 'files'})';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _sectionLabel(theme, 'STORAGE & CACHE'),
         Card(
-          child: ListTile(
-            leading: const Icon(Icons.cleaning_services_outlined),
-            title: const Text('Clear local cache'),
-            subtitle: Text(
-              '$sizeLabel. Clears downloaded previews and thumbnails without affecting files in Telegram.',
-            ),
-            trailing: _clearingCache
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : TextButton(
-                    onPressed: () async {
-                      setState(() => _clearingCache = true);
-                      await controller.clearLocalCache();
-                      if (!mounted) return;
-                      await _refreshCacheSize();
-                      if (!mounted) return;
-                      setState(() => _clearingCache = false);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Local cache cleared.'),
-                        ),
-                      );
-                    },
-                    child: const Text('Clear'),
-                  ),
+          child: Column(
+            children: [
+              SwitchListTile(
+                value: controller.deduplicateUploads,
+                onChanged: controller.setDeduplicateUploads,
+                secondary: const Icon(Icons.copy_all_rounded),
+                title: const Text('Deduplicate uploads'),
+                subtitle: const Text(
+                  'Reuses existing Telegram uploads when a file has the same SHA-256 hash and encryption setting.',
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.auto_delete_outlined),
+                title: const Text('Auto-empty Trash'),
+                subtitle: const Text(
+                  'Automatically permanently deletes items older than the retention period.',
+                ),
+                trailing: FerroDropdown<int>(
+                  value: const [0, 7, 14, 30, 90]
+                          .contains(controller.trashRetentionDays)
+                      ? controller.trashRetentionDays
+                      : 30,
+                  minMenuWidth: 176,
+                  options: const [
+                    FerroDropdownOption(
+                      value: 0,
+                      label: 'Off',
+                      icon: Icons.block_rounded,
+                    ),
+                    FerroDropdownOption(
+                      value: 7,
+                      label: '7 days',
+                      icon: Icons.calendar_today_outlined,
+                    ),
+                    FerroDropdownOption(
+                      value: 14,
+                      label: '14 days',
+                      icon: Icons.calendar_today_outlined,
+                    ),
+                    FerroDropdownOption(
+                      value: 30,
+                      label: '30 days',
+                      icon: Icons.date_range_outlined,
+                    ),
+                    FerroDropdownOption(
+                      value: 90,
+                      label: '90 days',
+                      icon: Icons.event_repeat_rounded,
+                    ),
+                  ],
+                  onChanged: controller.setTrashRetentionDays,
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.offline_pin_outlined),
+                title: const Text('Available offline copies'),
+                subtitle: Text(
+                  '$offlineLabel. Kept separately from temporary preview cache.',
+                ),
+                trailing: _clearingOffline
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : TextButton(
+                        onPressed: (_offlineBytes ?? 0) == 0 &&
+                                controller.offlineCount == 0
+                            ? null
+                            : () async {
+                                setState(() => _clearingOffline = true);
+                                await controller.clearOfflineCache();
+                                if (!mounted) return;
+                                await _refreshCacheSize();
+                                if (!mounted) return;
+                                setState(() => _clearingOffline = false);
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Offline copies removed.'),
+                                  ),
+                                );
+                              },
+                        child: const Text('Remove'),
+                      ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.cleaning_services_outlined),
+                title: const Text('Clear local cache'),
+                subtitle: Text(
+                  '$sizeLabel. Clears temporary previews and thumbnails without affecting offline pins or files in Telegram.',
+                ),
+                trailing: _clearingCache
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : TextButton(
+                        onPressed: () async {
+                          setState(() => _clearingCache = true);
+                          await controller.clearLocalCache();
+                          if (!mounted) return;
+                          await _refreshCacheSize();
+                          if (!mounted) return;
+                          setState(() => _clearingCache = false);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Local cache cleared.'),
+                            ),
+                          );
+                        },
+                        child: const Text('Clear'),
+                      ),
+              ),
+            ],
           ),
         ),
       ],
@@ -371,6 +683,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildAppearanceSection(DriveController controller, ThemeData theme) {
+    final activeAccent = controller.accentTheme;
+    final isDark = theme.brightness == Brightness.dark;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -382,7 +697,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  'Theme',
+                  'Mode',
                   style: theme.textTheme.bodyLarge?.copyWith(
                     fontWeight: FontWeight.w500,
                   ),
@@ -414,11 +729,128 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     }
                   },
                 ),
+                const Divider(height: 28),
+                Row(
+                  children: [
+                    FerroGramLogo(
+                      size: 46,
+                      borderRadius: 12,
+                      accentTheme: activeAccent,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Accent theme',
+                            style: theme.textTheme.bodyLarge?.copyWith(
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          Text(
+                            '${activeAccent.label} · updates buttons, folders & logo',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final option in AppAccentTheme.values)
+                      _buildAccentSwatch(
+                        theme: theme,
+                        option: option,
+                        isDark: isDark,
+                        selected: option == activeAccent,
+                        onTap: () => controller.setAccentTheme(option),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildAccentSwatch({
+    required ThemeData theme,
+    required AppAccentTheme option,
+    required bool isDark,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final swatchColor = isDark ? option.darkPrimary : option.lightPrimary;
+    final onSwatch =
+        ThemeData.estimateBrightnessForColor(swatchColor) == Brightness.dark
+            ? Colors.white
+            : const Color(0xFF0A0F18);
+
+    return Material(
+      color: selected
+          ? swatchColor.withValues(alpha: isDark ? 0.18 : 0.12)
+          : theme.colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: selected ? swatchColor : theme.colorScheme.outline,
+              width: selected ? 1.6 : 1,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [option.logoTop, option.logoBottom],
+                  ),
+                  boxShadow: selected
+                      ? [
+                          BoxShadow(
+                            color: swatchColor.withValues(alpha: 0.42),
+                            blurRadius: 8,
+                            spreadRadius: 0.5,
+                          ),
+                        ]
+                      : null,
+                ),
+                child: selected
+                    ? Icon(Icons.check_rounded, size: 15, color: onSwatch)
+                    : null,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                option.label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected
+                      ? (isDark ? option.logoTop : option.lightPrimary)
+                      : theme.colorScheme.onSurface,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 

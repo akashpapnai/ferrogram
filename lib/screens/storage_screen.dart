@@ -42,6 +42,8 @@ class _StorageScreenState extends State<StorageScreen> {
                 final chartCard = _buildChartCard(breakdown, theme);
                 final categoriesCard = _buildCategoriesCard(breakdown, theme);
                 final largestCard = _buildLargestFilesCard(breakdown, theme);
+                final duplicatesCard =
+                    _buildDuplicatesCard(controller, breakdown, theme);
 
                 return SingleChildScrollView(
                   padding: EdgeInsets.symmetric(
@@ -71,6 +73,10 @@ class _StorageScreenState extends State<StorageScreen> {
                                       categoriesCard,
                                       const SizedBox(height: 24),
                                       largestCard,
+                                      if (duplicatesCard != null) ...[
+                                        const SizedBox(height: 24),
+                                        duplicatesCard,
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -84,6 +90,10 @@ class _StorageScreenState extends State<StorageScreen> {
                                 categoriesCard,
                                 const SizedBox(height: 20),
                                 largestCard,
+                                if (duplicatesCard != null) ...[
+                                  const SizedBox(height: 20),
+                                  duplicatesCard,
+                                ],
                               ],
                             ),
                     ),
@@ -343,6 +353,124 @@ class _StorageScreenState extends State<StorageScreen> {
                       ),
                     );
                   },
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget? _buildDuplicatesCard(
+    DriveController controller,
+    StorageBreakdown breakdown,
+    ThemeData theme,
+  ) {
+    final groups = breakdown.duplicateGroups;
+    if (groups.isEmpty) return null;
+
+    final dupCount = breakdown.duplicateFileCount;
+    final reclaimable = FormatUtils.formatBytes(
+      breakdown.reclaimableDuplicateBytes,
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionLabel(theme, 'DUPLICATE FILES (SHA-256)'),
+        Card(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: Colors.amber.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: const Icon(
+                        Icons.copy_all_rounded,
+                        color: Colors.amber,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '$dupCount duplicate ${dupCount == 1 ? 'file' : 'files'}',
+                            style: theme.textTheme.bodyLarge?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          Text(
+                            '$reclaimable reclaimable across ${groups.length} ${groups.length == 1 ? 'group' : 'groups'}',
+                            style: theme.textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: controller.busy
+                          ? null
+                          : () async {
+                              final confirmed = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Move duplicate copies to Trash?'),
+                                  content: Text(
+                                    'Keeps the oldest copy in each group and moves $dupCount duplicate ${dupCount == 1 ? 'file' : 'files'} to Trash.',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx, false),
+                                      child: const Text('Cancel'),
+                                    ),
+                                    FilledButton(
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      child: const Text('Move to Trash'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (confirmed == true && mounted) {
+                                await controller.trashDuplicateExtras();
+                              }
+                            },
+                      icon: const Icon(Icons.cleaning_services_outlined, size: 18),
+                      label: const Text('Clean up'),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              for (var i = 0; i < groups.take(8).length; i++) ...[
+                if (i > 0) const Divider(height: 1),
+                ListTile(
+                  dense: true,
+                  title: Text(
+                    groups[i].files.map((f) => f.name).join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${groups[i].files.length} copies · ${FormatUtils.formatBytes(groups[i].fileSize)} each',
+                  ),
+                  trailing: Text(
+                    FormatUtils.formatBytes(groups[i].reclaimableBytes),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: Colors.amber,
+                    ),
+                  ),
                 ),
               ],
             ],

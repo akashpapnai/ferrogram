@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/country_dial_code.dart';
 import '../state/drive_controller.dart';
+import '../widgets/ferrogram_logo.dart';
 
 class OnboardingScreen extends StatefulWidget {
   const OnboardingScreen({super.key});
@@ -72,14 +73,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(14),
-                        child: Image.asset(
-                          'assets/images/ferrogram_logo.png',
-                          width: 56,
-                          height: 56,
-                          filterQuality: FilterQuality.high,
-                        ),
+                      const FerroGramLogo(
+                        size: 56,
+                        borderRadius: 14,
                       ),
                       const SizedBox(width: 14),
                       Flexible(

@@ -128,8 +128,9 @@ class FormatUtils {
     String? mimeType, {
     required bool isFolder,
     String? fileName,
+    Color? folderColor,
   }) {
-    if (isFolder) return const Color(0xFFE07A3F);
+    if (isFolder) return folderColor ?? const Color(0xFFE07A3F);
     if (_isWordDoc(mimeType, fileName)) return const Color(0xFF2B7CD3);
     if (_isExcelDoc(mimeType, fileName)) return const Color(0xFF1D6F42);
     if (_isPowerPointDoc(mimeType, fileName)) return const Color(0xFFD24726);

@@ -127,12 +127,30 @@ class CategoryUsage {
       totalBytes <= 0 ? 0.0 : (bytes / totalBytes).clamp(0.0, 1.0);
 }
 
+class DuplicateGroup {
+  const DuplicateGroup({
+    required this.sha256,
+    required this.files,
+  });
+
+  final String sha256;
+  /// Files sharing the same SHA-256 content hash, ordered oldest first.
+  final List<DriveItem> files;
+
+  int get fileSize => files.isEmpty ? 0 : files.first.size;
+  int get duplicateCount => files.length > 1 ? files.length - 1 : 0;
+  int get reclaimableBytes => fileSize * duplicateCount;
+  List<DriveItem> get extras =>
+      files.length > 1 ? files.sublist(1) : const <DriveItem>[];
+}
+
 class StorageBreakdown {
   const StorageBreakdown({
     required this.totalBytes,
     required this.totalFiles,
     required this.categories,
     required this.largestFiles,
+    this.duplicateGroups = const [],
   });
 
   static const StorageBreakdown empty = StorageBreakdown(
@@ -140,16 +158,24 @@ class StorageBreakdown {
     totalFiles: 0,
     categories: [],
     largestFiles: [],
+    duplicateGroups: [],
   );
 
   final int totalBytes;
   final int totalFiles;
   final List<CategoryUsage> categories;
   final List<DriveItem> largestFiles;
+  final List<DuplicateGroup> duplicateGroups;
+
+  int get duplicateFileCount =>
+      duplicateGroups.fold<int>(0, (sum, g) => sum + g.duplicateCount);
+  int get reclaimableDuplicateBytes =>
+      duplicateGroups.fold<int>(0, (sum, g) => sum + g.reclaimableBytes);
 
   factory StorageBreakdown.fromFiles(List<DriveItem> activeFiles) {
     final byteTotals = <StorageCategory, int>{};
     final countTotals = <StorageCategory, int>{};
+    final byHash = <String, List<DriveItem>>{};
     var totalBytes = 0;
 
     for (final file in activeFiles) {
@@ -161,6 +187,11 @@ class StorageBreakdown {
       byteTotals[cat] = (byteTotals[cat] ?? 0) + file.size;
       countTotals[cat] = (countTotals[cat] ?? 0) + 1;
       totalBytes += file.size;
+
+      final hash = file.sha256;
+      if (hash != null && hash.isNotEmpty) {
+        byHash.putIfAbsent(hash, () => []).add(file);
+      }
     }
 
     final categories = byteTotals.entries
@@ -179,11 +210,25 @@ class StorageBreakdown {
         .toList()
       ..sort((a, b) => b.size.compareTo(a.size));
 
+    final duplicateGroups = <DuplicateGroup>[];
+    for (final entry in byHash.entries) {
+      if (entry.value.length < 2) continue;
+      final ordered = [...entry.value]
+        ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+      duplicateGroups.add(
+        DuplicateGroup(sha256: entry.key, files: ordered),
+      );
+    }
+    duplicateGroups.sort(
+      (a, b) => b.reclaimableBytes.compareTo(a.reclaimableBytes),
+    );
+
     return StorageBreakdown(
       totalBytes: totalBytes,
       totalFiles: sortedFiles.length,
       categories: categories,
       largestFiles: sortedFiles.take(5).toList(),
+      duplicateGroups: duplicateGroups,
     );
   }
 }

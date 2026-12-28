@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -1490,18 +1491,31 @@ class TelegramService {
   Future<int> pushIndexSnapshot({
     required StorageChannel channel,
     required List<DriveItem> items,
+    List<IndexTombstone> tombstones = const [],
     String? passphrase,
     int? previousIndexMessageId,
   }) async {
-    final payload = jsonEncode({
-      'schema': 1,
-      'updatedAt': DateTime.now().toUtc().toIso8601String(),
-      'encrypted': passphrase != null && passphrase.isNotEmpty,
-      'items': items.map((e) => e.toJson()).toList(),
-    });
+    final encodedItems = items.map((e) => e.toJson()).toList();
+    final encodedTombstones = tombstones.map((t) => t.toJson()).toList();
+    final isEncrypted = passphrase != null && passphrase.isNotEmpty;
+    final updatedAtIso = DateTime.now().toUtc().toIso8601String();
 
-    var bytes = Uint8List.fromList(utf8.encode(payload));
-    if (passphrase != null && passphrase.isNotEmpty) {
+    var bytes = items.length >= 500
+        ? await Isolate.run(
+            () => _encodeSnapshotBytes(
+              encodedItems: encodedItems,
+              encodedTombstones: encodedTombstones,
+              isEncrypted: isEncrypted,
+              updatedAtIso: updatedAtIso,
+            ),
+          )
+        : _encodeSnapshotBytes(
+            encodedItems: encodedItems,
+            encodedTombstones: encodedTombstones,
+            isEncrypted: isEncrypted,
+            updatedAtIso: updatedAtIso,
+          );
+    if (isEncrypted) {
       bytes = await _crypto.encrypt(bytes, passphrase);
     }
 
@@ -1567,7 +1581,8 @@ class TelegramService {
   }
 
   /// Finds and downloads the latest pinned FerroGram index snapshot from [channel].
-  Future<({List<DriveItem> items, int messageId})?> pullLatestIndexSnapshot({
+  Future<({List<DriveItem> items, List<IndexTombstone> tombstones, int messageId})?>
+      pullLatestIndexSnapshot({
     required StorageChannel channel,
     String? passphrase,
     int? knownMessageId,
@@ -1606,12 +1621,46 @@ class TelegramService {
       bytes = await _crypto.decrypt(bytes, passphrase);
     }
 
-    final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final snapshot = bytes.length >= 256 * 1024
+        ? await Isolate.run(() => _decodeSnapshotBytes(bytes))
+        : _decodeSnapshotBytes(bytes);
+
+    return (
+      items: snapshot.items,
+      tombstones: snapshot.tombstones,
+      messageId: messageId,
+    );
+  }
+
+  static Uint8List _encodeSnapshotBytes({
+    required List<Map<String, dynamic>> encodedItems,
+    required List<Map<String, dynamic>> encodedTombstones,
+    required bool isEncrypted,
+    required String updatedAtIso,
+  }) {
+    final payload = jsonEncode({
+      'schema': 2,
+      'updatedAt': updatedAtIso,
+      'encrypted': isEncrypted,
+      'items': encodedItems,
+      if (encodedTombstones.isNotEmpty) 'tombstones': encodedTombstones,
+    });
+    return Uint8List.fromList(utf8.encode(payload));
+  }
+
+  static ({List<DriveItem> items, List<IndexTombstone> tombstones})
+      _decodeSnapshotBytes(Uint8List rawBytes) {
+    final decoded = jsonDecode(utf8.decode(rawBytes)) as Map<String, dynamic>;
     final rawItems = (decoded['items'] as List<dynamic>? ?? const []);
     final items = rawItems
-        .map((e) => DriveItem.fromJson(e as Map<String, dynamic>))
+        .whereType<Map<String, dynamic>>()
+        .map(DriveItem.fromJson)
         .toList();
-
-    return (items: items, messageId: messageId);
+    final rawTombstones = (decoded['tombstones'] as List<dynamic>? ?? const []);
+    final tombstones = rawTombstones
+        .whereType<Map<String, dynamic>>()
+        .map(IndexTombstone.fromJson)
+        .toList();
+    return (items: items, tombstones: tombstones);
   }
 }

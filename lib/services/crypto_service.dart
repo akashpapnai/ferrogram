@@ -176,8 +176,87 @@ class CryptoService {
     return clear is Uint8List ? clear : Uint8List.fromList(clear);
   }
 
+  static const String passphraseCheckPlaintext = 'FERROGRAM_KEY_CHECK_V1';
+
+  /// Produces a base64-encoded AES-256-GCM verification envelope that can be
+  /// used to instantly confirm whether a passphrase matches previously saved data.
+  Future<String> createPassphraseCheck(String passphrase) async {
+    final encrypted = await encrypt(
+      Uint8List.fromList(utf8.encode(passphraseCheckPlaintext)),
+      passphrase,
+    );
+    return base64Encode(encrypted);
+  }
+
+  /// Returns `true` if [passphrase] successfully decrypts [encodedCheck].
+  Future<bool> verifyPassphraseCheck(
+    String encodedCheck,
+    String passphrase,
+  ) async {
+    try {
+      final bytes = base64Decode(encodedCheck);
+      final clear = await decrypt(bytes, passphrase);
+      return utf8.decode(clear) == passphraseCheckPlaintext;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Derives a salted PBKDF2-HMAC-SHA256 hash record (`saltB64:hashB64`) for the
+  /// local App Lock PIN.
+  Future<String> hashPin(String pin) async {
+    final salt = _randomBytes(16);
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: Hmac.sha256(),
+      iterations: 60000,
+      bits: 256,
+    );
+    final key = await pbkdf2.deriveKey(
+      secretKey: SecretKey(utf8.encode(pin)),
+      nonce: salt,
+    );
+    final bytes = await key.extractBytes();
+    return '${base64Encode(salt)}:${base64Encode(bytes)}';
+  }
+
+  /// Constant-time verification of a local App Lock [pin] against [storedHash].
+  Future<bool> verifyPin(String pin, String storedHash) async {
+    final parts = storedHash.split(':');
+    if (parts.length != 2) return false;
+    try {
+      final salt = base64Decode(parts[0]);
+      final expected = base64Decode(parts[1]);
+      final pbkdf2 = Pbkdf2(
+        macAlgorithm: Hmac.sha256(),
+        iterations: 60000,
+        bits: 256,
+      );
+      final key = await pbkdf2.deriveKey(
+        secretKey: SecretKey(utf8.encode(pin)),
+        nonce: salt,
+      );
+      final actual = await key.extractBytes();
+      if (actual.length != expected.length) return false;
+      var diff = 0;
+      for (var i = 0; i < actual.length; i++) {
+        diff |= actual[i] ^ expected[i];
+      }
+      return diff == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static String sha256Hex(List<int> bytes) {
     return crypto.sha256.convert(bytes).toString();
+  }
+
+  /// Computes a streaming SHA-256 hex digest for [filePath] without loading the
+  /// entire file into memory.
+  static Future<String> sha256File(String filePath) async {
+    final file = File(filePath);
+    final digest = await crypto.sha256.bind(file.openRead()).first;
+    return digest.toString();
   }
 
   static String md5Hex(List<int> bytes) {
