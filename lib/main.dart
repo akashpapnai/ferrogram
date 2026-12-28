@@ -14,6 +14,7 @@ import 'services/database_service.dart';
 import 'services/secure_prefs_service.dart';
 import 'state/drive_controller.dart';
 import 'theme/app_theme.dart';
+import 'widgets/app_lock_screen.dart';
 import 'widgets/ferrogram_logo.dart';
 
 void _logCrash(String source, Object error, StackTrace? stack) {
@@ -84,7 +85,7 @@ class FerroGramApp extends StatelessWidget {
             home: controller.initializing
                 ? const _SplashScreen()
                 : controller.isReady
-                    ? const DriveHomeScreen()
+                    ? const AppLockGate(child: DriveHomeScreen())
                     : const OnboardingScreen(),
           );
         },

@@ -1326,6 +1326,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       if (controller.busy)
                         const LinearProgressIndicator(minHeight: 2),
                       _buildBreadcrumbBar(controller, theme, isWide: isWide),
+                      if (!controller.viewingTrash)
+                        _buildFilterChipBar(controller, theme, isWide: isWide),
                       if (controller.viewingTrash && controller.items.isNotEmpty)
                         Container(
                           padding: const EdgeInsets.symmetric(
@@ -1375,83 +1377,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                                     details.globalPosition,
                                   ),
                           child: controller.items.isEmpty
-                              ? EmptyState(
-                                icon: controller.viewingTrash
-                                    ? Icons.delete_outline_rounded
-                                    : (controller.searchQuery.isNotEmpty
-                                        ? Icons.search_off_rounded
-                                        : Icons.cloud_upload_outlined),
-                                title: controller.viewingTrash
-                                    ? 'Trash is empty'
-                                    : (controller.searchQuery.isNotEmpty
-                                        ? 'No matching items'
-                                        : 'This folder is empty'),
-                                subtitle: controller.viewingTrash
-                                    ? 'Items you move to Trash appear here so you can restore or delete them permanently.'
-                                    : (controller.searchQuery.isNotEmpty
-                                        ? 'Try a different search term.'
-                                        : 'Drag & drop files or folders here, or use the buttons below.'),
-                                action: (controller.viewingTrash ||
-                                        controller.searchQuery.isNotEmpty)
-                                    ? null
-                                    : Wrap(
-                                        spacing: 12,
-                                        runSpacing: 8,
-                                        alignment: WrapAlignment.center,
-                                        children: [
-                                          FilledButton.icon(
-                                            onPressed: () =>
-                                                _handleUpload(controller),
-                                            icon: const Icon(
-                                              Icons.upload_rounded,
-                                            ),
-                                            label: const Text('Upload file'),
-                                          ),
-                                          OutlinedButton.icon(
-                                            onPressed: () =>
-                                                _handleUploadFolder(controller),
-                                            icon: const Icon(
-                                              Icons.drive_folder_upload_rounded,
-                                            ),
-                                            label: const Text('Upload folder'),
-                                          ),
-                                          OutlinedButton.icon(
-                                            onPressed: _openNewWordDocument,
-                                            icon: const Icon(
-                                              Icons.article_rounded,
-                                              color: Color(0xFF2B7CD3),
-                                            ),
-                                            label: const Text('Word'),
-                                          ),
-                                          OutlinedButton.icon(
-                                            onPressed: _openNewSpreadsheet,
-                                            icon: const Icon(
-                                              Icons.table_chart_rounded,
-                                              color: Color(0xFF1D6F42),
-                                            ),
-                                            label: const Text('Excel'),
-                                          ),
-                                          OutlinedButton.icon(
-                                            onPressed: _openNewPresentation,
-                                            icon: const Icon(
-                                              Icons.slideshow_rounded,
-                                              color: Color(0xFFD24726),
-                                            ),
-                                            label: const Text('PowerPoint'),
-                                          ),
-                                          OutlinedButton.icon(
-                                            onPressed: () =>
-                                                _showNewFolderDialog(
-                                              controller,
-                                            ),
-                                            icon: const Icon(
-                                              Icons.create_new_folder_outlined,
-                                            ),
-                                            label: const Text('New folder'),
-                                          ),
-                                        ],
-                                      ),
-                              )
+                              ? _buildEmptyView(controller)
                               : _buildItemsView(controller),
                         ),
                       ),
@@ -2415,12 +2341,47 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   theme: theme,
                   icon: Icons.folder_copy_rounded,
                   label: 'My Drive',
-                  selected: !controller.viewingTrash &&
+                  selected: controller.activeView == DriveView.myDrive &&
                       controller.currentFolderId == null,
                   onTap: () {
                     if (!isWide) Navigator.pop(context);
                     _clearSelection();
                     controller.openMyDrive();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.history_rounded,
+                  label: 'Recent',
+                  selected: controller.activeView == DriveView.recent,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _clearSelection();
+                    controller.openRecent();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.star_rounded,
+                  label: 'Starred',
+                  badgeCount: controller.starredCount,
+                  selected: controller.activeView == DriveView.starred,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _clearSelection();
+                    controller.openStarred();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.offline_pin_rounded,
+                  label: 'Offline',
+                  badgeCount: controller.offlineCount,
+                  selected: controller.activeView == DriveView.offline,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _clearSelection();
+                    controller.openOffline();
                   },
                 ),
                 _buildNavItem(
@@ -2636,6 +2597,303 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
+  Widget _buildSortMenuButton(DriveController controller, ThemeData theme) {
+    final activeField = controller.sortField;
+    final asc = controller.sortAscending;
+    final isDark = theme.brightness == Brightness.dark;
+    final accent = theme.colorScheme.primary;
+    final label =
+        activeField == DriveSortField.updatedAt ? 'Date' : activeField.label;
+
+    IconData iconFor(DriveSortField field) => switch (field) {
+          DriveSortField.name => Icons.sort_by_alpha_rounded,
+          DriveSortField.updatedAt => Icons.schedule_rounded,
+          DriveSortField.size => Icons.data_usage_rounded,
+          DriveSortField.type => Icons.category_outlined,
+        };
+
+    return Builder(
+      builder: (btnContext) => Tooltip(
+        message: 'Sort: ${activeField.label} (${asc ? 'Ascending' : 'Descending'})',
+        child: Material(
+          color: theme.colorScheme.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: () async {
+              final obj = btnContext.findRenderObject();
+              if (obj is! RenderBox || !obj.hasSize || !obj.attached) return;
+              final pos = obj.localToGlobal(
+                Offset(obj.size.width, obj.size.height + 6),
+              );
+              final selected = await showFerroContextMenu<Object>(
+                context: context,
+                globalPosition: pos,
+                header: 'Sort by',
+                headerIcon: Icons.sort_rounded,
+                entries: [
+                  for (final field in DriveSortField.values)
+                    FerroMenuEntry<Object>(
+                      value: field,
+                      icon: field == activeField
+                          ? Icons.check_rounded
+                          : iconFor(field),
+                      iconColor: field == activeField ? accent : null,
+                      label: field.label,
+                    ),
+                  FerroMenuEntry<Object>(
+                    value: 'asc',
+                    icon: asc
+                        ? Icons.check_rounded
+                        : Icons.arrow_upward_rounded,
+                    iconColor: asc ? accent : null,
+                    label: 'Ascending',
+                    dividerBefore: true,
+                  ),
+                  FerroMenuEntry<Object>(
+                    value: 'desc',
+                    icon: !asc
+                        ? Icons.check_rounded
+                        : Icons.arrow_downward_rounded,
+                    iconColor: !asc ? accent : null,
+                    label: 'Descending',
+                  ),
+                ],
+              );
+              if (!mounted || selected == null) return;
+              if (selected is DriveSortField) {
+                await controller.setSort(selected);
+              } else if (selected == 'asc') {
+                await controller.setSort(activeField, ascending: true);
+              } else if (selected == 'desc') {
+                await controller.setSort(activeField, ascending: false);
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: theme.colorScheme.outline.withValues(
+                    alpha: isDark ? 0.9 : 1.0,
+                  ),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    asc
+                        ? Icons.arrow_upward_rounded
+                        : Icons.arrow_downward_rounded,
+                    size: 15,
+                    color: accent,
+                  ),
+                  const SizedBox(width: 5),
+                  Text(
+                    label,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: theme.colorScheme.onSurface.withValues(alpha: 0.9),
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 17,
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.58),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFilterChipBar(
+    DriveController controller,
+    ThemeData theme, {
+    required bool isWide,
+  }) {
+    final activeFilter = controller.activeFilter;
+    final availableFilters = controller.activeView == DriveView.offline
+        ? DriveFilter.values.where((f) => f != DriveFilter.offline).toList()
+        : DriveFilter.values;
+
+    return SizedBox(
+      height: 44,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: EdgeInsets.fromLTRB(isWide ? 16 : 12, 2, isWide ? 16 : 12, 8),
+        itemCount: availableFilters.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 8),
+        itemBuilder: (context, index) {
+          final filter = availableFilters[index];
+          final selected = filter == activeFilter;
+          final icon = switch (filter) {
+            DriveFilter.all => Icons.apps_rounded,
+            DriveFilter.images => Icons.image_outlined,
+            DriveFilter.videos => Icons.movie_outlined,
+            DriveFilter.audio => Icons.audio_file_outlined,
+            DriveFilter.documents => Icons.description_outlined,
+            DriveFilter.archives => Icons.folder_zip_outlined,
+            DriveFilter.encrypted => Icons.lock_outline_rounded,
+            DriveFilter.offline => Icons.offline_pin_outlined,
+          };
+          return FilterChip(
+            selected: selected,
+            showCheckmark: false,
+            avatar: Icon(
+              icon,
+              size: 16,
+              color: selected
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.onSurface.withValues(alpha: 0.65),
+            ),
+            label: Text(filter.label),
+            labelStyle: theme.textTheme.labelSmall?.copyWith(
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+              color: selected
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.onSurface.withValues(alpha: 0.8),
+            ),
+            visualDensity: VisualDensity.compact,
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            selectedColor: theme.colorScheme.primary.withValues(alpha: 0.14),
+            side: BorderSide(
+              color: selected
+                  ? theme.colorScheme.primary.withValues(alpha: 0.55)
+                  : theme.colorScheme.outline.withValues(alpha: 0.7),
+            ),
+            onSelected: (_) {
+              _clearSelection();
+              controller.setFilter(
+                selected && filter != DriveFilter.all
+                    ? DriveFilter.all
+                    : filter,
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildEmptyView(DriveController controller) {
+    final hasFilter = controller.activeFilter != DriveFilter.all;
+    final hasSearch = controller.searchQuery.isNotEmpty;
+
+    if (controller.viewingTrash) {
+      return const EmptyState(
+        icon: Icons.delete_outline_rounded,
+        title: 'Trash is empty',
+        subtitle:
+            'Items you move to Trash appear here so you can restore or delete them permanently.',
+      );
+    }
+
+    if (hasSearch) {
+      return const EmptyState(
+        icon: Icons.search_off_rounded,
+        title: 'No matching items',
+        subtitle: 'Try a different search term.',
+      );
+    }
+
+    if (hasFilter) {
+      return EmptyState(
+        icon: Icons.filter_list_off_rounded,
+        title: 'No ${controller.activeFilter.label.toLowerCase()} found',
+        subtitle: 'Try clearing the active filter to see everything.',
+        action: OutlinedButton.icon(
+          onPressed: () => controller.setFilter(DriveFilter.all),
+          icon: const Icon(Icons.close_rounded),
+          label: const Text('Clear filter'),
+        ),
+      );
+    }
+
+    switch (controller.activeView) {
+      case DriveView.recent:
+        return const EmptyState(
+          icon: Icons.history_rounded,
+          title: 'No recent files',
+          subtitle: 'Files you upload or edit will appear here automatically.',
+        );
+      case DriveView.starred:
+        return const EmptyState(
+          icon: Icons.star_outline_rounded,
+          title: 'No starred items',
+          subtitle:
+              'Right-click or tap the menu on any file or folder to add it to Starred.',
+        );
+      case DriveView.offline:
+        return const EmptyState(
+          icon: Icons.offline_pin_outlined,
+          title: 'No offline files',
+          subtitle:
+              'Choose "Make available offline" on any file to keep a persistent local copy.',
+        );
+      case DriveView.myDrive:
+      case DriveView.trash:
+        return EmptyState(
+          icon: Icons.cloud_upload_outlined,
+          title: 'This folder is empty',
+          subtitle:
+              'Drag & drop files or folders here, or use the buttons below.',
+          action: Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: () => _handleUpload(controller),
+                icon: const Icon(Icons.upload_rounded),
+                label: const Text('Upload file'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _handleUploadFolder(controller),
+                icon: const Icon(Icons.drive_folder_upload_rounded),
+                label: const Text('Upload folder'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _openNewWordDocument,
+                icon: const Icon(
+                  Icons.article_rounded,
+                  color: Color(0xFF2B7CD3),
+                ),
+                label: const Text('Word'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _openNewSpreadsheet,
+                icon: const Icon(
+                  Icons.table_chart_rounded,
+                  color: Color(0xFF1D6F42),
+                ),
+                label: const Text('Excel'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _openNewPresentation,
+                icon: const Icon(
+                  Icons.slideshow_rounded,
+                  color: Color(0xFFD24726),
+                ),
+                label: const Text('PowerPoint'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _showNewFolderDialog(controller),
+                icon: const Icon(Icons.create_new_folder_outlined),
+                label: const Text('New folder'),
+              ),
+            ],
+          ),
+        );
+    }
+  }
+
   Widget _buildBreadcrumbBar(
     DriveController controller,
     ThemeData theme, {
@@ -2696,7 +2954,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           ),
           if (itemCount > 0)
             Padding(
-              padding: EdgeInsets.only(right: isWide ? 18 : 4),
+              padding: EdgeInsets.only(right: isWide ? 8 : 4),
               child: Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 9,
@@ -2716,6 +2974,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   style: theme.textTheme.labelSmall,
                 ),
               ),
+            ),
+          if (!controller.viewingTrash)
+            Padding(
+              padding: EdgeInsets.only(right: isWide ? 12 : 2),
+              child: _buildSortMenuButton(controller, theme),
             ),
           if (!isWide)
             Padding(
@@ -3340,6 +3603,18 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   icon: Icons.download_rounded,
                   label: 'Download files',
                 ),
+              FerroMenuEntry(
+                value: selectedItems.every((i) => i.starred)
+                    ? 'unstar'
+                    : 'star',
+                icon: selectedItems.every((i) => i.starred)
+                    ? Icons.star_outline_rounded
+                    : Icons.star_rounded,
+                iconColor: const Color(0xFFF5B301),
+                label: selectedItems.every((i) => i.starred)
+                    ? 'Remove from Starred'
+                    : 'Add to Starred',
+              ),
               const FerroMenuEntry(
                 value: 'move',
                 icon: Icons.drive_file_move_outlined,
@@ -3364,6 +3639,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     switch (action) {
       case 'download':
         await _handleDownloadMultiple(controller, selectedItems);
+      case 'star':
+        await controller.setStarredMultiple(selectedItems, true);
+        if (mounted) _clearSelection();
+      case 'unstar':
+        await controller.setStarredMultiple(selectedItems, false);
+        if (mounted) _clearSelection();
       case 'move':
         await _showMoveMultipleDialog(controller, selectedItems);
       case 'trash':
@@ -3376,6 +3657,120 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       case 'clear':
         _clearSelection();
     }
+  }
+
+  Future<void> _showVersionHistorySheet(
+    DriveController controller,
+    DriveItem item,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return Consumer<DriveController>(
+          builder: (ctx, ctrl, _) {
+            final current = ctrl.items.where((i) => i.id == item.id).firstOrNull ?? item;
+            final revisions = current.revisions;
+            final theme = Theme.of(ctx);
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.history_rounded),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Version history',
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  current.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Divider(height: 1),
+                    if (revisions.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.all(28),
+                        child: Text(
+                          'No saved previous versions for this file.',
+                          textAlign: TextAlign.center,
+                        ),
+                      )
+                    else
+                      Flexible(
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: revisions.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, index) {
+                            final rev = revisions[index];
+                            return ListTile(
+                              leading: const Icon(Icons.restore_page_outlined),
+                              title: Text(
+                                FormatUtils.formatDate(rev.savedAt),
+                                style: const TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              subtitle: Text(
+                                '${FormatUtils.formatBytes(rev.size)}'
+                                '${rev.encrypted ? ' · Encrypted' : ''}',
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton(
+                                    onPressed: () async {
+                                      await ctrl.restoreRevision(current, rev);
+                                      if (ctx.mounted) Navigator.pop(ctx);
+                                    },
+                                    child: const Text('Restore'),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Delete revision',
+                                    icon: const Icon(
+                                      Icons.delete_outline_rounded,
+                                      color: Colors.redAccent,
+                                      size: 20,
+                                    ),
+                                    onPressed: () =>
+                                        ctrl.deleteRevision(current, rev),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   void _handleItemAction(
@@ -3415,6 +3810,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _toggleSelection(item, visibleItems: controller.items);
       case DriveItemAction.download:
         _handleDownload(controller, item);
+      case DriveItemAction.toggleStar:
+        controller.toggleStar(item);
+      case DriveItemAction.toggleOffline:
+        controller.toggleOfflinePin(item);
+      case DriveItemAction.versionHistory:
+        _showVersionHistorySheet(controller, item);
       case DriveItemAction.rename:
         _showRenameDialog(controller, item);
       case DriveItemAction.move:

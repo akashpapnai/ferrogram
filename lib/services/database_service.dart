@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -9,9 +10,10 @@ import '../models/drive_item.dart';
 /// Cross-platform SQLite metadata index for FerroGram.
 /// Uses `sqflite_common_ffi` on Windows/Linux/macOS and native `sqflite` on Android/iOS.
 class DatabaseService {
-  static const int _schemaVersion = 2;
+  static const int _schemaVersion = 5;
   static const String _dbFileName = 'ferrogram_index.db';
   static const String _table = 'drive_items';
+  static const String _tombstonesTable = 'index_tombstones';
 
   Database? _db;
   Future<Database>? _openFuture;
@@ -65,10 +67,19 @@ class DatabaseService {
             mime_type TEXT,
             sha256 TEXT,
             encrypted INTEGER NOT NULL DEFAULT 0,
+            starred INTEGER NOT NULL DEFAULT 0,
+            pinned_offline INTEGER NOT NULL DEFAULT 0,
             chunks_json TEXT NOT NULL DEFAULT '[]',
+            revisions_json TEXT NOT NULL DEFAULT '[]',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             deleted_at INTEGER
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE $_tombstonesTable (
+            id TEXT PRIMARY KEY,
+            deleted_at INTEGER NOT NULL
           )
         ''');
         await db.execute(
@@ -80,6 +91,27 @@ class DatabaseService {
         await db.execute(
           'CREATE INDEX idx_drive_items_deleted_at ON $_table(deleted_at)',
         );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_starred ON $_table(starred)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_sha256 ON $_table(sha256)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_updated_at ON $_table(updated_at)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_recent ON $_table(type, deleted_at, updated_at DESC)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_active_parent ON $_table(deleted_at, parent_id)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_offline ON $_table(pinned_offline, type, deleted_at)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_encrypted ON $_table(encrypted, type, deleted_at)',
+        );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -88,6 +120,48 @@ class DatabaseService {
           );
           await db.execute(
             'CREATE INDEX IF NOT EXISTS idx_drive_items_deleted_at ON $_table(deleted_at)',
+          );
+        }
+        if (oldVersion < 3) {
+          await db.execute(
+            'ALTER TABLE $_table ADD COLUMN starred INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'ALTER TABLE $_table ADD COLUMN pinned_offline INTEGER NOT NULL DEFAULT 0',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_starred ON $_table(starred)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_sha256 ON $_table(sha256)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_updated_at ON $_table(updated_at)',
+          );
+        }
+        if (oldVersion < 4) {
+          await db.execute(
+            "ALTER TABLE $_table ADD COLUMN revisions_json TEXT NOT NULL DEFAULT '[]'",
+          );
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS $_tombstonesTable (
+              id TEXT PRIMARY KEY,
+              deleted_at INTEGER NOT NULL
+            )
+          ''');
+        }
+        if (oldVersion < 5) {
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_recent ON $_table(type, deleted_at, updated_at DESC)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_active_parent ON $_table(deleted_at, parent_id)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_offline ON $_table(pinned_offline, type, deleted_at)',
+          );
+          await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_drive_items_encrypted ON $_table(encrypted, type, deleted_at)',
           );
         }
       },
@@ -113,10 +187,19 @@ class DatabaseService {
               mime_type TEXT,
               sha256 TEXT,
               encrypted INTEGER NOT NULL DEFAULT 0,
+              starred INTEGER NOT NULL DEFAULT 0,
+              pinned_offline INTEGER NOT NULL DEFAULT 0,
               chunks_json TEXT NOT NULL DEFAULT '[]',
+              revisions_json TEXT NOT NULL DEFAULT '[]',
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL,
               deleted_at INTEGER
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE $_tombstonesTable (
+              id TEXT PRIMARY KEY,
+              deleted_at INTEGER NOT NULL
             )
           ''');
         },
@@ -141,14 +224,383 @@ class DatabaseService {
     return rows.map(DriveItem.fromDbMap).toList();
   }
 
-  Future<List<DriveItem>> search(String query) async {
+  Future<List<DriveItem>> listStarred({String? query}) async {
     final db = await _database();
-    final escaped = query
+    final trimmed = query?.trim() ?? '';
+    final List<Map<String, Object?>> rows;
+    if (trimmed.isNotEmpty) {
+      final escaped = _escapeLike(trimmed);
+      rows = await db.query(
+        _table,
+        where: r"starred = 1 AND deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
+        whereArgs: ['%$escaped%'],
+        orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
+      );
+    } else {
+      rows = await db.query(
+        _table,
+        where: 'starred = 1 AND deleted_at IS NULL',
+        orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
+      );
+    }
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  Future<List<DriveItem>> listRecent({int limit = 50, String? query}) async {
+    final db = await _database();
+    final trimmed = query?.trim() ?? '';
+    final List<Map<String, Object?>> rows;
+    if (trimmed.isNotEmpty) {
+      final escaped = _escapeLike(trimmed);
+      rows = await db.query(
+        _table,
+        where: r"type = 'file' AND deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
+        whereArgs: ['%$escaped%'],
+        orderBy: 'updated_at DESC',
+        limit: limit,
+      );
+    } else {
+      rows = await db.query(
+        _table,
+        where: "type = 'file' AND deleted_at IS NULL",
+        orderBy: 'updated_at DESC',
+        limit: limit,
+      );
+    }
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  Future<List<DriveItem>> listPinnedOffline({String? query}) async {
+    final db = await _database();
+    final trimmed = query?.trim() ?? '';
+    final List<Map<String, Object?>> rows;
+    if (trimmed.isNotEmpty) {
+      final escaped = _escapeLike(trimmed);
+      rows = await db.query(
+        _table,
+        where: r"pinned_offline = 1 AND type = 'file' AND deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
+        whereArgs: ['%$escaped%'],
+        orderBy: 'LOWER(name) ASC',
+      );
+    } else {
+      rows = await db.query(
+        _table,
+        where: "pinned_offline = 1 AND type = 'file' AND deleted_at IS NULL",
+        orderBy: 'LOWER(name) ASC',
+      );
+    }
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  Future<void> setStarred(String id, bool starred) async {
+    final db = await _database();
+    await db.update(
+      _table,
+      {'starred': starred ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> setPinnedOffline(String id, bool pinned) async {
+    final db = await _database();
+    await db.update(
+      _table,
+      {'pinned_offline': pinned ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> clearAllOfflinePins() async {
+    final db = await _database();
+    await db.update(
+      _table,
+      {'pinned_offline': 0},
+      where: 'pinned_offline = 1',
+    );
+  }
+
+  Future<DriveItem?> findActiveBySha256(
+    String sha256, {
+    bool? encrypted,
+    int? size,
+    String? excludeId,
+  }) async {
+    if (sha256.isEmpty) return null;
+    final db = await _database();
+    final whereParts = <String>[
+      "type = 'file'",
+      'deleted_at IS NULL',
+      'sha256 = ?',
+    ];
+    final args = <Object?>[sha256];
+    if (encrypted != null) {
+      whereParts.add('encrypted = ?');
+      args.add(encrypted ? 1 : 0);
+    }
+    if (size != null) {
+      whereParts.add('size = ?');
+      args.add(size);
+    }
+    if (excludeId != null) {
+      whereParts.add('id != ?');
+      args.add(excludeId);
+    }
+    final rows = await db.query(
+      _table,
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+      orderBy: 'created_at ASC',
+      limit: 5,
+    );
+    for (final row in rows) {
+      final item = DriveItem.fromDbMap(row);
+      if (item.chunks.isNotEmpty) return item;
+    }
+    return null;
+  }
+
+  /// Lightweight SQL count for Starred items (avoids decoding JSON blobs).
+  Future<int> starredCount() async {
+    final db = await _database();
+    final res = await db.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM $_table WHERE starred = 1 AND deleted_at IS NULL',
+    );
+    if (res.isEmpty) return 0;
+    return (res.first['cnt'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Lightweight SQL count for offline-pinned files.
+  Future<int> offlineCount() async {
+    final db = await _database();
+    final res = await db.rawQuery(
+      "SELECT COUNT(*) AS cnt FROM $_table WHERE pinned_offline = 1 AND type = 'file' AND deleted_at IS NULL",
+    );
+    if (res.isEmpty) return 0;
+    return (res.first['cnt'] as num?)?.toInt() ?? 0;
+  }
+
+  /// SQL-filtered, sorted, and capped query for category filter chips so
+  /// drives with 10k–50k+ files never load and decode the whole table in Dart.
+  Future<List<DriveItem>> listActiveFilesFiltered({
+    required DriveFilter filter,
+    required DriveSortField sortField,
+    required bool sortAscending,
+    int limit = 500,
+  }) async {
+    final db = await _database();
+    final whereParts = <String>["type = 'file'", 'deleted_at IS NULL'];
+    final args = <Object?>[];
+
+    switch (filter) {
+      case DriveFilter.all:
+        break;
+      case DriveFilter.encrypted:
+        whereParts.add('encrypted = 1');
+      case DriveFilter.offline:
+        whereParts.add('pinned_offline = 1');
+      case DriveFilter.images:
+        final clauses = <String>["LOWER(mime_type) LIKE 'image/%'"];
+        for (final ext in const ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic']) {
+          clauses.add('LOWER(name) LIKE ?');
+          args.add('%.$ext');
+        }
+        whereParts.add('(${clauses.join(' OR ')})');
+      case DriveFilter.videos:
+        final clauses = <String>["LOWER(mime_type) LIKE 'video/%'"];
+        for (final ext in const ['mp4', 'mkv', 'mov', 'avi', 'webm']) {
+          clauses.add('LOWER(name) LIKE ?');
+          args.add('%.$ext');
+        }
+        whereParts.add('(${clauses.join(' OR ')})');
+      case DriveFilter.audio:
+        final clauses = <String>["LOWER(mime_type) LIKE 'audio/%'"];
+        for (final ext in const ['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a']) {
+          clauses.add('LOWER(name) LIKE ?');
+          args.add('%.$ext');
+        }
+        whereParts.add('(${clauses.join(' OR ')})');
+      case DriveFilter.archives:
+        final clauses = <String>[
+          "LOWER(mime_type) LIKE '%zip%'",
+          "LOWER(mime_type) LIKE '%tar%'",
+          "LOWER(mime_type) LIKE '%gzip%'",
+          "LOWER(mime_type) LIKE '%bzip%'",
+          "LOWER(mime_type) LIKE '%7z%'",
+          "LOWER(mime_type) LIKE '%rar%'",
+          "LOWER(mime_type) LIKE '%compressed%'",
+        ];
+        for (final ext in const ['zip', 'tar', 'gz', '7z', 'rar']) {
+          clauses.add('LOWER(name) LIKE ?');
+          args.add('%.$ext');
+        }
+        whereParts.add('(${clauses.join(' OR ')})');
+      case DriveFilter.documents:
+        final clauses = <String>[
+          "LOWER(mime_type) = 'application/pdf'",
+          "LOWER(mime_type) LIKE 'text/%'",
+          "LOWER(mime_type) LIKE '%word%'",
+          "LOWER(mime_type) LIKE '%document%'",
+          "LOWER(mime_type) LIKE '%spreadsheet%'",
+          "LOWER(mime_type) LIKE '%excel%'",
+          "LOWER(mime_type) LIKE '%presentation%'",
+          "LOWER(mime_type) LIKE '%powerpoint%'",
+          "LOWER(mime_type) LIKE '%json%'",
+          "LOWER(mime_type) LIKE '%xml%'",
+          "LOWER(mime_type) LIKE '%csv%'",
+        ];
+        for (final ext in const [
+          'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'
+        ]) {
+          clauses.add('LOWER(name) LIKE ?');
+          args.add('%.$ext');
+        }
+        whereParts.add('(${clauses.join(' OR ')})');
+    }
+
+    final dir = sortAscending ? 'ASC' : 'DESC';
+    final orderBy = switch (sortField) {
+      DriveSortField.name => 'LOWER(name) $dir',
+      DriveSortField.updatedAt => 'updated_at $dir, LOWER(name) ASC',
+      DriveSortField.size => 'size $dir, LOWER(name) ASC',
+      DriveSortField.type => 'LOWER(COALESCE(mime_type, \'\')) $dir, LOWER(name) ASC',
+    };
+
+    final rows = await db.query(
+      _table,
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+      orderBy: orderBy,
+      limit: limit,
+    );
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  /// Returns all Telegram chunk message IDs still referenced by items OR their
+  /// saved revisions outside [excludeItemIds], reading only the JSON columns
+  /// so large drives stay fast and memory-light.
+  Future<Set<int>> collectReferencedMessageIds({
+    Set<String> excludeItemIds = const {},
+  }) async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      columns: const ['id', 'chunks_json', 'revisions_json'],
+      where: "type = 'file'",
+    );
+    final referenced = <int>{};
+    void collectChunkList(Object? decoded) {
+      if (decoded is! List) return;
+      for (final entry in decoded) {
+        if (entry is Map) {
+          final msgId = (entry['messageId'] as num?)?.toInt();
+          if (msgId != null && msgId != 0) referenced.add(msgId);
+        }
+      }
+    }
+
+    for (final row in rows) {
+      final id = row['id'] as String?;
+      if (id != null && excludeItemIds.contains(id)) continue;
+
+      final chunksRaw = row['chunks_json'] as String?;
+      if (chunksRaw != null && chunksRaw.length > 2) {
+        try {
+          collectChunkList(jsonDecode(chunksRaw));
+        } catch (_) {}
+      }
+
+      final revsRaw = row['revisions_json'] as String?;
+      if (revsRaw != null && revsRaw.length > 2) {
+        try {
+          final decodedRevs = jsonDecode(revsRaw);
+          if (decodedRevs is List) {
+            for (final rev in decodedRevs) {
+              if (rev is Map) {
+                collectChunkList(rev['chunks']);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    return referenced;
+  }
+
+  Future<List<IndexTombstone>> listTombstones() async {
+    final db = await _database();
+    final rows = await db.query(_tombstonesTable, orderBy: 'deleted_at ASC');
+    return rows.map(IndexTombstone.fromDbMap).toList();
+  }
+
+  Future<void> recordTombstones(
+    Iterable<String> ids, {
+    DateTime? deletedAt,
+  }) async {
+    if (ids.isEmpty) return;
+    final db = await _database();
+    final ms = (deletedAt ?? DateTime.now()).toUtc().millisecondsSinceEpoch;
+    final batch = db.batch();
+    for (final id in ids) {
+      batch.insert(
+        _tombstonesTable,
+        {'id': id, 'deleted_at': ms},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<void> replaceTombstones(List<IndexTombstone> tombstones) async {
+    final db = await _database();
+    await db.transaction((txn) async {
+      await txn.delete(_tombstonesTable);
+      final batch = txn.batch();
+      for (final t in tombstones) {
+        batch.insert(
+          _tombstonesTable,
+          t.toDbMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<void> clearTombstones(Iterable<String> ids) async {
+    if (ids.isEmpty) return;
+    final db = await _database();
+    final batch = db.batch();
+    for (final id in ids) {
+      batch.delete(_tombstonesTable, where: 'id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<List<DriveItem>> listExpiredTrashed(DateTime cutoffUtc) async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      where: 'deleted_at IS NOT NULL AND deleted_at <= ?',
+      whereArgs: [cutoffUtc.toUtc().millisecondsSinceEpoch],
+      orderBy: 'deleted_at ASC',
+    );
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  String _escapeLike(String query) {
+    return query
         .trim()
         .toLowerCase()
         .replaceAll(r'\', r'\\')
         .replaceAll('%', r'\%')
         .replaceAll('_', r'\_');
+  }
+
+  Future<List<DriveItem>> search(String query) async {
+    final db = await _database();
+    final escaped = _escapeLike(query);
     final rows = await db.query(
       _table,
       where: r"deleted_at IS NULL AND LOWER(name) LIKE ? ESCAPE '\'",
@@ -159,23 +611,30 @@ class DatabaseService {
   }
 
   Future<List<DriveItem>> listTrashedTopLevel({String? query}) async {
-    final all = await listAll();
-    final trashedIds = all.where((e) => e.isTrashed).map((e) => e.id).toSet();
-    final normalizedQuery = query?.trim().toLowerCase() ?? '';
-
-    final topLevel = all.where((item) {
-      if (!item.isTrashed) return false;
-      if (normalizedQuery.isNotEmpty) {
-        return item.name.toLowerCase().contains(normalizedQuery);
-      }
-      return item.parentId == null || !trashedIds.contains(item.parentId);
-    }).toList();
-
-    topLevel.sort((a, b) {
-      if (a.isFolder != b.isFolder) return a.isFolder ? -1 : 1;
-      return b.deletedAt!.compareTo(a.deletedAt!);
-    });
-    return topLevel;
+    final db = await _database();
+    final trimmed = query?.trim() ?? '';
+    final List<Map<String, Object?>> rows;
+    if (trimmed.isNotEmpty) {
+      final escaped = _escapeLike(trimmed);
+      rows = await db.query(
+        _table,
+        where: r"deleted_at IS NOT NULL AND LOWER(name) LIKE ? ESCAPE '\'",
+        whereArgs: ['%$escaped%'],
+        orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, deleted_at DESC",
+      );
+    } else {
+      rows = await db.rawQuery('''
+        SELECT *
+        FROM $_table
+        WHERE deleted_at IS NOT NULL
+          AND (
+            parent_id IS NULL
+            OR parent_id NOT IN (SELECT id FROM $_table WHERE deleted_at IS NOT NULL)
+          )
+        ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, deleted_at DESC
+      ''');
+    }
+    return rows.map(DriveItem.fromDbMap).toList();
   }
 
   Future<List<DriveItem>> listAllTrashed() async {
@@ -373,15 +832,34 @@ class DatabaseService {
     return collected;
   }
 
-  Future<void> replaceAll(List<DriveItem> items) async {
+  Future<void> replaceAll(
+    List<DriveItem> items, {
+    bool preserveOfflinePins = true,
+  }) async {
     final db = await _database();
     await db.transaction((txn) async {
+      final pinnedIds = <String>{};
+      if (preserveOfflinePins) {
+        final existingPinned = await txn.query(
+          _table,
+          columns: const ['id'],
+          where: 'pinned_offline = 1',
+        );
+        for (final row in existingPinned) {
+          final id = row['id'] as String?;
+          if (id != null && id.isNotEmpty) pinnedIds.add(id);
+        }
+      }
       await txn.delete(_table);
       final batch = txn.batch();
       for (final item in items) {
+        final map = item.toDbMap();
+        if (preserveOfflinePins && pinnedIds.contains(item.id)) {
+          map['pinned_offline'] = 1;
+        }
         batch.insert(
           _table,
-          item.toDbMap(),
+          map,
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
@@ -392,6 +870,7 @@ class DatabaseService {
   Future<void> clearAll() async {
     final db = await _database();
     await db.delete(_table);
+    await db.delete(_tombstonesTable);
   }
 
   /// Lightweight projection for storage breakdown calculations — skips
@@ -407,6 +886,10 @@ class DatabaseService {
         'type',
         'size',
         'mime_type',
+        'sha256',
+        'encrypted',
+        'starred',
+        'pinned_offline',
         'created_at',
         'updated_at',
       ],

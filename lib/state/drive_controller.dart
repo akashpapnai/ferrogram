@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -19,6 +21,7 @@ import '../services/background_transfer_service.dart';
 import '../services/crypto_service.dart';
 import '../services/database_service.dart';
 import '../services/format_utils.dart';
+import '../services/index_merge_service.dart';
 import '../services/media_stream_server.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
@@ -62,6 +65,13 @@ class DriveController extends ChangeNotifier {
       _maxConcurrentTransfers = initialPrefs.maxConcurrentTransfers;
       _encryptByDefault = initialPrefs.encryptByDefault;
       _passphrase = initialPrefs.passphrase;
+      _sortField = initialPrefs.sortField;
+      _sortAscending = initialPrefs.sortAscending;
+      _deduplicateUploads = initialPrefs.deduplicateUploads;
+      _trashRetentionDays = initialPrefs.trashRetentionDays;
+      _appLockEnabled = initialPrefs.appLockEnabled;
+      _appLockTimeoutSeconds = initialPrefs.appLockTimeoutSeconds;
+      _hasAppLockPin = initialPrefs.hasAppLockPin;
     }
     _telegram.onRemoteIndexUpdated = (hintMessageId) {
       _handleRealtimeIndexUpdate(hintMessageId);
@@ -112,8 +122,19 @@ class DriveController extends ChangeNotifier {
   TelegramSessionData? _session;
 
   String? _currentFolderId;
-  bool _viewingTrash = false;
+  DriveView _activeView = DriveView.myDrive;
+  DriveSortField _sortField = DriveSortField.name;
+  bool _sortAscending = true;
+  DriveFilter _activeFilter = DriveFilter.all;
+  bool _deduplicateUploads = true;
+  int _trashRetentionDays = 30;
+  bool _appLockEnabled = false;
+  int _appLockTimeoutSeconds = 60;
+  bool _hasAppLockPin = false;
+  DateTime? _lastTrashPurgeAt;
   int _trashCount = 0;
+  int _starredCount = 0;
+  int _offlineCount = 0;
   List<BreadcrumbEntry> _breadcrumbs = const [
     BreadcrumbEntry(id: null, name: 'My Drive'),
   ];
@@ -231,13 +252,99 @@ class DriveController extends ChangeNotifier {
   bool get isConnected => _telegram.isConnected;
 
   String? get currentFolderId => _currentFolderId;
-  bool get viewingTrash => _viewingTrash;
+  DriveView get activeView => _activeView;
+  bool get viewingTrash => _activeView == DriveView.trash;
+  DriveSortField get sortField => _sortField;
+  bool get sortAscending => _sortAscending;
+  DriveFilter get activeFilter => _activeFilter;
+  bool get deduplicateUploads => _deduplicateUploads;
+  int get trashRetentionDays => _trashRetentionDays;
+  bool get appLockEnabled => _appLockEnabled;
+  int get appLockTimeoutSeconds => _appLockTimeoutSeconds;
+  bool get hasAppLockPin => _hasAppLockPin;
   int get trashCount => _trashCount;
+  int get starredCount => _starredCount;
+  int get offlineCount => _offlineCount;
   List<BreadcrumbEntry> get breadcrumbs => _breadcrumbs;
   List<DriveItem> get items => _items;
   String get searchQuery => _searchQuery;
   int get totalBytes => _totalBytes;
   StorageBreakdown get storageBreakdown => _storageBreakdown;
+
+  /// Pure helper for category filtering and sorting — keeps folders ahead of
+  /// files unless a file-only filter is active.
+  static List<DriveItem> applyFilterAndSort(
+    List<DriveItem> source, {
+    required DriveFilter filter,
+    required DriveSortField sortField,
+    required bool sortAscending,
+    bool preserveRecentOrder = false,
+  }) {
+    final filtered = source.where((item) {
+      if (filter == DriveFilter.all) return true;
+      if (item.isFolder) return false;
+      return switch (filter) {
+        DriveFilter.all => true,
+        DriveFilter.encrypted => item.encrypted,
+        DriveFilter.offline => item.pinnedOffline,
+        DriveFilter.images => StorageCategory.classify(
+              mimeType: item.mimeType,
+              fileName: item.name,
+            ) ==
+            StorageCategory.images,
+        DriveFilter.videos => StorageCategory.classify(
+              mimeType: item.mimeType,
+              fileName: item.name,
+            ) ==
+            StorageCategory.videos,
+        DriveFilter.audio => StorageCategory.classify(
+              mimeType: item.mimeType,
+              fileName: item.name,
+            ) ==
+            StorageCategory.audio,
+        DriveFilter.documents => StorageCategory.classify(
+              mimeType: item.mimeType,
+              fileName: item.name,
+            ) ==
+            StorageCategory.documents,
+        DriveFilter.archives => StorageCategory.classify(
+              mimeType: item.mimeType,
+              fileName: item.name,
+            ) ==
+            StorageCategory.archives,
+      };
+    }).toList();
+
+    if (preserveRecentOrder && sortField == DriveSortField.updatedAt && !sortAscending) {
+      return filtered;
+    }
+
+    String extOf(DriveItem item) {
+      if (item.isFolder) return '';
+      final dot = item.name.lastIndexOf('.');
+      if (dot <= 0 || dot == item.name.length - 1) return '';
+      return item.name.substring(dot + 1).toLowerCase();
+    }
+
+    int compareByField(DriveItem a, DriveItem b) {
+      var cmp = switch (sortField) {
+        DriveSortField.name => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        DriveSortField.updatedAt => a.updatedAt.compareTo(b.updatedAt),
+        DriveSortField.size => a.size.compareTo(b.size),
+        DriveSortField.type => extOf(a).compareTo(extOf(b)),
+      };
+      if (cmp == 0) {
+        cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      }
+      return sortAscending ? cmp : -cmp;
+    }
+
+    filtered.sort((a, b) {
+      if (a.isFolder != b.isFolder) return a.isFolder ? -1 : 1;
+      return compareByField(a, b);
+    });
+    return filtered;
+  }
 
   List<TransferTask> get transfers => List.unmodifiable(_transfers);
   int get activeTransferCount => _transfers.where((t) => t.isActive).length;
@@ -287,6 +394,13 @@ class DriveController extends ChangeNotifier {
         _maxConcurrentTransfers = prefs.maxConcurrentTransfers;
         _encryptByDefault = prefs.encryptByDefault;
         _passphrase = prefs.passphrase;
+        _sortField = prefs.sortField;
+        _sortAscending = prefs.sortAscending;
+        _deduplicateUploads = prefs.deduplicateUploads;
+        _trashRetentionDays = prefs.trashRetentionDays;
+        _appLockEnabled = prefs.appLockEnabled;
+        _appLockTimeoutSeconds = prefs.appLockTimeoutSeconds;
+        _hasAppLockPin = prefs.hasAppLockPin;
       }
       _session = await _prefs.loadSession();
       unawaited(AppIconService.applyAccentTheme(_accentTheme));
@@ -301,6 +415,7 @@ class DriveController extends ChangeNotifier {
           _authStep = AuthStep.ready;
           await _reloadItems();
           _startPeriodicSync();
+          unawaited(purgeExpiredTrash());
           // Connect silently in background; user stays able to browse local index immediately.
           _connectSilently();
         } else {
@@ -331,6 +446,13 @@ class DriveController extends ChangeNotifier {
         _pushIndexSilently();
       } else {
         syncFromTelegramIfNewer();
+      }
+      final lastPurge = _lastTrashPurgeAt;
+      if (_trashRetentionDays > 0 &&
+          (lastPurge == null ||
+              DateTime.now().toUtc().difference(lastPurge) >=
+                  const Duration(hours: 1))) {
+        unawaited(purgeExpiredTrash());
       }
     });
   }
@@ -421,10 +543,12 @@ class DriveController extends ChangeNotifier {
       await (() async {
         await _ensureConnected();
         final items = await _db.listAll();
+        final tombstones = await _db.listTombstones();
         if (timedOut || _disposed || gen != _sessionGeneration) return;
         final msgId = await _telegram.pushIndexSnapshot(
           channel: channel,
           items: items,
+          tombstones: tombstones,
           passphrase: _encryptByDefault ? _passphrase : null,
           previousIndexMessageId: session.indexMessageId,
         );
@@ -562,22 +686,35 @@ class DriveController extends ChangeNotifier {
         );
         if (timedOut || _disposed || gen != _sessionGeneration) return;
         if (snapshot != null) {
-          // Guard against pulling an older snapshot if user edited locally mid-fetch.
-          if (_pendingAutoPush) return;
-          await _db.replaceAll(snapshot.items);
+          // Smart-merge remote snapshot with local items & tombstones so offline
+          // edits on either device converge cleanly instead of overwriting each other.
+          final localItems = await _db.listAll();
+          final localTombstones = await _db.listTombstones();
+          final merged = IndexMergeService.merge(
+            localItems: localItems,
+            remoteItems: snapshot.items,
+            localTombstones: localTombstones,
+            remoteTombstones: snapshot.tombstones,
+          );
+          await _db.replaceAll(merged.items, preserveOfflinePins: true);
+          await _db.replaceTombstones(merged.tombstones);
           final current = _session;
           if (current == null || current.channel?.id != channel.id) return;
           final updated = current.copyWith(indexMessageId: snapshot.messageId);
           _session = updated;
           await _prefs.saveSession(updated);
-          // Reset folder selection if the current folder no longer exists remotely.
           if (_currentFolderId != null &&
               await _db.getById(_currentFolderId!) == null) {
             _currentFolderId = null;
             _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
           }
           await _reloadItems();
-          _statusMessage = 'Synced latest changes from Telegram.';
+          if (merged.localHasNewerChanges) {
+            _scheduleAutoPush(delay: const Duration(seconds: 2));
+            _statusMessage = 'Merged remote changes with local edits.';
+          } else {
+            _statusMessage = 'Synced latest changes from Telegram.';
+          }
         }
       })()
           .timeout(
@@ -666,14 +803,99 @@ class DriveController extends ChangeNotifier {
   Future<void> setEncryptionSettings({
     required bool encryptByDefault,
     String? passphrase,
+    bool updatePassphraseCheck = true,
   }) async {
     _encryptByDefault = encryptByDefault;
     await _prefs.saveEncryptByDefault(encryptByDefault);
     if (passphrase != null) {
       _passphrase = passphrase.isEmpty ? null : passphrase;
       await _prefs.savePassphrase(_passphrase);
+      if (passphrase.isEmpty) {
+        await _prefs.savePassphraseCheck(null);
+      } else if (updatePassphraseCheck) {
+        final check = await _crypto.createPassphraseCheck(passphrase);
+        await _prefs.savePassphraseCheck(check);
+      }
     }
     notifyListeners();
+  }
+
+  /// Verifies the currently saved passphrase (or [candidate]) against the
+  /// stored encrypted verification blob. Returns `null` if no check blob exists yet.
+  Future<bool?> verifyPassphrase({String? candidate}) async {
+    final check = await _prefs.loadPassphraseCheck();
+    if (check == null || check.isEmpty) return null;
+    final value = candidate ?? _passphrase;
+    if (value == null || value.isEmpty) return false;
+    return _crypto.verifyPassphraseCheck(check, value);
+  }
+
+  // -------------------- APP LOCK & TRASH RETENTION --------------------
+
+  Future<void> setAppLockPin(String pin) async {
+    final hash = await _crypto.hashPin(pin);
+    await _prefs.saveAppLockPinHash(hash);
+    await _prefs.saveAppLockEnabled(true);
+    _hasAppLockPin = true;
+    _appLockEnabled = true;
+    _statusMessage = 'App Lock enabled.';
+    notifyListeners();
+  }
+
+  Future<void> disableAppLock() async {
+    await _prefs.saveAppLockEnabled(false);
+    await _prefs.saveAppLockPinHash(null);
+    _appLockEnabled = false;
+    _hasAppLockPin = false;
+    _statusMessage = 'App Lock disabled.';
+    notifyListeners();
+  }
+
+  Future<void> setAppLockTimeoutSeconds(int seconds) async {
+    final clamped = seconds.clamp(0, 3600);
+    _appLockTimeoutSeconds = clamped;
+    await _prefs.saveAppLockTimeoutSeconds(clamped);
+    notifyListeners();
+  }
+
+  Future<bool> verifyAppLockPin(String pin) async {
+    final stored = await _prefs.loadAppLockPinHash();
+    if (stored == null || stored.isEmpty) return true;
+    return _crypto.verifyPin(pin, stored);
+  }
+
+  Future<void> setTrashRetentionDays(int days) async {
+    final clamped = days.clamp(0, 365);
+    _trashRetentionDays = clamped;
+    await _prefs.saveTrashRetentionDays(clamped);
+    notifyListeners();
+    if (clamped > 0) {
+      unawaited(purgeExpiredTrash());
+    }
+  }
+
+  Future<int> purgeExpiredTrash() async {
+    _lastTrashPurgeAt = DateTime.now().toUtc();
+    if (_trashRetentionDays <= 0 || _disposed || _authStep != AuthStep.ready) {
+      return 0;
+    }
+    try {
+      final cutoff = DateTime.now().toUtc().subtract(
+            Duration(days: _trashRetentionDays),
+          );
+      final expired = await _db.listExpiredTrashed(cutoff);
+      if (expired.isEmpty) return 0;
+      await deleteItemsForever(
+        expired,
+        deleteRemote: isConnected,
+      );
+      _statusMessage =
+          'Auto-emptied ${expired.length} expired ${expired.length == 1 ? 'item' : 'items'} from Trash.';
+      notifyListeners();
+      return expired.length;
+    } catch (_) {
+      return 0;
+    }
   }
 
   // -------------------- AUTH & ONBOARDING --------------------
@@ -801,7 +1023,7 @@ class DriveController extends ChangeNotifier {
     await _prefs.saveSession(updated);
     _authStep = AuthStep.ready;
     _currentFolderId = null;
-    _viewingTrash = false;
+    _activeView = DriveView.myDrive;
     _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
     await _reloadItems();
 
@@ -947,30 +1169,96 @@ class DriveController extends ChangeNotifier {
   Future<void> _reloadItems({bool refreshStats = true}) async {
     if (_disposed) return;
     final gen = ++_reloadGeneration;
-    final List<DriveItem> nextItems;
-    if (_viewingTrash) {
-      nextItems = await _db.listTrashedTopLevel(query: _searchQuery);
-    } else if (_searchQuery.trim().isNotEmpty) {
-      nextItems = await _db.search(_searchQuery);
-    } else {
-      nextItems = await _db.listChildren(_currentFolderId);
+    final List<DriveItem> rawItems;
+    final view = _activeView;
+    switch (view) {
+      case DriveView.trash:
+        rawItems = await _db.listTrashedTopLevel(query: _searchQuery);
+      case DriveView.starred:
+        rawItems = await _db.listStarred(query: _searchQuery);
+      case DriveView.recent:
+        rawItems = await _db.listRecent(limit: 100, query: _searchQuery);
+      case DriveView.offline:
+        rawItems = await _db.listPinnedOffline(query: _searchQuery);
+      case DriveView.myDrive:
+        if (_searchQuery.trim().isNotEmpty) {
+          rawItems = await _db.search(_searchQuery);
+        } else if (_activeFilter != DriveFilter.all) {
+          // SQL-filtered and capped so drives with 10k–50k+ files stay instant.
+          rawItems = await _db.listActiveFilesFiltered(
+            filter: _activeFilter,
+            sortField: _sortField,
+            sortAscending: _sortAscending,
+            limit: 500,
+          );
+        } else {
+          rawItems = await _db.listChildren(_currentFolderId);
+        }
     }
+    final skipInMemoryFilter =
+        view == DriveView.myDrive &&
+        _searchQuery.trim().isEmpty &&
+        _activeFilter != DriveFilter.all;
+    final nextItems = (view == DriveView.trash || skipInMemoryFilter)
+        ? rawItems
+        : applyFilterAndSort(
+            rawItems,
+            filter: _activeFilter,
+            sortField: _sortField,
+            sortAscending: _sortAscending,
+            preserveRecentOrder: view == DriveView.recent,
+          );
     if (_disposed || gen != _reloadGeneration) return;
     _items = nextItems;
     if (refreshStats) {
       final activeFiles = await _db.listActiveFilesForStats();
       final nextTrashCount = await _db.trashCount();
+      final nextStarredCount = await _db.starredCount();
+      final nextOfflineCount = await _db.offlineCount();
+      final breakdown = activeFiles.length >= 500
+          ? await Isolate.run(() => StorageBreakdown.fromFiles(activeFiles))
+          : StorageBreakdown.fromFiles(activeFiles);
       if (_disposed || gen != _reloadGeneration) return;
-      _storageBreakdown = StorageBreakdown.fromFiles(activeFiles);
-      _totalBytes = _storageBreakdown.totalBytes;
+      _storageBreakdown = breakdown;
+      _totalBytes = breakdown.totalBytes;
       _trashCount = nextTrashCount;
+      _starredCount = nextStarredCount;
+      _offlineCount = nextOfflineCount;
     }
+    notifyListeners();
+  }
+
+  Future<void> setSort(DriveSortField field, {bool? ascending}) async {
+    final nextAsc = ascending ??
+        (field == _sortField
+            ? !_sortAscending
+            : (field == DriveSortField.updatedAt || field == DriveSortField.size
+                ? false
+                : true));
+    if (_sortField == field && _sortAscending == nextAsc) return;
+    _sortField = field;
+    _sortAscending = nextAsc;
+    await _prefs.saveSortField(field);
+    await _prefs.saveSortAscending(nextAsc);
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> setFilter(DriveFilter filter) async {
+    if (_activeFilter == filter) return;
+    _activeFilter = filter;
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> setDeduplicateUploads(bool enabled) async {
+    if (_deduplicateUploads == enabled) return;
+    _deduplicateUploads = enabled;
+    await _prefs.saveDeduplicateUploads(enabled);
     notifyListeners();
   }
 
   Future<void> openMyDrive() async {
     _clearPendingThumbnailQueue();
-    _viewingTrash = false;
+    _activeView = DriveView.myDrive;
     _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = null;
@@ -978,9 +1266,45 @@ class DriveController extends ChangeNotifier {
     await _reloadItems(refreshStats: false);
   }
 
+  Future<void> openRecent() async {
+    _clearPendingThumbnailQueue();
+    _activeView = DriveView.recent;
+    _activeFilter = DriveFilter.all;
+    _sortField = DriveSortField.updatedAt;
+    _sortAscending = false;
+    _searchDebounce?.cancel();
+    _searchQuery = '';
+    _currentFolderId = null;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'Recent')];
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> openStarred() async {
+    _clearPendingThumbnailQueue();
+    _activeView = DriveView.starred;
+    _activeFilter = DriveFilter.all;
+    _searchDebounce?.cancel();
+    _searchQuery = '';
+    _currentFolderId = null;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'Starred')];
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> openOffline() async {
+    _clearPendingThumbnailQueue();
+    _activeView = DriveView.offline;
+    _activeFilter = DriveFilter.all;
+    _searchDebounce?.cancel();
+    _searchQuery = '';
+    _currentFolderId = null;
+    _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'Available Offline')];
+    await _reloadItems(refreshStats: false);
+  }
+
   Future<void> openTrash() async {
     _clearPendingThumbnailQueue();
-    _viewingTrash = true;
+    _activeView = DriveView.trash;
+    _activeFilter = DriveFilter.all;
     _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = null;
@@ -989,21 +1313,34 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> openFolder(DriveItem folder) async {
-    if (!folder.isFolder || _viewingTrash) return;
+    if (!folder.isFolder || viewingTrash) return;
     _clearPendingThumbnailQueue();
+    if (_activeView != DriveView.myDrive) {
+      _activeView = DriveView.myDrive;
+      _breadcrumbs = [
+        const BreadcrumbEntry(id: null, name: 'My Drive'),
+        BreadcrumbEntry(id: folder.id, name: folder.name),
+      ];
+    } else {
+      _breadcrumbs = [
+        ..._breadcrumbs,
+        BreadcrumbEntry(id: folder.id, name: folder.name),
+      ];
+    }
+    _activeFilter = DriveFilter.all;
     _searchDebounce?.cancel();
     _searchQuery = '';
     _currentFolderId = folder.id;
-    _breadcrumbs = [
-      ..._breadcrumbs,
-      BreadcrumbEntry(id: folder.id, name: folder.name),
-    ];
     await _reloadItems(refreshStats: false);
   }
 
   Future<void> navigateToBreadcrumb(int index) async {
-    if (_viewingTrash) {
+    if (viewingTrash) {
       await openTrash();
+      return;
+    }
+    if (_activeView != DriveView.myDrive) {
+      await _reloadItems(refreshStats: false);
       return;
     }
     if (_breadcrumbs.isEmpty || index < 0 || index >= _breadcrumbs.length) {
@@ -1015,6 +1352,40 @@ class DriveController extends ChangeNotifier {
     _breadcrumbs = _breadcrumbs.sublist(0, index + 1);
     _currentFolderId = _breadcrumbs.last.id;
     await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> toggleStar(DriveItem item) async {
+    final next = !item.starred;
+    await _db.setStarred(item.id, next);
+    _statusMessage = next
+        ? 'Added "${item.name}" to Starred'
+        : 'Removed "${item.name}" from Starred';
+    _scheduleAutoPush();
+    await _reloadItems();
+  }
+
+  Future<void> setStarredMultiple(List<DriveItem> items, bool starred) async {
+    if (items.isEmpty) return;
+    for (final item in items) {
+      await _db.setStarred(item.id, starred);
+    }
+    _statusMessage = starred
+        ? 'Starred ${items.length} ${items.length == 1 ? 'item' : 'items'}'
+        : 'Removed ${items.length} ${items.length == 1 ? 'item' : 'items'} from Starred';
+    _scheduleAutoPush();
+    await _reloadItems();
+  }
+
+  Future<void> trashDuplicateExtras() async {
+    final extras = <DriveItem>[];
+    for (final group in _storageBreakdown.duplicateGroups) {
+      extras.addAll(group.extras);
+    }
+    if (extras.isEmpty) return;
+    await moveItemsToTrash(extras);
+    _statusMessage =
+        'Moved ${extras.length} duplicate ${extras.length == 1 ? 'file' : 'files'} to Trash';
+    notifyListeners();
   }
 
   Future<void> setSearchQuery(String query) async {
@@ -1233,8 +1604,12 @@ class DriveController extends ChangeNotifier {
       for (final node in toDelete) {
         _thumbnailCache.remove(node.id);
         _thumbnailChecked.remove(node.id);
+        if (node.pinnedOffline) {
+          unawaited(_removeOfflineFile(node));
+        }
       }
       await _db.deleteByIds(toDelete.map((e) => e.id));
+      await _db.recordTombstones(toDelete.map((e) => e.id));
       await _reloadItems();
       _statusMessage = items.length == 1
           ? 'Permanently deleted "${items.first.name}"'
@@ -1264,8 +1639,12 @@ class DriveController extends ChangeNotifier {
       for (final node in trashed) {
         _thumbnailCache.remove(node.id);
         _thumbnailChecked.remove(node.id);
+        if (node.pinnedOffline) {
+          unawaited(_removeOfflineFile(node));
+        }
       }
       await _db.deleteByIds(trashed.map((e) => e.id));
+      await _db.recordTombstones(trashed.map((e) => e.id));
       await _reloadItems();
       _statusMessage = 'Emptied Trash';
       _scheduleAutoPush();
@@ -1280,10 +1659,16 @@ class DriveController extends ChangeNotifier {
   Future<void> _deleteRemoteChunks(List<DriveItem> items) async {
     final channel = _session?.channel;
     if (channel == null) return;
-    final msgIds = <int>[];
+    final deletedIds = items.map((e) => e.id).toSet();
+    final stillReferenced = await _db.collectReferencedMessageIds(
+      excludeItemIds: deletedIds,
+    );
+    final msgIds = <int>{};
     for (final node in items) {
       for (final chunk in node.chunks) {
-        msgIds.add(chunk.messageId);
+        if (!stillReferenced.contains(chunk.messageId)) {
+          msgIds.add(chunk.messageId);
+        }
       }
     }
     if (msgIds.isNotEmpty) {
@@ -1291,7 +1676,7 @@ class DriveController extends ChangeNotifier {
       try {
         await _telegram.deleteChannelMessages(
           channel: channel,
-          messageIds: msgIds,
+          messageIds: msgIds.toList(),
         );
       } catch (e) {
         // Don't block local deletion & index sync if some messages were already
@@ -1589,6 +1974,64 @@ class DriveController extends ChangeNotifier {
       final fileSize = await file.length();
       task.totalBytes = fileSize;
       task.status = TransferStatus.running;
+      task.detail = 'Checking fingerprint…';
+      _syncBackgroundService();
+      _notifyTransferProgress();
+
+      String? contentSha256;
+      try {
+        contentSha256 = await CryptoService.sha256File(filePath);
+      } catch (_) {
+        contentSha256 = null;
+      }
+
+      if (_deduplicateUploads && contentSha256 != null && contentSha256.isNotEmpty) {
+        final duplicate = await _db.findActiveBySha256(
+          contentSha256,
+          encrypted: shouldEncrypt,
+          size: fileSize,
+          excludeId: itemToReplace?.id,
+        );
+        if (duplicate != null) {
+          final now = DateTime.now().toUtc();
+          final linked = DriveItem(
+            id: itemToReplace?.id ?? _uuid.v4(),
+            parentId: targetParentId,
+            name: effectiveName,
+            type: DriveItemType.file,
+            size: fileSize,
+            mimeType: mimeType,
+            sha256: contentSha256,
+            encrypted: shouldEncrypt,
+            starred: itemToReplace?.starred ?? false,
+            pinnedOffline: itemToReplace?.pinnedOffline ?? false,
+            chunks: duplicate.chunks,
+            createdAt: itemToReplace?.createdAt ?? now,
+            updatedAt: now,
+          );
+          await _db.upsert(linked);
+          if (itemToReplace != null) {
+            await _deleteRemoteChunks([itemToReplace]);
+          }
+          task.status = TransferStatus.completed;
+          task.transferredBytes = fileSize;
+          task.detail = 'Deduplicated (reused existing upload)';
+          _scheduleAutoPush();
+          if (coalesceReload) {
+            _scheduleReloadItems();
+          } else {
+            await _reloadItems();
+          }
+          if (emitStatus) {
+            _statusMessage = 'Deduplicated "$effectiveName" (0 bytes uploaded)';
+            notifyListeners();
+          } else {
+            _notifyTransferProgress();
+          }
+          return true;
+        }
+      }
+
       task.detail = shouldEncrypt ? 'Encrypting & uploading…' : 'Connecting…';
       _syncBackgroundService();
       _notifyTransferProgress();
@@ -1794,6 +2237,9 @@ class DriveController extends ChangeNotifier {
       }
 
       final now = DateTime.now().toUtc();
+      final nextRevisions = itemToReplace != null && itemToReplace.chunks.isNotEmpty
+          ? _archivePreviousRevision(itemToReplace, now)
+          : (itemToReplace?.revisions ?? const <FileRevision>[]);
       final item = DriveItem(
         id: itemToReplace?.id ?? _uuid.v4(),
         parentId: targetParentId,
@@ -1801,26 +2247,31 @@ class DriveController extends ChangeNotifier {
         type: DriveItemType.file,
         size: fileSize,
         mimeType: mimeType,
+        sha256: contentSha256,
         encrypted: shouldEncrypt,
+        starred: itemToReplace?.starred ?? false,
+        pinnedOffline: itemToReplace?.pinnedOffline ?? false,
         chunks: chunks,
+        revisions: nextRevisions,
         createdAt: itemToReplace?.createdAt ?? now,
         updatedAt: now,
       );
       await _db.upsert(item);
 
-      // Delete old Telegram messages only AFTER the replacement upload succeeds.
-      if (itemToReplace != null) {
-        final oldMsgIds = itemToReplace.chunks.map((c) => c.messageId).toList();
-        if (oldMsgIds.isNotEmpty) {
-          try {
-            await _telegram.deleteChannelMessages(
-              channel: channel,
-              messageIds: oldMsgIds,
-            );
-          } catch (_) {
-            // Non-fatal: new version is already safely indexed.
-          }
-        }
+      if (item.pinnedOffline) {
+        try {
+          final offlineTarget = await _offlineFileFor(item);
+          await offlineTarget.parent.create(recursive: true);
+          await File(filePath).copy(offlineTarget.path);
+        } catch (_) {}
+      }
+
+      // If more than maxRevisions existed, safely delete evicted chunks no
+      // longer referenced anywhere else.
+      if (itemToReplace != null && itemToReplace.revisions.length >= DriveItem.maxRevisions) {
+        await _cleanupUnreferencedChunks(
+          itemToReplace.revisions.last.chunks.map((c) => c.messageId).toSet(),
+        );
       }
 
       // Persist the tiny generated thumbnail (or cache small images) locally.
@@ -2068,6 +2519,10 @@ class DriveController extends ChangeNotifier {
       }
 
       final now = DateTime.now().toUtc();
+      final contentSha256 = CryptoService.sha256Hex(bytes);
+      final nextRevisions = existingItem != null && existingItem.chunks.isNotEmpty
+          ? _archivePreviousRevision(existingItem, now)
+          : (existingItem?.revisions ?? const <FileRevision>[]);
       final item = DriveItem(
         id: existingItem?.id ?? _uuid.v4(),
         parentId: targetParentId,
@@ -2075,26 +2530,32 @@ class DriveController extends ChangeNotifier {
         type: DriveItemType.file,
         size: fileSize,
         mimeType: mimeType,
+        sha256: contentSha256,
         encrypted: wantsEncrypt,
+        starred: existingItem?.starred ?? false,
+        pinnedOffline: existingItem?.pinnedOffline ?? false,
         chunks: chunks,
+        revisions: nextRevisions,
         createdAt: existingItem?.createdAt ?? now,
         updatedAt: now,
       );
       await _db.upsert(item);
 
-      // Delete old Telegram chunk(s) only AFTER the new version is indexed.
-      if (existingItem != null) {
-        final oldMsgIds = existingItem.chunks.map((c) => c.messageId).toList();
-        if (oldMsgIds.isNotEmpty) {
-          try {
-            await _telegram.deleteChannelMessages(
-              channel: channel,
-              messageIds: oldMsgIds,
-            );
-          } catch (_) {
-            // Non-fatal: new version is already safely indexed.
+      if (item.pinnedOffline) {
+        try {
+          if (existingItem != null && existingItem.name != effectiveName) {
+            await _removeOfflineFile(existingItem);
           }
-        }
+          final offlineTarget = await _offlineFileFor(item);
+          await offlineTarget.parent.create(recursive: true);
+          await offlineTarget.writeAsBytes(bytes, flush: true);
+        } catch (_) {}
+      }
+
+      if (existingItem != null && existingItem.revisions.length >= DriveItem.maxRevisions) {
+        await _cleanupUnreferencedChunks(
+          existingItem.revisions.last.chunks.map((c) => c.messageId).toSet(),
+        );
       }
 
       // Immediately refresh local media cache (and remove stale cache file if renamed).
@@ -2624,6 +3085,15 @@ class DriveController extends ChangeNotifier {
       );
     }
 
+    final offlineFile = await _offlineFileFor(item);
+    if (await offlineFile.exists()) {
+      final offlineLen = await offlineFile.length();
+      if (item.size == 0 || offlineLen == item.size) {
+        onProgress?.call(offlineLen, item.size, 'Loaded offline copy');
+        return offlineFile;
+      }
+    }
+
     final tempDir = await getTemporaryDirectory();
     final cacheDir = Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
     await cacheDir.create(recursive: true);
@@ -2960,6 +3430,145 @@ class DriveController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  // -------------------- AVAILABLE OFFLINE --------------------
+
+  Future<Directory> _offlineCacheDir() async {
+    final supportDir = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(supportDir.path, 'ferrogram_offline_cache'));
+    return dir;
+  }
+
+  Future<File> _offlineFileFor(DriveItem item) async {
+    final dir = await _offlineCacheDir();
+    final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    return File(p.join(dir.path, '${item.id}_$safeName'));
+  }
+
+  Future<void> _removeOfflineFile(DriveItem item) async {
+    try {
+      final file = await _offlineFileFor(item);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> toggleOfflinePin(DriveItem item) async {
+    if (!item.isFile) return;
+    if (item.pinnedOffline) {
+      await _db.setPinnedOffline(item.id, false);
+      await _removeOfflineFile(item);
+      _statusMessage = 'Removed offline copy of "${item.name}"';
+      await _reloadItems();
+      return;
+    }
+
+    final task = TransferTask(
+      id: _uuid.v4(),
+      fileName: item.name,
+      direction: TransferDirection.download,
+      totalBytes: item.size,
+      status: TransferStatus.queued,
+      detail: 'Pinning offline…',
+    );
+    _transfers.insert(0, task);
+    _syncBackgroundService(force: true);
+    notifyListeners();
+
+    await _acquireTransferSlot();
+    try {
+      task.status = TransferStatus.running;
+      task.detail = 'Downloading for offline use…';
+      _notifyTransferProgress();
+
+      final targetFile = await _offlineFileFor(item);
+      await targetFile.parent.create(recursive: true);
+
+      // Reuse already-cached preview file when possible.
+      final tempDir = await getTemporaryDirectory();
+      final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final previewFile = File(
+        p.join(tempDir.path, 'ferrogram_media_cache', '${item.id}_$safeName'),
+      );
+      if (await previewFile.exists() &&
+          (item.size == 0 || await previewFile.length() == item.size)) {
+        await previewFile.copy(targetFile.path);
+      } else {
+        final channel = _session?.channel;
+        if (channel == null) {
+          throw TelegramAuthException('No Telegram storage channel selected.');
+        }
+        if (item.encrypted && !hasPassphrase) {
+          throw TelegramAuthException(
+            'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.',
+          );
+        }
+        await _downloadItemToCacheInternal(
+          item: item,
+          channel: channel,
+          targetFile: targetFile,
+          control: task.control,
+          onProgress: (received, total, stage) {
+            task.updateProgress(received);
+            task.detail = stage;
+            _notifyTransferProgress();
+          },
+        );
+      }
+
+      await _db.setPinnedOffline(item.id, true);
+      task.status = TransferStatus.completed;
+      task.transferredBytes = item.size;
+      task.detail = 'Available offline';
+      _statusMessage = '"${item.name}" is now available offline';
+      await _reloadItems();
+    } on TransferCancelledException {
+      task.status = TransferStatus.cancelled;
+      task.detail = 'Cancelled';
+      await _removeOfflineFile(item);
+    } catch (e) {
+      task.status = TransferStatus.failed;
+      task.error = e.toString();
+      task.detail = 'Failed';
+      _error = 'Offline pin failed: $e';
+      await _removeOfflineFile(item);
+    } finally {
+      _releaseTransferSlot();
+      _syncBackgroundService();
+      notifyListeners();
+    }
+  }
+
+  /// Returns total bytes used by persistently pinned offline files.
+  Future<int> getOfflineCacheSizeBytes() async {
+    var total = 0;
+    try {
+      final dir = await _offlineCacheDir();
+      if (!await dir.exists()) return 0;
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is File) {
+          try {
+            total += await entity.length();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+    return total;
+  }
+
+  /// Deletes all persistent offline copies and clears offline pins in SQLite.
+  Future<void> clearOfflineCache() async {
+    try {
+      final dir = await _offlineCacheDir();
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {}
+    await _db.clearAllOfflinePins();
+    _statusMessage = 'Removed all offline copies.';
+    await _reloadItems();
+  }
+
   /// Returns total bytes used by FerroGram's local preview/thumbnail caches.
   Future<int> getLocalCacheSizeBytes() async {
     var total = 0;
@@ -3007,6 +3616,184 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // -------------------- VERSION HISTORY --------------------
+
+  List<FileRevision> _archivePreviousRevision(DriveItem previous, DateTime savedAt) {
+    final snapshot = FileRevision(
+      id: _uuid.v4(),
+      name: previous.name,
+      size: previous.size,
+      sha256: previous.sha256,
+      encrypted: previous.encrypted,
+      chunks: previous.chunks,
+      savedAt: previous.updatedAt,
+    );
+    final updated = [snapshot, ...previous.revisions];
+    return updated.length > DriveItem.maxRevisions
+        ? updated.sublist(0, DriveItem.maxRevisions)
+        : updated;
+  }
+
+  Future<void> _cleanupUnreferencedChunks(Set<int> candidateMsgIds) async {
+    final channel = _session?.channel;
+    if (channel == null || candidateMsgIds.isEmpty) return;
+    final stillReferenced = await _db.collectReferencedMessageIds();
+    final toDelete =
+        candidateMsgIds.where((id) => !stillReferenced.contains(id)).toList();
+    if (toDelete.isEmpty) return;
+    try {
+      await _ensureConnected();
+      await _telegram.deleteChannelMessages(
+        channel: channel,
+        messageIds: toDelete,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> restoreRevision(DriveItem item, FileRevision revision) async {
+    final now = DateTime.now().toUtc();
+    final archivedCurrent = FileRevision(
+      id: _uuid.v4(),
+      name: item.name,
+      size: item.size,
+      sha256: item.sha256,
+      encrypted: item.encrypted,
+      chunks: item.chunks,
+      savedAt: item.updatedAt,
+    );
+    final remaining = item.revisions.where((r) => r.id != revision.id).toList();
+    final nextRevisions = [archivedCurrent, ...remaining];
+    final capped = nextRevisions.length > DriveItem.maxRevisions
+        ? nextRevisions.sublist(0, DriveItem.maxRevisions)
+        : nextRevisions;
+
+    final updated = item.copyWith(
+      size: revision.size,
+      sha256: revision.sha256,
+      encrypted: revision.encrypted,
+      chunks: revision.chunks,
+      revisions: capped,
+      updatedAt: now,
+    );
+    await _db.upsert(updated);
+
+    // Clear stale cached/offline preview so restored content downloads cleanly.
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final cacheFile = File(
+        p.join(tempDir.path, 'ferrogram_media_cache', '${item.id}_$safeName'),
+      );
+      if (await cacheFile.exists()) await cacheFile.delete();
+      if (item.pinnedOffline) {
+        await _removeOfflineFile(item);
+        await _db.setPinnedOffline(item.id, false);
+      }
+    } catch (_) {}
+
+    await _reloadItems();
+    _statusMessage = 'Restored version of "${item.name}"';
+    _scheduleAutoPush();
+    notifyListeners();
+  }
+
+  Future<void> deleteRevision(DriveItem item, FileRevision revision) async {
+    final nextRevisions =
+        item.revisions.where((r) => r.id != revision.id).toList();
+    final updated = item.copyWith(
+      revisions: nextRevisions,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await _db.upsert(updated);
+    await _cleanupUnreferencedChunks(
+      revision.chunks.map((c) => c.messageId).toSet(),
+    );
+    await _reloadItems();
+    _statusMessage = 'Deleted saved revision of "${item.name}"';
+    _scheduleAutoPush();
+    notifyListeners();
+  }
+
+  // -------------------- LOCAL INDEX EXPORT / IMPORT --------------------
+
+  Future<Uint8List> buildIndexBackupBytes({bool encrypt = false}) async {
+    final items = await _db.listAll();
+    final tombstones = await _db.listTombstones();
+    final payload = jsonEncode({
+      'app': 'ferrogram',
+      'schema': 2,
+      'exportedAt': DateTime.now().toUtc().toIso8601String(),
+      'encrypted': encrypt,
+      'items': items.map((e) => e.toJson()).toList(),
+      'tombstones': tombstones.map((t) => t.toJson()).toList(),
+    });
+    var bytes = Uint8List.fromList(utf8.encode(payload));
+    if (encrypt) {
+      final passphrase = _passphrase;
+      if (passphrase == null || passphrase.isEmpty) {
+        throw TelegramAuthException(
+          'Set an encryption passphrase before exporting an encrypted backup.',
+        );
+      }
+      bytes = await _crypto.encrypt(bytes, passphrase);
+    }
+    return bytes;
+  }
+
+  Future<void> exportIndexJson(
+    String filePath, {
+    bool encrypt = false,
+  }) async {
+    final bytes = await buildIndexBackupBytes(encrypt: encrypt);
+    await File(filePath).writeAsBytes(bytes, flush: true);
+    _statusMessage = 'Exported index backup.';
+    notifyListeners();
+  }
+
+  Future<IndexMergeResult> importIndexJson(String filePath) async {
+    var bytes = await File(filePath).readAsBytes();
+    if (_crypto.isEncryptedBlob(bytes)) {
+      final passphrase = _passphrase;
+      if (passphrase == null || passphrase.isEmpty) {
+        throw TelegramAuthException(
+          'This backup is encrypted. Set your encryption passphrase first.',
+        );
+      }
+      bytes = await _crypto.decrypt(bytes, passphrase);
+    }
+    final decoded = jsonDecode(utf8.decode(bytes));
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Invalid FerroGram index backup file.');
+    }
+    final rawItems = (decoded['items'] as List<dynamic>? ?? const []);
+    final importedItems = rawItems
+        .whereType<Map<String, dynamic>>()
+        .map(DriveItem.fromJson)
+        .toList();
+    final rawTombstones = (decoded['tombstones'] as List<dynamic>? ?? const []);
+    final importedTombstones = rawTombstones
+        .whereType<Map<String, dynamic>>()
+        .map(IndexTombstone.fromJson)
+        .toList();
+
+    final localItems = await _db.listAll();
+    final localTombstones = await _db.listTombstones();
+    final merged = IndexMergeService.merge(
+      localItems: localItems,
+      remoteItems: importedItems,
+      localTombstones: localTombstones,
+      remoteTombstones: importedTombstones,
+    );
+    await _db.replaceAll(merged.items, preserveOfflinePins: true);
+    await _db.replaceTombstones(merged.tombstones);
+    await _reloadItems();
+    _scheduleAutoPush();
+    _statusMessage =
+        'Imported backup (+${merged.addedFromRemote} added, ${merged.updatedFromRemote} updated).';
+    notifyListeners();
+    return merged;
+  }
+
   // -------------------- PINNED INDEX SYNC --------------------
 
   Future<void> pushIndexToTelegram() async {
@@ -3033,9 +3820,11 @@ class DriveController extends ChangeNotifier {
     try {
       await _ensureConnected();
       final items = await _db.listAll();
+      final tombstones = await _db.listTombstones();
       final msgId = await _telegram.pushIndexSnapshot(
         channel: channel,
         items: items,
+        tombstones: tombstones,
         passphrase: _encryptByDefault ? _passphrase : null,
         previousIndexMessageId: session.indexMessageId,
       );
@@ -3095,7 +3884,16 @@ class DriveController extends ChangeNotifier {
         _pendingAutoPush = false;
         _autoPushFirstPendingAt = null;
         _autoPushRetries = 0;
-        await _db.replaceAll(snapshot.items);
+        final localItems = await _db.listAll();
+        final localTombstones = await _db.listTombstones();
+        final merged = IndexMergeService.merge(
+          localItems: localItems,
+          remoteItems: snapshot.items,
+          localTombstones: localTombstones,
+          remoteTombstones: snapshot.tombstones,
+        );
+        await _db.replaceAll(merged.items, preserveOfflinePins: true);
+        await _db.replaceTombstones(merged.tombstones);
         final current = _session;
         if (current == null || current.channel?.id != channel.id) return;
         final updated = current.copyWith(indexMessageId: snapshot.messageId);
@@ -3104,8 +3902,14 @@ class DriveController extends ChangeNotifier {
         _currentFolderId = null;
         _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
         await _reloadItems();
-        _statusMessage =
-            'Restored ${snapshot.items.length} items from Telegram.';
+        if (merged.localHasNewerChanges) {
+          _scheduleAutoPush(delay: const Duration(seconds: 2));
+          _statusMessage =
+              'Merged ${merged.items.length} items (local edits preserved and queued to sync).';
+        } else {
+          _statusMessage =
+              'Restored & merged ${merged.items.length} items from Telegram.';
+        }
       }
     } catch (e) {
       _error = 'Index restore failed: $e';

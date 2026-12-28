@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import '../models/drive_item.dart';
 import '../models/telegram_session.dart';
 import '../theme/app_theme.dart';
 
@@ -14,6 +15,13 @@ class PreloadedPrefs {
     required this.maxConcurrentTransfers,
     required this.encryptByDefault,
     required this.passphrase,
+    this.sortField = DriveSortField.name,
+    this.sortAscending = true,
+    this.deduplicateUploads = true,
+    this.trashRetentionDays = 30,
+    this.appLockEnabled = false,
+    this.appLockTimeoutSeconds = 60,
+    this.hasAppLockPin = false,
   });
 
   final ThemeMode themeMode;
@@ -22,6 +30,13 @@ class PreloadedPrefs {
   final int maxConcurrentTransfers;
   final bool encryptByDefault;
   final String? passphrase;
+  final DriveSortField sortField;
+  final bool sortAscending;
+  final bool deduplicateUploads;
+  final int trashRetentionDays;
+  final bool appLockEnabled;
+  final int appLockTimeoutSeconds;
+  final bool hasAppLockPin;
 }
 
 /// Persists sensitive Telegram credentials, session auth key, and optional
@@ -35,6 +50,14 @@ class SecurePrefsService {
   static const _accentThemeKey = 'ferrogram_accent_theme_v1';
   static const _gridViewKey = 'ferrogram_grid_view_v1';
   static const _maxConcurrentTransfersKey = 'ferrogram_max_concurrent_transfers_v1';
+  static const _sortFieldKey = 'ferrogram_sort_field_v1';
+  static const _sortAscendingKey = 'ferrogram_sort_ascending_v1';
+  static const _deduplicateUploadsKey = 'ferrogram_deduplicate_uploads_v1';
+  static const _passphraseCheckKey = 'ferrogram_passphrase_check_v1';
+  static const _trashRetentionDaysKey = 'ferrogram_trash_retention_days_v1';
+  static const _appLockEnabledKey = 'ferrogram_app_lock_enabled_v1';
+  static const _appLockPinHashKey = 'ferrogram_app_lock_pin_hash_v1';
+  static const _appLockTimeoutKey = 'ferrogram_app_lock_timeout_seconds_v1';
 
   final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
@@ -66,7 +89,15 @@ class SecurePrefsService {
       loadMaxConcurrentTransfers(),
       loadEncryptByDefault(),
       loadPassphrase(),
+      loadSortField(),
+      loadSortAscending(),
+      loadDeduplicateUploads(),
+      loadTrashRetentionDays(),
+      loadAppLockEnabled(),
+      loadAppLockTimeoutSeconds(),
+      loadAppLockPinHash(),
     ]);
+    final pinHash = results[12] as String?;
     return PreloadedPrefs(
       themeMode: results[0]! as ThemeMode,
       accentTheme: results[1]! as AppAccentTheme,
@@ -74,6 +105,13 @@ class SecurePrefsService {
       maxConcurrentTransfers: results[3]! as int,
       encryptByDefault: results[4]! as bool,
       passphrase: results[5] as String?,
+      sortField: results[6]! as DriveSortField,
+      sortAscending: results[7]! as bool,
+      deduplicateUploads: results[8]! as bool,
+      trashRetentionDays: results[9]! as int,
+      appLockEnabled: results[10]! as bool,
+      appLockTimeoutSeconds: results[11]! as int,
+      hasAppLockPin: pinHash != null && pinHash.isNotEmpty,
     );
   }
 
@@ -162,5 +200,87 @@ class SecurePrefsService {
 
   Future<void> saveMaxConcurrentTransfers(int value) {
     return _safeWrite(_maxConcurrentTransfersKey, value.clamp(1, 6).toString());
+  }
+
+  Future<DriveSortField> loadSortField() async {
+    final raw = await _safeRead(_sortFieldKey);
+    return DriveSortField.fromName(raw);
+  }
+
+  Future<void> saveSortField(DriveSortField field) {
+    return _safeWrite(_sortFieldKey, field.name);
+  }
+
+  Future<bool> loadSortAscending() async {
+    final raw = await _safeRead(_sortAscendingKey);
+    if (raw == 'false') return false;
+    return true;
+  }
+
+  Future<void> saveSortAscending(bool ascending) {
+    return _safeWrite(_sortAscendingKey, ascending ? 'true' : 'false');
+  }
+
+  Future<bool> loadDeduplicateUploads() async {
+    final raw = await _safeRead(_deduplicateUploadsKey);
+    if (raw == 'false') return false;
+    return true;
+  }
+
+  Future<void> saveDeduplicateUploads(bool enabled) {
+    return _safeWrite(_deduplicateUploadsKey, enabled ? 'true' : 'false');
+  }
+
+  Future<String?> loadPassphraseCheck() {
+    return _safeRead(_passphraseCheckKey);
+  }
+
+  Future<void> savePassphraseCheck(String? encodedCheck) {
+    if (encodedCheck == null || encodedCheck.isEmpty) {
+      return _safeDelete(_passphraseCheckKey);
+    }
+    return _safeWrite(_passphraseCheckKey, encodedCheck);
+  }
+
+  Future<int> loadTrashRetentionDays() async {
+    final raw = await _safeRead(_trashRetentionDaysKey);
+    final parsed = raw == null ? null : int.tryParse(raw);
+    if (parsed == null) return 30;
+    return parsed.clamp(0, 365);
+  }
+
+  Future<void> saveTrashRetentionDays(int days) {
+    return _safeWrite(_trashRetentionDaysKey, days.clamp(0, 365).toString());
+  }
+
+  Future<bool> loadAppLockEnabled() async {
+    final raw = await _safeRead(_appLockEnabledKey);
+    return raw == 'true';
+  }
+
+  Future<void> saveAppLockEnabled(bool enabled) {
+    return _safeWrite(_appLockEnabledKey, enabled ? 'true' : 'false');
+  }
+
+  Future<String?> loadAppLockPinHash() {
+    return _safeRead(_appLockPinHashKey);
+  }
+
+  Future<void> saveAppLockPinHash(String? hash) {
+    if (hash == null || hash.isEmpty) {
+      return _safeDelete(_appLockPinHashKey);
+    }
+    return _safeWrite(_appLockPinHashKey, hash);
+  }
+
+  Future<int> loadAppLockTimeoutSeconds() async {
+    final raw = await _safeRead(_appLockTimeoutKey);
+    final parsed = raw == null ? null : int.tryParse(raw);
+    if (parsed == null) return 60;
+    return parsed.clamp(0, 3600);
+  }
+
+  Future<void> saveAppLockTimeoutSeconds(int seconds) {
+    return _safeWrite(_appLockTimeoutKey, seconds.clamp(0, 3600).toString());
   }
 }

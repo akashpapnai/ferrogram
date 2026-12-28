@@ -341,10 +341,52 @@ class AppTheme {
         elevation: 16,
         shadowColor: Colors.black.withValues(alpha: isDark ? 0.65 : 0.16),
         menuPadding: const EdgeInsets.symmetric(vertical: 6),
+        labelTextStyle: WidgetStatePropertyAll(
+          textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+        ),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
           side: BorderSide(
             color: isDark ? const Color(0xFF2B3445) : const Color(0xFFDDE2EB),
+          ),
+        ),
+      ),
+      dropdownMenuTheme: DropdownMenuThemeData(
+        textStyle: textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: surfaceHigh,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: border),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: border),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+            borderSide: BorderSide(color: primary, width: 1.5),
+          ),
+        ),
+        menuStyle: MenuStyle(
+          backgroundColor: WidgetStatePropertyAll(
+            isDark ? const Color(0xFF1A202B) : Colors.white,
+          ),
+          surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+          elevation: const WidgetStatePropertyAll(16),
+          shadowColor: WidgetStatePropertyAll(
+            Colors.black.withValues(alpha: isDark ? 0.62 : 0.16),
+          ),
+          padding: const WidgetStatePropertyAll(EdgeInsets.all(6)),
+          shape: WidgetStatePropertyAll(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(
+                color: isDark ? const Color(0xFF2B3445) : const Color(0xFFDDE2EB),
+              ),
+            ),
           ),
         ),
       ),
