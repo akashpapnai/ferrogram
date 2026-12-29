@@ -15,7 +15,7 @@ class DesktopVideoController extends ChangeNotifier {
   static const MethodChannel _channel =
       MethodChannel('com.ferrogram.ferrogram/desktop_video');
 
-  static bool get isSupported => Platform.isLinux;
+  static bool get isSupported => Platform.isLinux || Platform.isWindows;
 
   final int playerId;
   final int textureId;

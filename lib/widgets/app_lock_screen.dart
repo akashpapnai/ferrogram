@@ -109,7 +109,48 @@ class _AppLockScreenState extends State<AppLockScreen> {
   int _failedAttempts = 0;
   int _cooldownSeconds = 0;
   Timer? _cooldownTimer;
+  bool _biometricAvailable = false;
+  bool _biometricChecked = false;
   final FocusNode _focusNode = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.mode == AppLockMode.unlock) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_checkAndPromptBiometrics());
+      });
+    }
+  }
+
+  Future<void> _checkAndPromptBiometrics() async {
+    if (!mounted || _biometricChecked) return;
+    _biometricChecked = true;
+    final controller = context.read<DriveController>();
+    if (!controller.biometricUnlockEnabled) return;
+    final avail = await controller.isBiometricAvailable();
+    if (!mounted) return;
+    setState(() => _biometricAvailable = avail);
+    if (avail) {
+      await _tryBiometricUnlock();
+    }
+  }
+
+  Future<void> _tryBiometricUnlock() async {
+    if (_verifying || !mounted) return;
+    setState(() => _verifying = true);
+    try {
+      final ok = await context.read<DriveController>().authenticateWithBiometrics(
+            reason: 'Verify identity to unlock FerroGram',
+          );
+      if (mounted && ok) {
+        _failedAttempts = 0;
+        widget.onUnlocked?.call();
+      }
+    } finally {
+      if (mounted) setState(() => _verifying = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -354,7 +395,21 @@ class _AppLockScreenState extends State<AppLockScreen> {
               children: [
                 for (final key in row)
                   if (key.isEmpty)
-                    const SizedBox(width: 72, height: 64)
+                    SizedBox(
+                      width: 72,
+                      height: 64,
+                      child: (widget.mode == AppLockMode.unlock &&
+                              _biometricAvailable)
+                          ? IconButton(
+                              tooltip: 'Unlock with biometrics',
+                              onPressed: _tryBiometricUnlock,
+                              icon: const Icon(
+                                Icons.fingerprint_rounded,
+                                size: 30,
+                              ),
+                            )
+                          : null,
+                    )
                   else if (key == 'back')
                     SizedBox(
                       width: 72,

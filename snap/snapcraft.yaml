@@ -1,6 +1,6 @@
 name: ferrogram
 title: FerroGram
-version: '1.2.0'
+version: '1.2.1'
 summary: Serverless personal cloud drive backed by Telegram
 description: |
   FerroGram is a personal cloud drive backed by your own private Telegram
@@ -20,6 +20,8 @@ apps:
   ferrogram:
     command: app/ferrogram
     extensions: [gnome]
+    environment:
+      LD_LIBRARY_PATH: $SNAP/usr/lib/x86_64-linux-gnu/blas:$SNAP/usr/lib/x86_64-linux-gnu/lapack:$LD_LIBRARY_PATH
     plugs:
       - home
       - network
@@ -41,5 +43,6 @@ parts:
       - libgstreamer-plugins-base1.0-0
       - gstreamer1.0-plugins-base
       - gstreamer1.0-plugins-good
+      - gstreamer1.0-plugins-bad
       - gstreamer1.0-libav
       - gstreamer1.0-pulseaudio

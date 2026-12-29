@@ -136,6 +136,45 @@ class TransfersSheet extends StatelessWidget {
                         ],
                       ),
                     ),
+                    if (activeTasks.isNotEmpty) ...[
+                      Material(
+                        color: theme.colorScheme.onSurface
+                            .withValues(alpha: isDark ? 0.08 : 0.05),
+                        borderRadius: BorderRadius.circular(11),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(11),
+                          onTap: activeTasks.any(
+                            (t) =>
+                                t.status == TransferStatus.running ||
+                                t.status == TransferStatus.queued,
+                          )
+                              ? controller.pauseAllTransfers
+                              : controller.resumeAllTransfers,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            child: Text(
+                              activeTasks.any(
+                                (t) =>
+                                    t.status == TransferStatus.running ||
+                                    t.status == TransferStatus.queued,
+                              )
+                                  ? 'Pause all'
+                                  : 'Resume all',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: theme.colorScheme.onSurface
+                                    .withValues(alpha: 0.85),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     if (finishedTasks.isNotEmpty) ...[
                       Material(
                         color: theme.colorScheme.onSurface
