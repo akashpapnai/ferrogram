@@ -6,27 +6,39 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
 
 import '../models/drive_item.dart';
+import 'media_session_service.dart';
 
 enum AudioRepeatMode { off, all, one }
 
 /// Global audio playlist & mini-player state backed by `audioplayers`.
 class AudioPlaybackService extends ChangeNotifier {
   AudioPlaybackService() {
-    _subs.add(_player.onPlayerStateChanged.listen((s) {
-      _state = s;
-      notifyListeners();
-    }));
-    _subs.add(_player.onPositionChanged.listen((pos) {
-      _position = pos;
-      notifyListeners();
-    }));
-    _subs.add(_player.onDurationChanged.listen((dur) {
-      _duration = dur;
-      notifyListeners();
-    }));
-    _subs.add(_player.onPlayerComplete.listen((_) {
-      unawaited(_handleTrackCompleted());
-    }));
+    _subs.add(
+      _player.onPlayerStateChanged.listen((s) {
+        _state = s;
+        unawaited(_syncMediaSession());
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      _player.onPositionChanged.listen((pos) {
+        _position = pos;
+        unawaited(_syncMediaSession());
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      _player.onDurationChanged.listen((dur) {
+        _duration = dur;
+        unawaited(_syncMediaSession());
+        notifyListeners();
+      }),
+    );
+    _subs.add(
+      _player.onPlayerComplete.listen((_) {
+        unawaited(_handleTrackCompleted());
+      }),
+    );
   }
 
   final AudioPlayer _player = AudioPlayer();
@@ -51,8 +63,8 @@ class AudioPlaybackService extends ChangeNotifier {
   int get currentIndex => _currentIndex;
   DriveItem? get currentItem =>
       (_currentIndex >= 0 && _currentIndex < _queue.length)
-          ? _queue[_currentIndex]
-          : null;
+      ? _queue[_currentIndex]
+      : null;
   bool get hasActiveTrack => currentItem != null;
   bool get isPlaying => _state == PlayerState.playing;
   bool get isLoading => _loading;
@@ -63,9 +75,12 @@ class AudioPlaybackService extends ChangeNotifier {
   bool get shuffle => _shuffle;
   AudioRepeatMode get repeatMode => _repeat;
   String? get error => _error;
+  static const String _mediaSessionOwner = 'audio-playlist';
   bool get hasNext =>
       _queue.isNotEmpty &&
-      (_shuffle || _currentIndex + 1 < _queue.length || _repeat == AudioRepeatMode.all);
+      (_shuffle ||
+          _currentIndex + 1 < _queue.length ||
+          _repeat == AudioRepeatMode.all);
   bool get hasPrevious =>
       _queue.isNotEmpty &&
       (_currentIndex > 0 || _repeat == AudioRepeatMode.all);
@@ -74,6 +89,7 @@ class AudioPlaybackService extends ChangeNotifier {
   Future<void> playQueue({
     required List<DriveItem> playlist,
     required int startIndex,
+    Duration initialPosition = Duration.zero,
     Uri? initialStreamUri,
     File? initialFile,
     Future<({Uri? streamUri, File? file})> Function(DriveItem item)? resolver,
@@ -82,12 +98,17 @@ class AudioPlaybackService extends ChangeNotifier {
     _currentIndex = startIndex.clamp(0, _queue.length - 1);
     _resolver = resolver;
     await _loadCurrent(
+      initialPosition: initialPosition,
       streamUri: initialStreamUri,
       file: initialFile,
     );
   }
 
-  Future<void> _loadCurrent({Uri? streamUri, File? file}) async {
+  Future<void> _loadCurrent({
+    Duration initialPosition = Duration.zero,
+    Uri? streamUri,
+    File? file,
+  }) async {
     final item = currentItem;
     if (item == null) return;
 
@@ -100,6 +121,7 @@ class AudioPlaybackService extends ChangeNotifier {
     try {
       var uri = streamUri;
       var localFile = file;
+      var sourceStarted = false;
       if (uri == null && localFile == null && _resolver != null) {
         final resolved = await _resolver!(item);
         uri = resolved.streamUri;
@@ -109,11 +131,15 @@ class AudioPlaybackService extends ChangeNotifier {
       if (uri != null) {
         await _player.play(
           UrlSource(uri.toString(), mimeType: item.mimeType),
+          position: initialPosition > Duration.zero ? initialPosition : null,
         );
+        sourceStarted = true;
       } else if (localFile != null) {
         await _player.play(
           DeviceFileSource(localFile.path, mimeType: item.mimeType),
+          position: initialPosition > Duration.zero ? initialPosition : null,
         );
+        sourceStarted = true;
       } else {
         _error = 'No audio source available for ${item.name}.';
       }
@@ -122,6 +148,9 @@ class AudioPlaybackService extends ChangeNotifier {
       }
       if (_rate != 1.0) {
         await _player.setPlaybackRate(_rate);
+      }
+      if (sourceStarted && initialPosition > Duration.zero) {
+        _position = initialPosition;
       }
     } catch (e) {
       _error = 'Audio playback failed: $e';
@@ -142,8 +171,30 @@ class AudioPlaybackService extends ChangeNotifier {
     } else {
       _state = PlayerState.completed;
       _position = _duration;
+      unawaited(_syncMediaSession());
       notifyListeners();
     }
+  }
+
+  Future<void> _syncMediaSession() async {
+    final item = currentItem;
+    if (item == null) return;
+    await MediaSessionService.instance.update(
+      owner: _mediaSessionOwner,
+      title: item.name,
+      position: _position,
+      duration: _duration,
+      playing: isPlaying,
+      onPlay: () async {
+        if (!isPlaying) await togglePlayPause();
+      },
+      onPause: () async {
+        if (isPlaying) await togglePlayPause();
+      },
+      onNext: hasNext ? next : null,
+      onPrevious: hasPrevious ? previous : null,
+      onSeek: seekTo,
+    );
   }
 
   Future<void> togglePlayPause() async {
@@ -160,8 +211,12 @@ class AudioPlaybackService extends ChangeNotifier {
   }
 
   Future<void> seekTo(Duration target) async {
-    final maxMs = _duration > Duration.zero ? _duration.inMilliseconds : 1 << 30;
-    final clamped = Duration(milliseconds: target.inMilliseconds.clamp(0, maxMs));
+    final maxMs = _duration > Duration.zero
+        ? _duration.inMilliseconds
+        : 1 << 30;
+    final clamped = Duration(
+      milliseconds: target.inMilliseconds.clamp(0, maxMs),
+    );
     await _player.seek(clamped);
     _position = clamped;
     notifyListeners();
@@ -240,6 +295,7 @@ class AudioPlaybackService extends ChangeNotifier {
 
   Future<void> stopAndClear() async {
     await _player.stop();
+    await MediaSessionService.instance.clear(_mediaSessionOwner);
     _queue = const [];
     _currentIndex = -1;
     _position = Duration.zero;
@@ -254,6 +310,7 @@ class AudioPlaybackService extends ChangeNotifier {
       unawaited(s.cancel());
     }
     unawaited(_player.dispose());
+    unawaited(MediaSessionService.instance.clear(_mediaSessionOwner));
     super.dispose();
   }
 }
