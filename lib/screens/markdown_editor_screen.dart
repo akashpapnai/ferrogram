@@ -13,6 +13,7 @@ import '../models/transfer_task.dart';
 import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../state/drive_controller.dart';
+import '../widgets/find_replace_bar.dart';
 import '../widgets/text_input_dialog.dart';
 
 enum _MarkdownViewMode { preview, edit, split }
@@ -53,6 +54,12 @@ class MarkdownEditorScreen extends StatefulWidget {
 class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
   final TextEditingController _editorCtrl = TextEditingController();
   final FocusNode _editorFocus = FocusNode();
+  final TextEditingController _findCtrl = TextEditingController();
+  final TextEditingController _replaceCtrl = TextEditingController();
+  bool _showFindBar = false;
+  bool _findCaseSensitive = false;
+  List<int> _findMatches = const [];
+  int _findMatchIndex = 0;
 
   DriveItem? _item;
   String _fileName = 'Untitled.md';
@@ -91,7 +98,77 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
     _editorCtrl.removeListener(_onTextChanged);
     _editorCtrl.dispose();
     _editorFocus.dispose();
+    _findCtrl.dispose();
+    _replaceCtrl.dispose();
     super.dispose();
+  }
+
+  void _recomputeFindMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty) {
+      setState(() {
+        _findMatches = const [];
+        _findMatchIndex = 0;
+      });
+      return;
+    }
+    final text = _editorCtrl.text;
+    final haystack = _findCaseSensitive ? text : text.toLowerCase();
+    final needle = _findCaseSensitive ? query : query.toLowerCase();
+    final offsets = <int>[];
+    var start = 0;
+    while (true) {
+      final idx = haystack.indexOf(needle, start);
+      if (idx == -1) break;
+      offsets.add(idx);
+      start = idx + needle.length;
+    }
+    setState(() {
+      _findMatches = offsets;
+      _findMatchIndex = offsets.isEmpty
+          ? 0
+          : _findMatchIndex.clamp(0, offsets.length - 1);
+    });
+    _selectCurrentFindMatch();
+  }
+
+  void _selectCurrentFindMatch() {
+    if (_findMatches.isEmpty || _findCtrl.text.isEmpty) return;
+    final start = _findMatches[_findMatchIndex];
+    final end = (start + _findCtrl.text.length).clamp(0, _editorCtrl.text.length);
+    _editorCtrl.selection = TextSelection(baseOffset: start, extentOffset: end);
+  }
+
+  void _findStep(int delta) {
+    if (_findMatches.isEmpty) return;
+    setState(() {
+      _findMatchIndex =
+          (_findMatchIndex + delta + _findMatches.length) % _findMatches.length;
+    });
+    _selectCurrentFindMatch();
+  }
+
+  void _replaceCurrentMatch() {
+    if (_findMatches.isEmpty || _findCtrl.text.isEmpty || !_canEdit) return;
+    final start = _findMatches[_findMatchIndex];
+    final end = start + _findCtrl.text.length;
+    final replacement = _replaceCtrl.text;
+    final text = _editorCtrl.text;
+    _editorCtrl.value = TextEditingValue(
+      text: text.replaceRange(start, end, replacement),
+      selection: TextSelection.collapsed(offset: start + replacement.length),
+    );
+    _recomputeFindMatches();
+  }
+
+  void _replaceAllMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty || !_canEdit || _findMatches.isEmpty) return;
+    final replacement = _replaceCtrl.text;
+    final re = RegExp(RegExp.escape(query), caseSensitive: _findCaseSensitive);
+    final updated = _editorCtrl.text.replaceAll(re, replacement);
+    _editorCtrl.text = updated;
+    _recomputeFindMatches();
   }
 
   void _onTextChanged() {
@@ -488,6 +565,14 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
           if (_canEdit)
             const SingleActivator(LogicalKeyboardKey.keyS, meta: true):
                 () => _save(),
+          const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+            setState(() => _showFindBar = true);
+            _recomputeFindMatches();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+            setState(() => _showFindBar = true);
+            _recomputeFindMatches();
+          },
         },
         child: Scaffold(
           appBar: AppBar(
@@ -580,6 +665,14 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                   ),
                 const SizedBox(width: 4),
                 IconButton(
+                  tooltip: 'Find & Replace (Ctrl+F)',
+                  onPressed: () {
+                    setState(() => _showFindBar = !_showFindBar);
+                    if (_showFindBar) _recomputeFindMatches();
+                  },
+                  icon: const Icon(Icons.find_replace_rounded),
+                ),
+                IconButton(
                   tooltip: 'Save (Ctrl+S)',
                   onPressed: _saving ? null : () => _save(),
                   icon: _saving
@@ -628,7 +721,29 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
               const SizedBox(width: 4),
             ],
           ),
-          body: _loading
+          body: Column(
+            children: [
+              if (_showFindBar)
+                FindReplaceBar(
+                  findController: _findCtrl,
+                  replaceController: _canEdit ? _replaceCtrl : null,
+                  showReplace: _canEdit,
+                  matchCount: _findMatches.length,
+                  currentMatchIndex: _findMatchIndex,
+                  caseSensitive: _findCaseSensitive,
+                  onQueryChanged: (_) => _recomputeFindMatches(),
+                  onToggleCaseSensitive: () {
+                    setState(() => _findCaseSensitive = !_findCaseSensitive);
+                    _recomputeFindMatches();
+                  },
+                  onPrevious: () => _findStep(-1),
+                  onNext: () => _findStep(1),
+                  onReplace: _replaceCurrentMatch,
+                  onReplaceAll: _replaceAllMatches,
+                  onClose: () => setState(() => _showFindBar = false),
+                ),
+              Expanded(
+                child: _loading
               ? Center(
                   child: Padding(
                     padding: const EdgeInsets.all(32),
@@ -742,6 +857,9 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                         ),
                       ],
                     ),
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -23,6 +23,7 @@ enum DriveItemAction {
   toggleOffline,
   editTags,
   setFolderColor,
+  toggleVault,
   versionHistory,
   rename,
   move,
@@ -186,6 +187,12 @@ Future<void> showDriveItemContextMenu({
                 value: DriveItemAction.setFolderColor,
                 icon: Icons.palette_outlined,
                 label: 'Folder color…',
+              ),
+            if (item.isFolder)
+              const FerroMenuEntry(
+                value: DriveItemAction.toggleVault,
+                icon: Icons.lock_outline_rounded,
+                label: 'Vault lock…',
               ),
             FerroMenuEntry(
               value: DriveItemAction.toggleStar,

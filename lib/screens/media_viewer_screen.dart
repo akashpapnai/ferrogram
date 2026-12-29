@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -13,11 +14,13 @@ import '../models/transfer_task.dart';
 import '../services/desktop_video_controller.dart';
 import '../services/format_utils.dart';
 import '../services/spreadsheet_parser.dart';
+import '../services/subtitle_parser.dart';
 import '../services/text_preview_service.dart';
 import '../services/zip_service.dart';
 import '../state/drive_controller.dart';
 import '../widgets/audio_preview.dart';
 import '../widgets/code_preview.dart';
+import '../widgets/find_replace_bar.dart';
 import '../widgets/spreadsheet_preview.dart';
 import '../widgets/video_player_view.dart';
 import '../widgets/zip_preview.dart';
@@ -134,6 +137,12 @@ class MediaViewerScreen extends StatefulWidget {
 class _MediaViewerScreenState extends State<MediaViewerScreen> {
   final TransformationController _zoomCtrl = TransformationController();
   final PdfViewerController _pdfCtrl = PdfViewerController();
+  late final PdfTextSearcher _pdfSearcher = PdfTextSearcher(_pdfCtrl)
+    ..addListener(_onPdfSearchChanged);
+  final TextEditingController _pdfFindCtrl = TextEditingController();
+  bool _showPdfSearch = false;
+  bool _pdfSearchCaseSensitive = false;
+  List<SubtitleCue> _videoSubtitles = const [];
   final FocusNode _focusNode = FocusNode();
 
   late int _currentIndex;
@@ -281,6 +290,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _tooLargePdf = false;
       _tooLargeZip = false;
       _binaryTextFile = false;
+      _pdfPage = null;
+      _pdfPageCount = null;
+      _showPdfSearch = false;
+      _pdfFindCtrl.clear();
+      _pdfSearcher.resetTextSearch();
+      _videoSubtitles = const [];
       _previewThumb = controller.getCachedThumbnail(currentItem);
       _total = currentItem.size;
       _stage = _canStreamDirectly
@@ -524,14 +539,81 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
   }
 
+  void _onPdfSearchChanged() {
+    if (mounted) setState(() {});
+  }
+
+  int? get _nextVideoIndex {
+    for (var i = _currentIndex + 1; i < widget.items.length; i++) {
+      if (MediaViewerScreen.isVideo(widget.items[i])) return i;
+    }
+    return null;
+  }
+
+  Future<void> _loadSubtitleFromPicker() async {
+    try {
+      final files = await FilePicker.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const ['srt', 'vtt'],
+      );
+      if (files.isEmpty) return;
+      final path = files.first.path;
+      if (path == null || path.isEmpty) return;
+      final cues = await SubtitleParser.parseFile(File(path));
+      if (!mounted) return;
+      setState(() => _videoSubtitles = cues);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            cues.isEmpty
+                ? 'No subtitle cues found in file.'
+                : 'Loaded ${cues.length} subtitle cues.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load subtitles: $e')),
+      );
+    }
+  }
+
+  Future<void> _playAudioInMiniPlayer() async {
+    final controller = context.read<DriveController>();
+    final audioItems = widget.items.where(MediaViewerScreen.isAudio).toList();
+    if (audioItems.isEmpty) return;
+    final startIdx = audioItems.indexWhere((a) => a.id == _item.id);
+    await controller.audioPlayback.playQueue(
+      playlist: audioItems,
+      startIndex: startIdx < 0 ? 0 : startIdx,
+      initialStreamUri: _streamUri,
+      initialFile: _cachedFile,
+      resolver: (track) async {
+        if (track.chunks.isNotEmpty &&
+            (!track.encrypted || controller.hasPassphrase)) {
+          final uri = await controller.getVideoStreamUri(track);
+          return (streamUri: uri, file: null);
+        }
+        final cached = await controller.downloadItemToCache(track);
+        return (streamUri: null, file: cached);
+      },
+    );
+    if (mounted) Navigator.of(context).pop();
+  }
+
   void _onDesktopVideoTick() {
     final dvc = _desktopVideoCtrl;
     if (!mounted || dvc == null) return;
     if (dvc.error != null) {
       final message = dvc.error!;
-      dvc.removeListener(_onDesktopVideoTick);
-      dvc.dispose();
       _desktopVideoCtrl = null;
+      // Defer removeListener/dispose until after notifyListeners() finishes so
+      // ChangeNotifier's listener list is never mutated mid-iteration.
+      scheduleMicrotask(() {
+        dvc.removeListener(_onDesktopVideoTick);
+        dvc.dispose();
+      });
       setState(() {
         _error = message;
         _loading = false;
@@ -631,6 +713,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     _desktopVideoCtrl = null;
     _zoomCtrl.removeListener(_onZoomChanged);
     _zoomCtrl.dispose();
+    _pdfSearcher.removeListener(_onPdfSearchChanged);
+    _pdfSearcher.dispose();
+    _pdfFindCtrl.dispose();
     _focusNode.dispose();
     _driveController?.resumeBackgroundThumbnails();
     super.dispose();
@@ -1102,11 +1187,35 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (_isAudio) {
-      return AudioPreview(
-        item: _item,
-        streamUri: _streamUri,
-        file: _cachedFile,
-        isStreaming: _isStreaming,
+      final hasMultiple =
+          widget.items.where(MediaViewerScreen.isAudio).length > 1;
+      return Column(
+        children: [
+          Expanded(
+            child: AudioPreview(
+              item: _item,
+              streamUri: _streamUri,
+              file: _cachedFile,
+              isStreaming: _isStreaming,
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: TextButton.icon(
+                style: TextButton.styleFrom(foregroundColor: Colors.white70),
+                onPressed: _playAudioInMiniPlayer,
+                icon: const Icon(Icons.picture_in_picture_alt_rounded, size: 18),
+                label: Text(
+                  hasMultiple
+                      ? 'Keep playing folder playlist in mini-player'
+                      : 'Keep playing in mini-player',
+                ),
+              ),
+            ),
+          ),
+        ],
       );
     }
 
@@ -1167,6 +1276,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             controller: _pdfCtrl,
             params: PdfViewerParams(
               backgroundColor: const Color(0xFF141923),
+              pagePaintCallbacks: [
+                _pdfSearcher.pageTextMatchPaintCallback,
+              ],
               onViewerReady: (doc, _) {
                 if (mounted) {
                   setState(() {
@@ -1182,6 +1294,57 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               },
             ),
           ),
+          if (_showPdfSearch)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: FindReplaceBar(
+                findController: _pdfFindCtrl,
+                showReplace: false,
+                matchCount: _pdfSearcher.matches.length,
+                currentMatchIndex: _pdfSearcher.currentIndex ?? 0,
+                caseSensitive: _pdfSearchCaseSensitive,
+                onQueryChanged: (q) {
+                  if (q.isEmpty) {
+                    _pdfSearcher.resetTextSearch();
+                  } else {
+                    _pdfSearcher.startTextSearch(
+                      q,
+                      caseInsensitive: !_pdfSearchCaseSensitive,
+                    );
+                  }
+                },
+                onToggleCaseSensitive: () {
+                  setState(
+                    () => _pdfSearchCaseSensitive = !_pdfSearchCaseSensitive,
+                  );
+                  if (_pdfFindCtrl.text.isNotEmpty) {
+                    _pdfSearcher.startTextSearch(
+                      _pdfFindCtrl.text,
+                      caseInsensitive: !_pdfSearchCaseSensitive,
+                    );
+                  }
+                },
+                onPrevious: () => _pdfSearcher.goToPrevMatch(),
+                onNext: () => _pdfSearcher.goToNextMatch(),
+                onClose: () {
+                  setState(() => _showPdfSearch = false);
+                  _pdfSearcher.resetTextSearch();
+                },
+              ),
+            )
+          else
+            Positioned(
+              top: 12,
+              right: 12,
+              child: FloatingActionButton.small(
+                heroTag: 'pdf_search_fab',
+                tooltip: 'Search PDF',
+                onPressed: () => setState(() => _showPdfSearch = true),
+                child: const Icon(Icons.search_rounded),
+              ),
+            ),
           if (_pdfPage != null && _pdfPageCount != null)
             Positioned(
               bottom: 20,
@@ -1249,12 +1412,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
     final dvc = _desktopVideoCtrl;
     if (dvc != null) {
+      final nextIdx = _nextVideoIndex;
       return VideoPlayerView(
         item: _item,
         backend: DesktopVideoBackend(dvc),
         isStreaming: _isStreaming,
         isFullscreen: _isFullscreen,
         onToggleFullscreen: _toggleFullscreen,
+        subtitles: _videoSubtitles,
+        onLoadSubtitle: _loadSubtitleFromPicker,
+        onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,
         onControlsVisibilityChanged: (v) {
           if (mounted && _showControls != v) setState(() => _showControls = v);
         },
@@ -1264,12 +1431,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
     final vp = _videoCtrl;
     if (vp != null && vp.value.isInitialized) {
+      final nextIdx = _nextVideoIndex;
       return VideoPlayerView(
         item: _item,
         backend: MobileVideoBackend(vp),
         isStreaming: _isStreaming,
         isFullscreen: _isFullscreen,
         onToggleFullscreen: _toggleFullscreen,
+        subtitles: _videoSubtitles,
+        onLoadSubtitle: _loadSubtitleFromPicker,
+        onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,
         onControlsVisibilityChanged: (v) {
           if (mounted && _showControls != v) setState(() => _showControls = v);
         },

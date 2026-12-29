@@ -18,32 +18,23 @@ import '../models/storage_breakdown.dart';
 import '../models/telegram_session.dart';
 import '../models/transfer_task.dart';
 import '../services/app_icon_service.dart';
+import '../services/audio_playback_service.dart';
 import '../services/background_transfer_service.dart';
+import '../services/bandwidth_limiter.dart';
+import '../services/biometric_service.dart';
 import '../services/crypto_service.dart';
 import '../services/database_service.dart';
+import '../services/desktop_notify_service.dart';
 import '../services/format_utils.dart';
 import '../services/index_merge_service.dart';
 import '../services/media_stream_server.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
 import '../services/thumbnail_service.dart';
+import '../services/vault_service.dart';
 import '../theme/app_theme.dart';
 
-enum AuthStep { credentials, phone, code, password, channelSelect, ready }
-
-enum DuplicateResolution { overwrite, rename, skip }
-
-typedef DuplicateConflictResolver = Future<DuplicateResolution> Function(
-  DriveItem existing,
-  String suggestedName,
-  String targetFolderName,
-);
-
-class BreadcrumbEntry {
-  const BreadcrumbEntry({required this.id, required this.name});
-  final String? id;
-  final String name;
-}
+part 'drive_controller_types.dart';
 
 class DriveController extends ChangeNotifier {
   DriveController({
@@ -73,6 +64,16 @@ class DriveController extends ChangeNotifier {
       _appLockEnabled = initialPrefs.appLockEnabled;
       _appLockTimeoutSeconds = initialPrefs.appLockTimeoutSeconds;
       _hasAppLockPin = initialPrefs.hasAppLockPin;
+      _biometricUnlockEnabled = initialPrefs.biometricUnlockEnabled;
+      _desktopNotify.enabled = initialPrefs.desktopNotificationsEnabled;
+      _bandwidthLimiter.updateConfig(TransferScheduleConfig(
+        maxUploadBytesPerSec: initialPrefs.maxUploadBytesPerSec,
+        maxDownloadBytesPerSec: initialPrefs.maxDownloadBytesPerSec,
+        scheduleEnabled: initialPrefs.transferScheduleEnabled,
+        startHour: initialPrefs.transferScheduleStartHour,
+        endHour: initialPrefs.transferScheduleEndHour,
+      ));
+      _vaultService.loadFromJson(initialPrefs.vaultFoldersJson);
     }
     _telegram.onRemoteIndexUpdated = (hintMessageId) {
       _handleRealtimeIndexUpdate(hintMessageId);
@@ -86,6 +87,11 @@ class DriveController extends ChangeNotifier {
   final SecurePrefsService _prefs;
   final CryptoService _crypto;
   final BackgroundTransferService _background;
+  final BandwidthLimiter _bandwidthLimiter = BandwidthLimiter();
+  final BiometricService _biometrics = BiometricService();
+  final DesktopNotifyService _desktopNotify = DesktopNotifyService();
+  late final VaultService _vaultService = VaultService(crypto: _crypto);
+  final AudioPlaybackService audioPlayback = AudioPlaybackService();
   late final MediaStreamServer _streamServer = MediaStreamServer(
     telegram: _telegram,
     ensureConnected: _ensureConnected,
@@ -136,6 +142,7 @@ class DriveController extends ChangeNotifier {
   bool _appLockEnabled = false;
   int _appLockTimeoutSeconds = 60;
   bool _hasAppLockPin = false;
+  bool _biometricUnlockEnabled = false;
   DateTime? _lastTrashPurgeAt;
   int _trashCount = 0;
   int _starredCount = 0;
@@ -269,6 +276,12 @@ class DriveController extends ChangeNotifier {
   bool get appLockEnabled => _appLockEnabled;
   int get appLockTimeoutSeconds => _appLockTimeoutSeconds;
   bool get hasAppLockPin => _hasAppLockPin;
+  bool get biometricUnlockEnabled => _biometricUnlockEnabled;
+  bool get desktopNotificationsEnabled => _desktopNotify.enabled;
+  TransferScheduleConfig get transferScheduleConfig => _bandwidthLimiter.config;
+  bool isVaultFolder(String folderId) => _vaultService.isVaultFolder(folderId);
+  bool isVaultUnlocked(String folderId) => _vaultService.isUnlocked(folderId);
+  Set<String> get vaultFolderIds => _vaultService.vaultFolderIds;
   int get trashCount => _trashCount;
   int get starredCount => _starredCount;
   int get offlineCount => _offlineCount;
@@ -408,6 +421,16 @@ class DriveController extends ChangeNotifier {
         _appLockEnabled = prefs.appLockEnabled;
         _appLockTimeoutSeconds = prefs.appLockTimeoutSeconds;
         _hasAppLockPin = prefs.hasAppLockPin;
+        _biometricUnlockEnabled = prefs.biometricUnlockEnabled;
+        _desktopNotify.enabled = prefs.desktopNotificationsEnabled;
+        _bandwidthLimiter.updateConfig(TransferScheduleConfig(
+          maxUploadBytesPerSec: prefs.maxUploadBytesPerSec,
+          maxDownloadBytesPerSec: prefs.maxDownloadBytesPerSec,
+          scheduleEnabled: prefs.transferScheduleEnabled,
+          startHour: prefs.transferScheduleStartHour,
+          endHour: prefs.transferScheduleEndHour,
+        ));
+        _vaultService.loadFromJson(prefs.vaultFoldersJson);
       }
       _session = await _prefs.loadSession();
       unawaited(AppIconService.applyAccentTheme(_accentTheme));
@@ -719,8 +742,6 @@ class DriveController extends ChangeNotifier {
           if (merged.localHasNewerChanges) {
             _scheduleAutoPush(delay: const Duration(seconds: 2));
             _statusMessage = 'Merged remote changes with local edits.';
-          } else {
-            _statusMessage = 'Synced latest changes from Telegram.';
           }
         }
       })()
@@ -869,6 +890,90 @@ class DriveController extends ChangeNotifier {
     final stored = await _prefs.loadAppLockPinHash();
     if (stored == null || stored.isEmpty) return true;
     return _crypto.verifyPin(pin, stored);
+  }
+
+  // -------------------- BIOMETRICS, VAULTS, NOTIFY & THROTTLE --------------------
+
+  Future<bool> isBiometricAvailable() => _biometrics.isAvailable();
+
+  Future<void> setBiometricUnlockEnabled(bool enabled) async {
+    _biometricUnlockEnabled = enabled;
+    await _prefs.saveBiometricUnlockEnabled(enabled);
+    notifyListeners();
+  }
+
+  Future<bool> authenticateWithBiometrics({
+    String reason = 'Unlock FerroGram',
+  }) =>
+      _biometrics.authenticate(reason: reason);
+
+  Future<void> setDesktopNotificationsEnabled(bool enabled) async {
+    _desktopNotify.enabled = enabled;
+    await _prefs.saveDesktopNotificationsEnabled(enabled);
+    notifyListeners();
+  }
+
+  Future<void> updateTransferScheduleConfig(TransferScheduleConfig next) async {
+    _bandwidthLimiter.updateConfig(next);
+    await Future.wait([
+      _prefs.saveMaxUploadBytesPerSec(next.maxUploadBytesPerSec),
+      _prefs.saveMaxDownloadBytesPerSec(next.maxDownloadBytesPerSec),
+      _prefs.saveTransferScheduleEnabled(next.scheduleEnabled),
+      _prefs.saveTransferScheduleStartHour(next.startHour),
+      _prefs.saveTransferScheduleEndHour(next.endHour),
+    ]);
+    notifyListeners();
+  }
+
+  Future<void> enableFolderVault(
+    String folderId,
+    String passphrase, {
+    int autoLockMinutes = 5,
+  }) async {
+    await _vaultService.enableVault(
+      folderId,
+      passphrase,
+      autoLockMinutes: autoLockMinutes,
+    );
+    await _prefs.saveVaultFoldersJson(_vaultService.encodeToJson());
+    _statusMessage = 'Folder locked as Vault.';
+    notifyListeners();
+  }
+
+  Future<bool> unlockFolderVault(String folderId, String passphrase) async {
+    final ok = await _vaultService.unlock(folderId, passphrase);
+    if (ok) notifyListeners();
+    return ok;
+  }
+
+  void lockFolderVault(String folderId) {
+    _vaultService.lock(folderId);
+    notifyListeners();
+  }
+
+  void lockAllVaults() {
+    _vaultService.lockAll();
+    notifyListeners();
+  }
+
+  Future<void> removeFolderVault(String folderId) async {
+    _vaultService.removeVault(folderId);
+    await _prefs.saveVaultFoldersJson(_vaultService.encodeToJson());
+    _statusMessage = 'Vault lock removed from folder.';
+    notifyListeners();
+  }
+
+  Future<void> _awaitTransferSchedule(TransferTask task) async {
+    while (!_bandwidthLimiter.isWithinSchedule() && !task.control.isCancelled) {
+      final delay = _bandwidthLimiter.delayUntilNextWindow();
+      task.detail =
+          'Scheduled · starts at ${_bandwidthLimiter.config.windowLabel}';
+      _notifyTransferProgress();
+      final step = delay.inSeconds > 30 ? const Duration(seconds: 30) : delay;
+      if (step <= Duration.zero) break;
+      await Future<void>.delayed(step);
+      await task.control.checkpoint();
+    }
   }
 
   Future<void> setTrashRetentionDays(int days) async {
@@ -2073,7 +2178,9 @@ class DriveController extends ChangeNotifier {
       return false;
     }
 
-    final shouldEncrypt = _encryptByDefault && hasPassphrase;
+    final inVault =
+        targetParentId != null && _vaultService.isVaultFolder(targetParentId);
+    final shouldEncrypt = (_encryptByDefault || inVault) && hasPassphrase;
     final mimeType = lookupMimeType(filePath) ?? 'application/octet-stream';
 
     final task = existingTask ??
@@ -2095,6 +2202,7 @@ class DriveController extends ChangeNotifier {
     final uploadedMessageIds = <int>[];
 
     try {
+      await _awaitTransferSchedule(task);
       if (task.control.isCancelled) {
         throw const TransferCancelledException();
       }
@@ -2226,10 +2334,16 @@ class DriveController extends ChangeNotifier {
               '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
               '${shouldEncrypt ? ' [AES-256-GCM]' : ''}';
 
+          var lastSentRaw = 0;
           void handleChunkProgress(int sent, int total) {
             if (task.control.isCancelled) return;
             final chunkProgress =
                 total == 0 ? rawLength : (rawLength * sent / total).round();
+            final delta = chunkProgress - lastSentRaw;
+            if (delta > 0) {
+              lastSentRaw = chunkProgress;
+              unawaited(_bandwidthLimiter.throttleUpload(delta));
+            }
             task.updateProgress(uploadedRawTotal + chunkProgress);
             _syncBackgroundService();
             _notifyTransferProgress();
@@ -2974,6 +3088,7 @@ class DriveController extends ChangeNotifier {
     await _acquireTransferSlot();
 
     try {
+      await _awaitTransferSchedule(task);
       if (task.control.isCancelled) {
         throw const TransferCancelledException();
       }
@@ -3112,6 +3227,7 @@ class DriveController extends ChangeNotifier {
     final active = _transfers.where((t) => t.isActive).toList();
     if (active.isEmpty) {
       _background.sync(activeCount: 0, title: null, text: null, force: true);
+      unawaited(_desktopNotify.updateTrayStatus(activeTransfers: 0));
       return;
     }
 
@@ -3156,6 +3272,52 @@ class DriveController extends ChangeNotifier {
       indeterminate: isIndeterminate,
       force: force,
     );
+    unawaited(_desktopNotify.updateTrayStatus(
+      activeTransfers: active.length,
+      summary: '$title — $text',
+    ));
+  }
+
+  void pauseAllTransfers() {
+    var changed = false;
+    for (final task in _transfers) {
+      if (task.status == TransferStatus.running ||
+          task.status == TransferStatus.queued) {
+        task.control.pause();
+        task.resetSpeedWindow();
+        task.status = TransferStatus.paused;
+        task.detail = 'Paused';
+        changed = true;
+      }
+    }
+    if (changed) {
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    }
+  }
+
+  void resumeAllTransfers() {
+    var changed = false;
+    for (final task in _transfers) {
+      if (task.status == TransferStatus.paused) {
+        task.resetSpeedWindow();
+        task.status = TransferStatus.running;
+        task.detail = 'Resuming…';
+        task.control.resume();
+        changed = true;
+      }
+    }
+    if (changed) {
+      _syncBackgroundService(force: true);
+      notifyListeners();
+    }
+  }
+
+  void notifyTransferFinished({
+    required String title,
+    required String body,
+  }) {
+    unawaited(_desktopNotify.notify(title: title, body: body));
   }
 
   void pauseTransfer(String taskId) {
@@ -4307,6 +4469,7 @@ class DriveController extends ChangeNotifier {
     _reloadDebounce?.cancel();
     _transferProgressThrottle?.cancel();
     _cancelAllActiveTransfers();
+    audioPlayback.dispose();
     transfersTick.dispose();
     unawaited(_streamServer.dispose().catchError((Object _) {}));
     unawaited(_background.stop().catchError((Object _) {}));

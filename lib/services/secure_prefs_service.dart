@@ -28,6 +28,14 @@ class PreloadedPrefs {
     this.appLockEnabled = false,
     this.appLockTimeoutSeconds = 60,
     this.hasAppLockPin = false,
+    this.biometricUnlockEnabled = false,
+    this.desktopNotificationsEnabled = true,
+    this.maxUploadBytesPerSec = 0,
+    this.maxDownloadBytesPerSec = 0,
+    this.transferScheduleEnabled = false,
+    this.transferScheduleStartHour = 22,
+    this.transferScheduleEndHour = 7,
+    this.vaultFoldersJson,
   });
 
   final ThemeMode themeMode;
@@ -43,6 +51,14 @@ class PreloadedPrefs {
   final bool appLockEnabled;
   final int appLockTimeoutSeconds;
   final bool hasAppLockPin;
+  final bool biometricUnlockEnabled;
+  final bool desktopNotificationsEnabled;
+  final int maxUploadBytesPerSec;
+  final int maxDownloadBytesPerSec;
+  final bool transferScheduleEnabled;
+  final int transferScheduleStartHour;
+  final int transferScheduleEndHour;
+  final String? vaultFoldersJson;
 }
 
 /// Persists sensitive Telegram credentials, session auth key, and optional
@@ -73,6 +89,14 @@ class SecurePrefsService {
   static const _appLockEnabledKey = 'ferrogram_app_lock_enabled_v1';
   static const _appLockPinHashKey = 'ferrogram_app_lock_pin_hash_v1';
   static const _appLockTimeoutKey = 'ferrogram_app_lock_timeout_seconds_v1';
+  static const _biometricUnlockKey = 'ferrogram_biometric_unlock_v1';
+  static const _desktopNotificationsKey = 'ferrogram_desktop_notifications_v1';
+  static const _maxUploadBpsKey = 'ferrogram_max_upload_bps_v1';
+  static const _maxDownloadBpsKey = 'ferrogram_max_download_bps_v1';
+  static const _scheduleEnabledKey = 'ferrogram_transfer_schedule_enabled_v1';
+  static const _scheduleStartHourKey = 'ferrogram_transfer_schedule_start_v1';
+  static const _scheduleEndHourKey = 'ferrogram_transfer_schedule_end_v1';
+  static const _vaultFoldersKey = 'ferrogram_vault_folders_v1';
 
   final FlutterSecureStorage _storage;
   final Future<File> Function() _fallbackFileProvider;
@@ -217,6 +241,14 @@ class SecurePrefsService {
       loadAppLockEnabled(),
       loadAppLockTimeoutSeconds(),
       loadAppLockPinHash(),
+      loadBiometricUnlockEnabled(),
+      loadDesktopNotificationsEnabled(),
+      loadMaxUploadBytesPerSec(),
+      loadMaxDownloadBytesPerSec(),
+      loadTransferScheduleEnabled(),
+      loadTransferScheduleStartHour(),
+      loadTransferScheduleEndHour(),
+      loadVaultFoldersJson(),
     ]);
     final pinHash = results[12] as String?;
     return PreloadedPrefs(
@@ -233,6 +265,14 @@ class SecurePrefsService {
       appLockEnabled: results[10]! as bool,
       appLockTimeoutSeconds: results[11]! as int,
       hasAppLockPin: pinHash != null && pinHash.isNotEmpty,
+      biometricUnlockEnabled: results[13]! as bool,
+      desktopNotificationsEnabled: results[14]! as bool,
+      maxUploadBytesPerSec: results[15]! as int,
+      maxDownloadBytesPerSec: results[16]! as int,
+      transferScheduleEnabled: results[17]! as bool,
+      transferScheduleStartHour: results[18]! as int,
+      transferScheduleEndHour: results[19]! as int,
+      vaultFoldersJson: results[20] as String?,
     );
   }
 
@@ -403,5 +443,74 @@ class SecurePrefsService {
 
   Future<void> saveAppLockTimeoutSeconds(int seconds) {
     return _safeWrite(_appLockTimeoutKey, seconds.clamp(0, 3600).toString());
+  }
+
+  Future<bool> loadBiometricUnlockEnabled() async {
+    return (await _safeRead(_biometricUnlockKey)) == 'true';
+  }
+
+  Future<void> saveBiometricUnlockEnabled(bool enabled) {
+    return _safeWrite(_biometricUnlockKey, enabled ? 'true' : 'false');
+  }
+
+  Future<bool> loadDesktopNotificationsEnabled() async {
+    final raw = await _safeRead(_desktopNotificationsKey);
+    return raw != 'false';
+  }
+
+  Future<void> saveDesktopNotificationsEnabled(bool enabled) {
+    return _safeWrite(_desktopNotificationsKey, enabled ? 'true' : 'false');
+  }
+
+  Future<int> loadMaxUploadBytesPerSec() async {
+    final parsed = int.tryParse(await _safeRead(_maxUploadBpsKey) ?? '');
+    return (parsed == null || parsed < 0) ? 0 : parsed;
+  }
+
+  Future<void> saveMaxUploadBytesPerSec(int bps) {
+    return _safeWrite(_maxUploadBpsKey, (bps < 0 ? 0 : bps).toString());
+  }
+
+  Future<int> loadMaxDownloadBytesPerSec() async {
+    final parsed = int.tryParse(await _safeRead(_maxDownloadBpsKey) ?? '');
+    return (parsed == null || parsed < 0) ? 0 : parsed;
+  }
+
+  Future<void> saveMaxDownloadBytesPerSec(int bps) {
+    return _safeWrite(_maxDownloadBpsKey, (bps < 0 ? 0 : bps).toString());
+  }
+
+  Future<bool> loadTransferScheduleEnabled() async {
+    return (await _safeRead(_scheduleEnabledKey)) == 'true';
+  }
+
+  Future<void> saveTransferScheduleEnabled(bool enabled) {
+    return _safeWrite(_scheduleEnabledKey, enabled ? 'true' : 'false');
+  }
+
+  Future<int> loadTransferScheduleStartHour() async {
+    final parsed = int.tryParse(await _safeRead(_scheduleStartHourKey) ?? '');
+    return parsed == null ? 22 : parsed.clamp(0, 23);
+  }
+
+  Future<void> saveTransferScheduleStartHour(int hour) {
+    return _safeWrite(_scheduleStartHourKey, hour.clamp(0, 23).toString());
+  }
+
+  Future<int> loadTransferScheduleEndHour() async {
+    final parsed = int.tryParse(await _safeRead(_scheduleEndHourKey) ?? '');
+    return parsed == null ? 7 : parsed.clamp(0, 23);
+  }
+
+  Future<void> saveTransferScheduleEndHour(int hour) {
+    return _safeWrite(_scheduleEndHourKey, hour.clamp(0, 23).toString());
+  }
+
+  Future<String?> loadVaultFoldersJson() {
+    return _safeRead(_vaultFoldersKey);
+  }
+
+  Future<void> saveVaultFoldersJson(String json) {
+    return _safeWrite(_vaultFoldersKey, json);
   }
 }

@@ -9,6 +9,7 @@ import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../services/xlsx_codec.dart';
 import '../state/drive_controller.dart';
+import '../widgets/find_replace_bar.dart';
 import '../widgets/text_input_dialog.dart';
 
 sealed class _UndoEntry {
@@ -114,6 +115,13 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
   }
 
   String get _selectedCellRef => '${XlsxCodec.columnName(_selCol)}${_selRow + 1}';
+
+  final TextEditingController _findCtrl = TextEditingController();
+  final TextEditingController _replaceCtrl = TextEditingController();
+  bool _showFindBar = false;
+  bool _findCaseSensitive = false;
+  List<({int row, int col})> _findMatches = const [];
+  int _findMatchIndex = 0;
 
   @override
   void initState() {
@@ -968,7 +976,88 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
     _gridFocus.dispose();
     _hScroll.dispose();
     _vScroll.dispose();
+    _findCtrl.dispose();
+    _replaceCtrl.dispose();
     super.dispose();
+  }
+
+  void _recomputeFindMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty) {
+      setState(() {
+        _findMatches = const [];
+        _findMatchIndex = 0;
+      });
+      return;
+    }
+    final needle = _findCaseSensitive ? query : query.toLowerCase();
+    final matches = <({int row, int col})>[];
+    for (var r = 0; r < _sheet.rows.length; r++) {
+      final row = _sheet.rows[r];
+      for (var c = 0; c < row.length; c++) {
+        final hay = _findCaseSensitive ? row[c] : row[c].toLowerCase();
+        if (hay.contains(needle)) {
+          matches.add((row: r, col: c));
+        }
+      }
+    }
+    setState(() {
+      _findMatches = matches;
+      _findMatchIndex =
+          matches.isEmpty ? 0 : _findMatchIndex.clamp(0, matches.length - 1);
+    });
+    _jumpToCurrentFindMatch();
+  }
+
+  void _jumpToCurrentFindMatch() {
+    if (_findMatches.isEmpty) return;
+    final match = _findMatches[_findMatchIndex];
+    setState(() {
+      _selRow = match.row;
+      _selCol = match.col;
+    });
+    _syncControllersFromCell();
+  }
+
+  void _findStep(int delta) {
+    if (_findMatches.isEmpty) return;
+    setState(() {
+      _findMatchIndex =
+          (_findMatchIndex + delta + _findMatches.length) % _findMatches.length;
+    });
+    _jumpToCurrentFindMatch();
+  }
+
+  void _replaceCurrentMatch() {
+    if (_findMatches.isEmpty || _findCtrl.text.isEmpty || !_canEdit) return;
+    final match = _findMatches[_findMatchIndex];
+    final re = RegExp(
+      RegExp.escape(_findCtrl.text),
+      caseSensitive: _findCaseSensitive,
+    );
+    final oldVal = _sheet.cellAt(match.row, match.col);
+    final nextVal = oldVal.replaceFirst(re, _replaceCtrl.text);
+    _sheet.setCell(match.row, match.col, nextVal);
+    setState(() => _dirty = true);
+    _cellEditTick.value++;
+    _recomputeFindMatches();
+  }
+
+  void _replaceAllMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty || !_canEdit || _findMatches.isEmpty) return;
+    final re = RegExp(RegExp.escape(query), caseSensitive: _findCaseSensitive);
+    final repl = _replaceCtrl.text;
+    for (final match in _findMatches) {
+      final oldVal = _sheet.cellAt(match.row, match.col);
+      final nextVal = oldVal.replaceAll(re, repl);
+      if (nextVal != oldVal) {
+        _sheet.setCell(match.row, match.col, nextVal);
+      }
+    }
+    setState(() => _dirty = true);
+    _cellEditTick.value++;
+    _recomputeFindMatches();
   }
 
   @override
@@ -995,6 +1084,16 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
             const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undo,
             const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): _undo,
             const SingleActivator(LogicalKeyboardKey.keyY, control: true): _redo,
+          },
+          if (!_loading && _loadError == null) ...{
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+              setState(() => _showFindBar = true);
+              _recomputeFindMatches();
+            },
+            const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+              setState(() => _showFindBar = true);
+              _recomputeFindMatches();
+            },
           },
         },
         child: Scaffold(
@@ -1236,7 +1335,30 @@ class _XlsxEditorScreenState extends State<XlsxEditorScreen> {
               ),
             ),
           ),
-          body: _buildBody(theme),
+          body: Column(
+            children: [
+              if (_showFindBar && !_loading && _loadError == null)
+                FindReplaceBar(
+                  findController: _findCtrl,
+                  replaceController: _canEdit ? _replaceCtrl : null,
+                  showReplace: _canEdit,
+                  matchCount: _findMatches.length,
+                  currentMatchIndex: _findMatchIndex,
+                  caseSensitive: _findCaseSensitive,
+                  onQueryChanged: (_) => _recomputeFindMatches(),
+                  onToggleCaseSensitive: () {
+                    setState(() => _findCaseSensitive = !_findCaseSensitive);
+                    _recomputeFindMatches();
+                  },
+                  onPrevious: () => _findStep(-1),
+                  onNext: () => _findStep(1),
+                  onReplace: _replaceCurrentMatch,
+                  onReplaceAll: _replaceAllMatches,
+                  onClose: () => setState(() => _showFindBar = false),
+                ),
+              Expanded(child: _buildBody(theme)),
+            ],
+          ),
           bottomNavigationBar: (!_loading && _loadError == null)
               ? _buildSheetTabsBar(theme)
               : null,

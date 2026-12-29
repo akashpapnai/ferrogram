@@ -25,7 +25,9 @@ import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/ferrogram_logo.dart';
+import '../widgets/mini_audio_player.dart';
 import '../widgets/text_input_dialog.dart';
+import '../widgets/vault_unlock_dialog.dart';
 import 'docx_editor_screen.dart';
 import 'markdown_editor_screen.dart';
 import 'media_viewer_screen.dart';
@@ -196,24 +198,60 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
     if (Platform.isAndroid) {
       _androidDropChannel.setMethodCallHandler(_handleAndroidDropCall);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_drainPendingAndroidDrops());
+      });
     }
+  }
+
+  Future<void> _drainPendingAndroidDrops() async {
+    if (!mounted) return;
+    try {
+      final raw = await _androidDropChannel
+          .invokeListMethod<dynamic>('drainPendingDrops');
+      if (!mounted || raw == null || raw.isEmpty) return;
+      final paths = raw.whereType<String>().where((s) => s.isNotEmpty).toList();
+      if (paths.isNotEmpty) {
+        await _processAndroidDroppedFiles(paths);
+      }
+    } catch (_) {}
   }
 
   Future<void> _handleAndroidDropCall(MethodCall call) async {
     if (!mounted) return;
     final controller = context.read<DriveController>();
-    final activeRoute = ModalRoute.of(context)?.isCurrent ?? true;
 
     switch (call.method) {
       case 'onDragEntered':
-        if (!controller.viewingTrash && activeRoute && !_isDragging) {
+        if (!controller.viewingTrash && !_isDragging) {
           setState(() => _isDragging = true);
         }
       case 'onDragExited':
         if (_isDragging) setState(() => _isDragging = false);
+      case 'onDropCopying':
+        if (_isDragging) setState(() => _isDragging = false);
+        final args = call.arguments;
+        final count = args is Map ? (args['count'] as int? ?? 1) : 1;
+        if (!controller.viewingTrash) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Preparing $count dropped ${count == 1 ? 'file' : 'files'}…',
+              ),
+              duration: const Duration(seconds: 2),
+            ),
+          );
+        }
+      case 'onDropError':
+        if (_isDragging) setState(() => _isDragging = false);
+        final message = call.arguments is String
+            ? call.arguments as String
+            : 'Could not read dropped file.';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(message)),
+        );
       case 'onFilesDropped':
         if (_isDragging) setState(() => _isDragging = false);
-        if (controller.viewingTrash || !activeRoute) return;
         final rawPaths = call.arguments;
         if (rawPaths is List) {
           final paths = rawPaths
@@ -221,12 +259,48 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               .where((s) => s.isNotEmpty)
               .toList();
           if (paths.isNotEmpty) {
-            await controller.uploadLocalFiles(
-              paths,
-              onConflict: _promptDuplicateConflict,
-            );
+            await _processAndroidDroppedFiles(paths);
           }
         }
+    }
+  }
+
+  Future<void> _processAndroidDroppedFiles(List<String> paths) async {
+    if (!mounted || paths.isEmpty) return;
+    final controller = context.read<DriveController>();
+    if (controller.viewingTrash) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Open a folder (not Trash) to upload dropped files.'),
+        ),
+      );
+      await _cleanupAndroidDropTempFiles(paths);
+      return;
+    }
+
+    final activeRoute = ModalRoute.of(context)?.isCurrent ?? true;
+    try {
+      await controller.uploadLocalFiles(
+        paths,
+        useCurrentFolder: true,
+        onConflict: activeRoute ? _promptDuplicateConflict : null,
+      );
+    } finally {
+      await _cleanupAndroidDropTempFiles(paths);
+    }
+  }
+
+  Future<void> _cleanupAndroidDropTempFiles(List<String> paths) async {
+    for (final filePath in paths) {
+      try {
+        if (!filePath.contains('${Platform.pathSeparator}ferrogram_drops${Platform.pathSeparator}')) {
+          continue;
+        }
+        final file = File(filePath);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {}
     }
   }
 
@@ -417,6 +491,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isAndroid) {
+      unawaited(
+        _androidDropChannel.invokeMethod<void>('detach').catchError((Object _) {}),
+      );
       _androidDropChannel.setMethodCallHandler(null);
     }
     _shareSub?.cancel();
@@ -1789,9 +1866,14 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           ],
         ),
       ),
-      bottomNavigationBar: (isWide || selectionActive)
-          ? null
-          : _buildMobileBottomNav(controller, theme),
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          MiniAudioPlayer(service: controller.audioPlayback),
+          if (!isWide && !selectionActive)
+            _buildMobileBottomNav(controller, theme),
+        ],
+      ),
       floatingActionButton: (isWide || controller.viewingTrash || selectionActive)
           ? null
           : FloatingActionButton.extended(
@@ -4154,6 +4236,80 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
+  Future<void> _openFolderWithVaultCheck(
+    DriveController controller,
+    DriveItem folder,
+  ) async {
+    if (controller.isVaultFolder(folder.id) &&
+        !controller.isVaultUnlocked(folder.id)) {
+      final canBio = controller.biometricUnlockEnabled &&
+          await controller.isBiometricAvailable();
+      if (!mounted) return;
+      final res = await showDialog<String>(
+        context: context,
+        builder: (_) => VaultPassphraseDialog(
+          folderName: folder.name,
+          isSetup: false,
+          onVerify: (pass) => controller.unlockFolderVault(folder.id, pass),
+          onBiometricUnlock: canBio
+              ? () => controller.authenticateWithBiometrics(
+                    reason: 'Unlock vault "${folder.name}"',
+                  )
+              : null,
+        ),
+      );
+      if (res == null || !mounted) return;
+    }
+    await controller.openFolder(folder);
+  }
+
+  Future<void> _showVaultSettingsDialog(
+    DriveController controller,
+    DriveItem folder,
+  ) async {
+    if (controller.isVaultFolder(folder.id)) {
+      final action = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Vault: ${folder.name}'),
+          content: const Text(
+            'This folder is locked as a Vault. Files uploaded inside it are encrypted when your encryption passphrase is set.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('lock'),
+              child: const Text('Lock now'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('remove'),
+              child: const Text('Remove lock'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      );
+      if (action == 'lock') {
+        controller.lockFolderVault(folder.id);
+      } else if (action == 'remove') {
+        await controller.removeFolderVault(folder.id);
+      }
+      return;
+    }
+
+    final pass = await showDialog<String>(
+      context: context,
+      builder: (_) => VaultPassphraseDialog(
+        folderName: folder.name,
+        isSetup: true,
+      ),
+    );
+    if (pass == null || !mounted) return;
+    await controller.enableFolderVault(folder.id, pass);
+  }
+
   void _handleItemAction(
     DriveController controller,
     DriveItem item,
@@ -4163,7 +4319,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       case DriveItemAction.open:
         if (item.isFolder) {
           _clearSelection();
-          controller.openFolder(item);
+          unawaited(_openFolderWithVaultCheck(controller, item));
         } else if (DocxCodec.isDocxMimeOrName(
           mimeType: item.mimeType,
           fileName: item.name,
@@ -4193,6 +4349,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _showEditTagsDialog(controller, item);
       case DriveItemAction.setFolderColor:
         _showFolderColorDialog(controller, item);
+      case DriveItemAction.toggleVault:
+        unawaited(_showVaultSettingsDialog(controller, item));
       case DriveItemAction.select:
         _toggleSelection(item, visibleItems: controller.items);
       case DriveItemAction.download:
@@ -4317,7 +4475,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           }
         } else if (item.isFolder) {
           _clearSelection();
-          controller.openFolder(item);
+          unawaited(_openFolderWithVaultCheck(controller, item));
         } else if (DocxCodec.isDocxMimeOrName(
           mimeType: item.mimeType,
           fileName: item.name,

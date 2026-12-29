@@ -9,6 +9,7 @@ import '../models/drive_item.dart';
 import '../services/desktop_video_controller.dart';
 import '../services/format_utils.dart';
 import '../services/playback_position_service.dart';
+import '../services/subtitle_parser.dart';
 
 enum VideoFitMode {
   fit('Fit'),
@@ -183,6 +184,10 @@ class VideoPlayerView extends StatefulWidget {
     this.onControlsVisibilityChanged,
     this.onOpenExternal,
     this.positionService,
+    this.subtitles = const [],
+    this.onLoadSubtitle,
+    this.onNextVideo,
+    this.onTogglePip,
   });
 
   final DriveItem item;
@@ -193,6 +198,10 @@ class VideoPlayerView extends StatefulWidget {
   final ValueChanged<bool>? onControlsVisibilityChanged;
   final VoidCallback? onOpenExternal;
   final PlaybackPositionService? positionService;
+  final List<SubtitleCue> subtitles;
+  final VoidCallback? onLoadSubtitle;
+  final VoidCallback? onNextVideo;
+  final VoidCallback? onTogglePip;
 
   static const List<double> speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -217,6 +226,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   double _scrubFraction = 0.0;
   bool _loop = false;
   bool _showInfo = false;
+  bool _captionsEnabled = true;
   VideoFitMode _fitMode = VideoFitMode.fit;
   double _lastNonZeroVolume = 1.0;
 
@@ -462,6 +472,15 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       _cycleFitMode();
       return KeyEventResult.handled;
     }
+    if (k == LogicalKeyboardKey.keyC && widget.subtitles.isNotEmpty) {
+      setState(() => _captionsEnabled = !_captionsEnabled);
+      _showToast(_captionsEnabled ? 'Captions: On' : 'Captions: Off');
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.keyN && widget.onNextVideo != null) {
+      widget.onNextVideo!();
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
@@ -598,6 +617,65 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
               const IgnorePointer(
                 child: Center(
                   child: CircularProgressIndicator(strokeWidth: 3),
+                ),
+              ),
+
+            // Timed subtitle/caption overlay (.srt / .vtt).
+            if (_captionsEnabled && widget.subtitles.isNotEmpty)
+              Builder(
+                builder: (context) {
+                  final activeCue =
+                      SubtitleParser.cueAt(widget.subtitles, _b.position);
+                  if (activeCue == null || activeCue.isEmpty) {
+                    return const SizedBox.shrink();
+                  }
+                  return Positioned(
+                    left: 24,
+                    right: 24,
+                    bottom: _controlsVisible ? 112 : 34,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            activeCue,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              height: 1.35,
+                              fontWeight: FontWeight.w600,
+                              shadows: [
+                                Shadow(
+                                  color: Colors.black,
+                                  blurRadius: 4,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+
+            // Auto-play next video button when playback finishes.
+            if (_b.isCompleted && widget.onNextVideo != null && !_loop)
+              Positioned(
+                right: 24,
+                bottom: _controlsVisible ? 118 : 36,
+                child: FilledButton.icon(
+                  onPressed: widget.onNextVideo,
+                  icon: const Icon(Icons.skip_next_rounded),
+                  label: const Text('Play next video'),
                 ),
               ),
 
@@ -1067,6 +1145,61 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                       size: 20,
                                     ),
                                     onPressed: _cycleFitMode,
+                                  ),
+                                if (widget.subtitles.isNotEmpty ||
+                                    widget.onLoadSubtitle != null)
+                                  IconButton(
+                                    tooltip: widget.subtitles.isEmpty
+                                        ? 'Load subtitles (.srt/.vtt)'
+                                        : (_captionsEnabled
+                                            ? 'Hide captions (C)'
+                                            : 'Show captions (C)'),
+                                    visualDensity: VisualDensity.compact,
+                                    color: (widget.subtitles.isNotEmpty &&
+                                            _captionsEnabled)
+                                        ? accent
+                                        : Colors.white70,
+                                    icon: Icon(
+                                      widget.subtitles.isNotEmpty &&
+                                              _captionsEnabled
+                                          ? Icons.closed_caption_rounded
+                                          : Icons.closed_caption_off_rounded,
+                                      size: 20,
+                                    ),
+                                    onPressed: () {
+                                      if (widget.subtitles.isNotEmpty) {
+                                        setState(() => _captionsEnabled =
+                                            !_captionsEnabled);
+                                        _showToast(_captionsEnabled
+                                            ? 'Captions: On'
+                                            : 'Captions: Off');
+                                      } else {
+                                        widget.onLoadSubtitle?.call();
+                                      }
+                                      _scheduleHide();
+                                    },
+                                  ),
+                                if (widget.onNextVideo != null)
+                                  IconButton(
+                                    tooltip: 'Next video (N)',
+                                    visualDensity: VisualDensity.compact,
+                                    color: Colors.white70,
+                                    icon: const Icon(
+                                      Icons.skip_next_rounded,
+                                      size: 20,
+                                    ),
+                                    onPressed: widget.onNextVideo,
+                                  ),
+                                if (widget.onTogglePip != null)
+                                  IconButton(
+                                    tooltip: 'Picture-in-Picture',
+                                    visualDensity: VisualDensity.compact,
+                                    color: Colors.white70,
+                                    icon: const Icon(
+                                      Icons.picture_in_picture_alt_rounded,
+                                      size: 19,
+                                    ),
+                                    onPressed: widget.onTogglePip,
                                   ),
                                 // Info overlay.
                                 IconButton(

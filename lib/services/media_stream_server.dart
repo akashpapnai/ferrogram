@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:mime/mime.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -412,7 +413,8 @@ class MediaStreamServer {
       if (!clientClosed) {
         await request.response.close();
       }
-    } catch (_) {
+    } catch (e, st) {
+      debugPrint('[MediaStreamServer] Stream error for ${request.uri}: $e\n$st');
       try {
         if (!headersSent) {
           request.response.statusCode = HttpStatus.internalServerError;

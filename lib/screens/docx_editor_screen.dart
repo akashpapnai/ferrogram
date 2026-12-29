@@ -14,6 +14,7 @@ import '../services/docx_codec.dart';
 import '../services/format_utils.dart';
 import '../services/office_file_utils.dart';
 import '../state/drive_controller.dart';
+import '../widgets/find_replace_bar.dart';
 import '../widgets/styled_paragraph_controller.dart';
 import '../widgets/text_input_dialog.dart';
 
@@ -116,6 +117,12 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
   int _receivedBytes = 0;
   int _totalBytes = 0;
   Timer? _undoDebounce;
+  final TextEditingController _findCtrl = TextEditingController();
+  final TextEditingController _replaceCtrl = TextEditingController();
+  bool _showFindBar = false;
+  bool _findCaseSensitive = false;
+  List<({int blockIndex, int start})> _findMatches = const [];
+  int _findMatchIndex = 0;
 
   Color get _paperBg =>
       _darkPaper ? const Color(0xFF151B24) : const Color(0xFFFFFFFF);
@@ -1012,8 +1019,93 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
     _titleCtrl.dispose();
     _scrollCtrl.dispose();
     _shortcutFocusNode.dispose();
+    _findCtrl.dispose();
+    _replaceCtrl.dispose();
     _clearBlocks();
     super.dispose();
+  }
+
+  void _recomputeFindMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty) {
+      setState(() {
+        _findMatches = const [];
+        _findMatchIndex = 0;
+      });
+      return;
+    }
+    final needle = _findCaseSensitive ? query : query.toLowerCase();
+    final matches = <({int blockIndex, int start})>[];
+    for (var bi = 0; bi < _blocks.length; bi++) {
+      final text = _blocks[bi].controller.text;
+      final hay = _findCaseSensitive ? text : text.toLowerCase();
+      var from = 0;
+      while (true) {
+        final idx = hay.indexOf(needle, from);
+        if (idx == -1) break;
+        matches.add((blockIndex: bi, start: idx));
+        from = idx + needle.length;
+      }
+    }
+    setState(() {
+      _findMatches = matches;
+      _findMatchIndex =
+          matches.isEmpty ? 0 : _findMatchIndex.clamp(0, matches.length - 1);
+    });
+    _selectCurrentFindMatch();
+  }
+
+  void _selectCurrentFindMatch() {
+    if (_findMatches.isEmpty || _findCtrl.text.isEmpty) return;
+    final match = _findMatches[_findMatchIndex];
+    if (match.blockIndex < 0 || match.blockIndex >= _blocks.length) return;
+    final block = _blocks[match.blockIndex];
+    final end =
+        (match.start + _findCtrl.text.length).clamp(0, block.controller.text.length);
+    _activeBlockIndex = match.blockIndex;
+    block.focusNode.requestFocus();
+    block.controller.selection =
+        TextSelection(baseOffset: match.start, extentOffset: end);
+  }
+
+  void _findStep(int delta) {
+    if (_findMatches.isEmpty) return;
+    setState(() {
+      _findMatchIndex =
+          (_findMatchIndex + delta + _findMatches.length) % _findMatches.length;
+    });
+    _selectCurrentFindMatch();
+  }
+
+  void _replaceCurrentMatch() {
+    if (_findMatches.isEmpty || _findCtrl.text.isEmpty || _readOnlyMode) return;
+    final match = _findMatches[_findMatchIndex];
+    final block = _blocks[match.blockIndex];
+    final end = match.start + _findCtrl.text.length;
+    final repl = _replaceCtrl.text;
+    final text = block.controller.text;
+    block.controller.value = TextEditingValue(
+      text: text.replaceRange(match.start, end, repl),
+      selection: TextSelection.collapsed(offset: match.start + repl.length),
+    );
+    setState(() => _dirty = true);
+    _recomputeFindMatches();
+  }
+
+  void _replaceAllMatches() {
+    final query = _findCtrl.text;
+    if (query.isEmpty || _readOnlyMode || _findMatches.isEmpty) return;
+    final repl = _replaceCtrl.text;
+    final re = RegExp(RegExp.escape(query), caseSensitive: _findCaseSensitive);
+    for (final block in _blocks) {
+      final text = block.controller.text;
+      final next = text.replaceAll(re, repl);
+      if (next != text) {
+        block.controller.text = next;
+      }
+    }
+    setState(() => _dirty = true);
+    _recomputeFindMatches();
   }
 
   @override
@@ -1042,6 +1134,16 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
           if (!widget.readOnly && !_loading && _loadError == null)
             const SingleActivator(LogicalKeyboardKey.keyS, meta: true): () {
               _saveDocument();
+            },
+          if (!_loading && _loadError == null)
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): () {
+              setState(() => _showFindBar = true);
+              _recomputeFindMatches();
+            },
+          if (!_loading && _loadError == null)
+            const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () {
+              setState(() => _showFindBar = true);
+              _recomputeFindMatches();
             },
         },
         child: Scaffold(
@@ -1289,7 +1391,30 @@ class _DocxEditorScreenState extends State<DocxEditorScreen> {
             ),
           ),
         ),
-        body: _buildBody(theme, isWide: isWide),
+        body: Column(
+          children: [
+            if (_showFindBar && !_loading && _loadError == null)
+              FindReplaceBar(
+                findController: _findCtrl,
+                replaceController: _readOnlyMode ? null : _replaceCtrl,
+                showReplace: !_readOnlyMode,
+                matchCount: _findMatches.length,
+                currentMatchIndex: _findMatchIndex,
+                caseSensitive: _findCaseSensitive,
+                onQueryChanged: (_) => _recomputeFindMatches(),
+                onToggleCaseSensitive: () {
+                  setState(() => _findCaseSensitive = !_findCaseSensitive);
+                  _recomputeFindMatches();
+                },
+                onPrevious: () => _findStep(-1),
+                onNext: () => _findStep(1),
+                onReplace: _replaceCurrentMatch,
+                onReplaceAll: _replaceAllMatches,
+                onClose: () => setState(() => _showFindBar = false),
+              ),
+            Expanded(child: _buildBody(theme, isWide: isWide)),
+          ],
+        ),
         bottomNavigationBar: (!_loading && _loadError == null)
             ? _buildStatusBar(theme, words: words, chars: chars)
             : null,

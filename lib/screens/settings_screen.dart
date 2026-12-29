@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../models/telegram_session.dart';
 import '../services/format_utils.dart';
+import '../services/desktop_notify_service.dart';
 import '../state/drive_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_lock_screen.dart';
@@ -71,6 +72,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 final appLockCard = _buildAppLockSection(controller, theme);
                 final syncCard = _buildSyncSection(controller, theme);
                 final cacheCard = _buildCacheSection(controller, theme);
+                final transfersCard =
+                    _buildTransfersAndNotifySection(controller, theme);
                 final appearanceCard =
                     _buildAppearanceSection(controller, theme);
                 final logoutButton = _buildLogoutButton(controller);
@@ -117,6 +120,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           const SizedBox(height: 24),
                                           appLockCard,
                                           const SizedBox(height: 24),
+                                          transfersCard,
+                                          const SizedBox(height: 24),
                                           logoutButton,
                                         ],
                                       ),
@@ -133,6 +138,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 encryptionCard,
                                 const SizedBox(height: 22),
                                 appLockCard,
+                                const SizedBox(height: 22),
+                                transfersCard,
                                 const SizedBox(height: 22),
                                 syncCard,
                                 const SizedBox(height: 22),
@@ -538,6 +545,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               if (enabled) ...[
                 const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.fingerprint_rounded),
+                  value: controller.biometricUnlockEnabled,
+                  title: const Text('Unlock with biometrics'),
+                  subtitle: const Text(
+                    'Use fingerprint or face unlock on supported devices (PIN stays as fallback).',
+                  ),
+                  onChanged: (next) async {
+                    if (next) {
+                      final avail = await controller.isBiometricAvailable();
+                      if (!avail && mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Biometrics unavailable on this device/build.',
+                            ),
+                          ),
+                        );
+                        return;
+                      }
+                    }
+                    await controller.setBiometricUnlockEnabled(next);
+                  },
+                ),
+                const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.password_rounded),
                   title: const Text('Change PIN'),
@@ -586,6 +618,143 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                     onChanged: controller.setAppLockTimeoutSeconds,
                   ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildTransfersAndNotifySection(
+    DriveController controller,
+    ThemeData theme,
+  ) {
+    final cfg = controller.transferScheduleConfig;
+    const speedOptions = <FerroDropdownOption<int>>[
+      FerroDropdownOption(value: 0, label: 'Unlimited'),
+      FerroDropdownOption(value: 512 * 1024, label: '512 KB/s'),
+      FerroDropdownOption(value: 1024 * 1024, label: '1 MB/s'),
+      FerroDropdownOption(value: 5 * 1024 * 1024, label: '5 MB/s'),
+      FerroDropdownOption(value: 10 * 1024 * 1024, label: '10 MB/s'),
+      FerroDropdownOption(value: 25 * 1024 * 1024, label: '25 MB/s'),
+    ];
+    final validUpload =
+        speedOptions.any((o) => o.value == cfg.maxUploadBytesPerSec)
+            ? cfg.maxUploadBytesPerSec
+            : 0;
+    final validDownload =
+        speedOptions.any((o) => o.value == cfg.maxDownloadBytesPerSec)
+            ? cfg.maxDownloadBytesPerSec
+            : 0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionLabel(theme, 'BANDWIDTH, SCHEDULE & NOTIFICATIONS'),
+        Card(
+          child: Column(
+            children: [
+              ListTile(
+                leading: const Icon(Icons.upload_rounded),
+                title: const Text('Upload speed limit'),
+                trailing: FerroDropdown<int>(
+                  value: validUpload,
+                  minMenuWidth: 140,
+                  options: speedOptions,
+                  onChanged: (bps) => controller.updateTransferScheduleConfig(
+                    cfg.copyWith(maxUploadBytesPerSec: bps),
+                  ),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.download_rounded),
+                title: const Text('Download speed limit'),
+                trailing: FerroDropdown<int>(
+                  value: validDownload,
+                  minMenuWidth: 140,
+                  options: speedOptions,
+                  onChanged: (bps) => controller.updateTransferScheduleConfig(
+                    cfg.copyWith(maxDownloadBytesPerSec: bps),
+                  ),
+                ),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                secondary: const Icon(Icons.schedule_rounded),
+                value: cfg.scheduleEnabled,
+                title: const Text('Schedule transfers'),
+                subtitle: Text(
+                  cfg.scheduleEnabled
+                      ? 'Active window: ${cfg.windowLabel} (local time)'
+                      : 'Run queued transfers only during off-peak hours.',
+                ),
+                onChanged: (enabled) => controller.updateTransferScheduleConfig(
+                  cfg.copyWith(scheduleEnabled: enabled),
+                ),
+              ),
+              if (cfg.scheduleEnabled) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Start hour',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                      FerroDropdown<int>(
+                        value: cfg.startHour,
+                        minMenuWidth: 110,
+                        options: [
+                          for (var h = 0; h < 24; h++)
+                            FerroDropdownOption(
+                              value: h,
+                              label: '${h.toString().padLeft(2, '0')}:00',
+                            ),
+                        ],
+                        onChanged: (h) => controller.updateTransferScheduleConfig(
+                          cfg.copyWith(startHour: h),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'End hour',
+                          style: theme.textTheme.bodySmall,
+                        ),
+                      ),
+                      FerroDropdown<int>(
+                        value: cfg.endHour,
+                        minMenuWidth: 110,
+                        options: [
+                          for (var h = 0; h < 24; h++)
+                            FerroDropdownOption(
+                              value: h,
+                              label: '${h.toString().padLeft(2, '0')}:00',
+                            ),
+                        ],
+                        onChanged: (h) => controller.updateTransferScheduleConfig(
+                          cfg.copyWith(endHour: h),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (DesktopNotifyService.isDesktop) ...[
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.notifications_outlined),
+                  value: controller.desktopNotificationsEnabled,
+                  title: const Text('Desktop notifications'),
+                  subtitle: const Text(
+                    'Show OS notifications when transfers finish or fail.',
+                  ),
+                  onChanged: controller.setDesktopNotificationsEnabled,
                 ),
               ],
             ],

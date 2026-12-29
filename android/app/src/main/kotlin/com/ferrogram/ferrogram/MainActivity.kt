@@ -2,13 +2,22 @@ package com.ferrogram.ferrogram
 
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
 import android.provider.OpenableColumns
+import android.util.Log
 import android.view.DragEvent
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -17,10 +26,14 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
+import java.util.LinkedHashSet
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     companion object {
+        private const val TAG = "FerroGramDrop"
         private const val DROP_CHANNEL = "com.ferrogram.ferrogram/android_drop"
+        private const val BIOMETRIC_CHANNEL = "com.ferrogram.ferrogram/biometrics"
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
         private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
@@ -28,9 +41,170 @@ class MainActivity : FlutterActivity() {
     }
 
     private var dropChannel: MethodChannel? = null
+    private var dropHandlerReady = false
+    private val pendingDroppedPaths = mutableListOf<String>()
+    private val activeDragViews = mutableSetOf<Int>()
+    private val activeEnteredViews = mutableSetOf<Int>()
+    private var handledDropForCurrentDrag = false
+
+    private val dropListener = View.OnDragListener { view, event ->
+        val viewId = System.identityHashCode(view)
+        when (event.action) {
+            DragEvent.ACTION_DRAG_STARTED -> {
+                val desc = event.clipDescription
+                val accept = event.localState == null ||
+                    desc == null ||
+                    desc.mimeTypeCount > 0 ||
+                    desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_URILIST)
+                if (accept) {
+                    if (activeDragViews.isEmpty()) {
+                        handledDropForCurrentDrag = false
+                    }
+                    activeDragViews.add(viewId)
+                }
+                accept
+            }
+
+            DragEvent.ACTION_DRAG_ENTERED -> {
+                val wasEmpty = activeEnteredViews.isEmpty()
+                activeEnteredViews.add(viewId)
+                if (wasEmpty) {
+                    runOnUiThread { dropChannel?.invokeMethod("onDragEntered", null) }
+                }
+                true
+            }
+
+            DragEvent.ACTION_DRAG_LOCATION -> true
+
+            DragEvent.ACTION_DRAG_EXITED -> {
+                activeEnteredViews.remove(viewId)
+                if (activeEnteredViews.isEmpty()) {
+                    runOnUiThread { dropChannel?.invokeMethod("onDragExited", null) }
+                }
+                true
+            }
+
+            DragEvent.ACTION_DRAG_ENDED -> {
+                activeDragViews.remove(viewId)
+                val hadEntered = activeEnteredViews.isNotEmpty()
+                activeEnteredViews.remove(viewId)
+                if (hadEntered && activeEnteredViews.isEmpty()) {
+                    runOnUiThread { dropChannel?.invokeMethod("onDragExited", null) }
+                }
+                if (activeDragViews.isEmpty()) {
+                    handledDropForCurrentDrag = false
+                }
+                true
+            }
+
+            DragEvent.ACTION_DROP -> {
+                val hadEntered = activeEnteredViews.isNotEmpty()
+                activeEnteredViews.clear()
+                if (hadEntered) {
+                    runOnUiThread { dropChannel?.invokeMethod("onDragExited", null) }
+                }
+                if (handledDropForCurrentDrag) {
+                    return@OnDragListener true
+                }
+                handledDropForCurrentDrag = true
+
+                val clipData = event.clipData
+                if (clipData == null || clipData.itemCount == 0) {
+                    Log.w(TAG, "ACTION_DROP received with empty clipData")
+                    notifyDropError("No file data was included in the drop.")
+                    return@OnDragListener false
+                }
+
+                val uris = extractDroppedUris(clipData)
+                if (uris.isEmpty()) {
+                    Log.w(
+                        TAG,
+                        "ACTION_DROP received ${clipData.itemCount} item(s) but no readable URIs"
+                    )
+                    notifyDropError("Could not read a file link from the dropped item.")
+                    return@OnDragListener false
+                }
+
+                // Must be called synchronously on the UI thread during ACTION_DROP.
+                val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    try {
+                        requestDragAndDropPermissions(event)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "requestDragAndDropPermissions failed", e)
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                runOnUiThread {
+                    dropChannel?.invokeMethod(
+                        "onDropCopying",
+                        mapOf("count" to uris.size)
+                    )
+                }
+
+                Thread {
+                    val copiedPaths = mutableListOf<String>()
+                    var failedCount = 0
+                    try {
+                        val dropDir = File(cacheDir, "ferrogram_drops")
+                        if (!dropDir.exists() && !dropDir.mkdirs()) {
+                            Log.w(TAG, "Failed to create drop cache dir: ${dropDir.absolutePath}")
+                            notifyDropError("Could not prepare temporary storage for dropped files.")
+                            return@Thread
+                        }
+
+                        for (uri in uris) {
+                            val copied = copyUriToCache(uri, dropDir)
+                            if (copied != null) {
+                                copiedPaths.add(copied)
+                            } else {
+                                failedCount++
+                            }
+                        }
+                    } finally {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            try {
+                                permissions?.release()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+
+                    if (copiedPaths.isNotEmpty()) {
+                        deliverDroppedPaths(copiedPaths)
+                    }
+                    if (failedCount > 0) {
+                        val msg = if (copiedPaths.isEmpty()) {
+                            "Could not read the dropped ${if (failedCount == 1) "file" else "files"}. Try sharing instead."
+                        } else {
+                            "Skipped $failedCount dropped ${if (failedCount == 1) "file" else "files"} that could not be read."
+                        }
+                        notifyDropError(msg)
+                    }
+                }.start()
+                true
+            }
+
+            else -> true
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, BIOMETRIC_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isAvailable" -> result.success(isBiometricAvailable())
+                    "authenticate" -> {
+                        val reason = call.argument<String>("reason") ?: "Unlock FerroGram"
+                        authenticateBiometric(reason, result)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_RETAIN_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -85,73 +259,175 @@ class MainActivity : FlutterActivity() {
             }
 
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DROP_CHANNEL)
-        dropChannel = channel
-
-        window.decorView.setOnDragListener { _, event ->
-            when (event.action) {
-                DragEvent.ACTION_DRAG_STARTED -> {
-                    val desc = event.clipDescription
-                    // Accept any drag that could carry files/images/videos/URIs.
-                    desc == null ||
-                        desc.mimeTypeCount > 0 ||
-                        desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_URILIST)
-                }
-
-                DragEvent.ACTION_DRAG_ENTERED -> {
-                    runOnUiThread { dropChannel?.invokeMethod("onDragEntered", null) }
-                    true
-                }
-
-                DragEvent.ACTION_DRAG_EXITED,
-                DragEvent.ACTION_DRAG_ENDED -> {
-                    runOnUiThread { dropChannel?.invokeMethod("onDragExited", null) }
-                    true
-                }
-
-                DragEvent.ACTION_DROP -> {
-                    runOnUiThread { dropChannel?.invokeMethod("onDragExited", null) }
-                    val clipData = event.clipData ?: return@setOnDragListener false
-                    val uris = mutableListOf<Uri>()
-                    for (i in 0 until clipData.itemCount) {
-                        clipData.getItemAt(i).uri?.let { uris.add(it) }
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "drainPendingDrops" -> {
+                    dropHandlerReady = true
+                    val drained = synchronized(pendingDroppedPaths) {
+                        val copy = ArrayList(pendingDroppedPaths)
+                        pendingDroppedPaths.clear()
+                        copy
                     }
-                    if (uris.isEmpty()) return@setOnDragListener false
-
-                    val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        requestDragAndDropPermissions(event)
-                    } else {
-                        null
-                    }
-
-                    Thread {
-                        val copiedPaths = mutableListOf<String>()
-                        try {
-                            val dropDir = File(cacheDir, "ferrogram_drops")
-                            if (!dropDir.exists()) dropDir.mkdirs()
-
-                            for (uri in uris) {
-                                copyUriToCache(uri, dropDir)?.let { copiedPaths.add(it) }
-                            }
-                        } finally {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                                try {
-                                    permissions?.release()
-                                } catch (_: Exception) {
-                                }
-                            }
-                        }
-
-                        if (copiedPaths.isNotEmpty()) {
-                            runOnUiThread {
-                                dropChannel?.invokeMethod("onFilesDropped", copiedPaths)
-                            }
-                        }
-                    }.start()
-                    true
+                    result.success(drained)
                 }
-
-                else -> true
+                "detach" -> {
+                    dropHandlerReady = false
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
+        }
+        dropChannel = channel
+        attachDropListener()
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        // Re-apply after plugin onAttachedToActivity hooks (e.g. desktop_drop)
+        // so our Android drop handler owns drag events cleanly.
+        window.decorView.post { attachDropListener() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        window.decorView.post { attachDropListener() }
+    }
+
+    private fun attachDropListener() {
+        val decor = window?.decorView ?: return
+        decor.setOnDragListener(dropListener)
+        val content = decor.findViewById<View>(android.R.id.content)
+        if (content != null) {
+            content.setOnDragListener(dropListener)
+            attachDropListenerToFlutterViews(content)
+        }
+    }
+
+    private fun attachDropListenerToFlutterViews(root: View) {
+        val className = root.javaClass.name
+        if (className.contains("FlutterView") ||
+            className.contains("FlutterSurfaceView") ||
+            className.contains("FlutterTextureView")
+        ) {
+            root.setOnDragListener(dropListener)
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                attachDropListenerToFlutterViews(root.getChildAt(i))
+            }
+        }
+    }
+
+    private fun deliverDroppedPaths(paths: List<String>) {
+        runOnUiThread {
+            if (dropHandlerReady && dropChannel != null) {
+                dropChannel?.invokeMethod("onFilesDropped", paths)
+            } else {
+                synchronized(pendingDroppedPaths) {
+                    pendingDroppedPaths.addAll(paths)
+                }
+            }
+        }
+    }
+
+    private fun notifyDropError(message: String) {
+        runOnUiThread {
+            if (dropHandlerReady && dropChannel != null) {
+                dropChannel?.invokeMethod("onDropError", message)
+            }
+        }
+    }
+
+    private fun extractDroppedUris(clipData: ClipData): List<Uri> {
+        val unique = LinkedHashSet<Uri>()
+        for (i in 0 until clipData.itemCount) {
+            val item = clipData.getItemAt(i)
+            item.uri?.let { unique.add(it) }
+
+            val intent = item.intent
+            if (intent != null) {
+                intent.data?.let { unique.add(it) }
+                val nestedClip = intent.clipData
+                if (nestedClip != null) {
+                    for (j in 0 until nestedClip.itemCount) {
+                        nestedClip.getItemAt(j).uri?.let { unique.add(it) }
+                    }
+                }
+            }
+
+            if (item.uri == null && item.intent?.data == null) {
+                val rawText = item.text?.toString()?.trim()
+                if (!rawText.isNullOrEmpty() &&
+                    (rawText.startsWith("content://") || rawText.startsWith("file://"))
+                ) {
+                    try {
+                        unique.add(Uri.parse(rawText))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        return unique.toList()
+    }
+
+    private fun isBiometricAvailable(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return false
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bm = getSystemService(BiometricManager::class.java) ?: return false
+                bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) ==
+                    BiometricManager.BIOMETRIC_SUCCESS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val bm = getSystemService(BiometricManager::class.java) ?: return false
+                @Suppress("DEPRECATION")
+                bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+            } else {
+                packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun authenticateBiometric(reason: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !isBiometricAvailable()) {
+            result.success(false)
+            return
+        }
+        val replied = AtomicBoolean(false)
+        fun reply(ok: Boolean) {
+            if (replied.compareAndSet(false, true)) {
+                runOnUiThread { result.success(ok) }
+            }
+        }
+        try {
+            val prompt = BiometricPrompt.Builder(this)
+                .setTitle("Unlock FerroGram")
+                .setSubtitle(reason)
+                .setNegativeButton("Use PIN", mainExecutor) { _, _ -> reply(false) }
+                .build()
+            prompt.authenticate(
+                CancellationSignal(),
+                mainExecutor,
+                object : BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(
+                        authResult: BiometricPrompt.AuthenticationResult?
+                    ) {
+                        reply(true)
+                    }
+
+                    override fun onAuthenticationFailed() {
+                        // Allow retry until user cancels or succeeds.
+                    }
+
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                        reply(false)
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "BiometricPrompt failed", e)
+            reply(false)
         }
     }
 
@@ -192,23 +468,81 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun copyUriToCache(uri: Uri, dropDir: File): String? {
+        var target: File? = null
         return try {
             val rawName = resolveDisplayName(uri)
-            val safeName = rawName.replace(Regex("""[\\/:*?"<>|]"""), "_")
-            val target = uniqueTargetFile(dropDir, safeName)
+            val safeName = rawName.replace(Regex("""[\\/:*?"<>|]"""), "_").trim()
+                .ifEmpty { "dropped_${System.currentTimeMillis()}" }
+            val outFile = uniqueTargetFile(dropDir, safeName)
+            target = outFile
 
-            val input = if (uri.scheme == "file" && uri.path != null) {
-                File(uri.path!!).inputStream()
-            } else {
-                contentResolver.openInputStream(uri) ?: return null
+            if (uri.scheme == "file" && uri.path != null) {
+                File(uri.path!!).inputStream().use { src ->
+                    FileOutputStream(outFile).use { dst ->
+                        src.copyTo(dst)
+                    }
+                }
+                return outFile.absolutePath
             }
 
-            input.use { src ->
-                FileOutputStream(target).use { dst ->
-                    src.copyTo(dst)
+            val directStream = try {
+                contentResolver.openInputStream(uri)
+            } catch (e: Exception) {
+                Log.w(TAG, "openInputStream failed for $uri, trying typed asset fd", e)
+                null
+            }
+
+            if (directStream != null) {
+                directStream.use { src ->
+                    FileOutputStream(outFile).use { dst ->
+                        src.copyTo(dst)
+                    }
+                }
+                return outFile.absolutePath
+            }
+
+            // Fallback for virtual documents (e.g. cloud providers).
+            val streamTypes = try {
+                contentResolver.getStreamTypes(uri, "*/*")
+            } catch (e: Exception) {
+                Log.w(TAG, "getStreamTypes failed for $uri", e)
+                null
+            }
+            val streamType = streamTypes?.firstOrNull()
+            if (streamType == null) {
+                Log.w(TAG, "No readable stream available for dropped URI: $uri")
+                outFile.delete()
+                return null
+            }
+
+            val afd = contentResolver.openTypedAssetFileDescriptor(uri, streamType, null)
+            if (afd == null) {
+                Log.w(TAG, "openTypedAssetFileDescriptor returned null for $uri ($streamType)")
+                outFile.delete()
+                return null
+            }
+
+            afd.use { descriptor ->
+                descriptor.createInputStream().use { src ->
+                    FileOutputStream(outFile).use { dst ->
+                        src.copyTo(dst)
+                    }
                 }
             }
-            target.absolutePath
+            outFile.absolutePath
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to copy dropped URI: $uri", e)
+            try {
+                target?.delete()
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
+    private fun safeMimeType(uri: Uri): String? {
+        return try {
+            contentResolver.getType(uri)
         } catch (_: Exception) {
             null
         }
@@ -242,13 +576,13 @@ class MainActivity : FlutterActivity() {
                 lastSegment
             } else {
                 val ext = MimeTypeMap.getSingleton()
-                    .getExtensionFromMimeType(contentResolver.getType(uri))
+                    .getExtensionFromMimeType(safeMimeType(uri))
                 if (!ext.isNullOrBlank()) "$lastSegment.$ext" else lastSegment
             }
         }
 
         val ext = MimeTypeMap.getSingleton()
-            .getExtensionFromMimeType(contentResolver.getType(uri))
+            .getExtensionFromMimeType(safeMimeType(uri))
         return if (!ext.isNullOrBlank()) {
             "dropped_${System.currentTimeMillis()}.$ext"
         } else {
