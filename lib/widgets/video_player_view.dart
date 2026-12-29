@@ -111,7 +111,8 @@ class MobileVideoBackend extends FerroVideoBackend {
   Future<void> setVolume(double volume) => controller.setVolume(volume);
 
   @override
-  Future<void> setPlaybackRate(double rate) => controller.setPlaybackSpeed(rate);
+  Future<void> setPlaybackRate(double rate) =>
+      controller.setPlaybackSpeed(rate);
 }
 
 class DesktopVideoBackend extends FerroVideoBackend {
@@ -211,17 +212,21 @@ class VideoPlayerView extends StatefulWidget {
 
 class _VideoPlayerViewState extends State<VideoPlayerView> {
   final FocusNode _focusNode = FocusNode();
+  final GlobalKey _volumeButtonKey = GlobalKey();
   late final PlaybackPositionService _positions =
       widget.positionService ?? PlaybackPositionService();
 
+  OverlayEntry? _volumeOverlayEntry;
   Timer? _hideTimer;
   Timer? _saveTimer;
   Timer? _toastTimer;
   Timer? _seekIndicatorTimer;
   Timer? _resumeHideTimer;
+  Timer? _volumeHideTimer;
 
   bool _controlsVisible = true;
   bool _hoveringControls = false;
+  bool _volumeSliderVisible = false;
   bool _draggingScrubber = false;
   double _scrubFraction = 0.0;
   bool _loop = false;
@@ -292,6 +297,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   void _onBackendChanged() {
     if (!mounted) return;
+    _volumeOverlayEntry?.markNeedsBuild();
     if (_loop && _b.isCompleted && !_handlingLoop) {
       _handlingLoop = true;
       unawaited(() async {
@@ -322,11 +328,19 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    if (!_b.isPlaying || _hoveringControls || _draggingScrubber || _showInfo) {
+    if (!_b.isPlaying ||
+        _hoveringControls ||
+        _volumeSliderVisible ||
+        _draggingScrubber ||
+        _showInfo) {
       return;
     }
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted && _b.isPlaying && !_hoveringControls && !_draggingScrubber) {
+      if (mounted &&
+          _b.isPlaying &&
+          !_hoveringControls &&
+          !_volumeSliderVisible &&
+          !_draggingScrubber) {
         _setControlsVisible(false);
       }
     });
@@ -398,6 +412,151 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _revealControls();
   }
 
+  void _showVolumeSlider() {
+    _volumeHideTimer?.cancel();
+    if (_volumeSliderVisible) return;
+    final buttonContext = _volumeButtonKey.currentContext;
+    final buttonObject = buttonContext?.findRenderObject();
+    final overlay = Overlay.of(context);
+    final overlayObject = overlay.context.findRenderObject();
+    if (buttonObject is! RenderBox ||
+        overlayObject is! RenderBox ||
+        !buttonObject.hasSize ||
+        !overlayObject.hasSize) {
+      return;
+    }
+
+    final buttonTopLeft = buttonObject.localToGlobal(
+      Offset.zero,
+      ancestor: overlayObject,
+    );
+    final overlaySize = overlayObject.size;
+    final left = (buttonTopLeft.dx + buttonObject.size.width / 2 - 26)
+        .clamp(8.0, overlaySize.width - 60)
+        .toDouble();
+    final top = (buttonTopLeft.dy - 198)
+        .clamp(8.0, overlaySize.height - 198)
+        .toDouble();
+    _volumeSliderVisible = true;
+    _volumeOverlayEntry = OverlayEntry(
+      builder: (context) => Positioned(
+        left: left,
+        top: top,
+        child: MouseRegion(
+          onEnter: (_) => _volumeHideTimer?.cancel(),
+          onExit: (_) => _hideVolumeSliderSoon(),
+          child: Material(
+            color: const Color(0xF01D232C),
+            elevation: 10,
+            borderRadius: BorderRadius.circular(18),
+            child: Container(
+              width: 52,
+              height: 190,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: Colors.white24),
+              ),
+              child: Column(
+                children: [
+                  SizedBox(
+                    height: 34,
+                    child: IconButton(
+                      tooltip: 'Close volume',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      iconSize: 16,
+                      onPressed: _hideVolumeSlider,
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ),
+                  Expanded(
+                    child: RotatedBox(
+                      quarterTurns: 3,
+                      child: SizedBox(
+                        width: 144,
+                        height: 40,
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 3,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 5.5,
+                            ),
+                            activeTrackColor: Colors.white,
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: Colors.white,
+                          ),
+                          child: Slider(
+                            key: const ValueKey('video-volume-hover-slider'),
+                            value: _b.volume.clamp(0.0, 1.0).toDouble(),
+                            semanticFormatterCallback: (value) =>
+                                'Volume ${(value * 100).round()}%',
+                            onChanged: (value) {
+                              if (value > 0) _lastNonZeroVolume = value;
+                              unawaited(_b.setVolume(value));
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    overlay.insert(_volumeOverlayEntry!);
+    _hideTimer?.cancel();
+  }
+
+  void _hideVolumeSliderSoon() {
+    _volumeHideTimer?.cancel();
+    _volumeHideTimer = Timer(const Duration(milliseconds: 180), () {
+      if (!mounted || !_volumeSliderVisible) return;
+      _volumeSliderVisible = false;
+      _volumeOverlayEntry
+        ?..remove()
+        ..dispose();
+      _volumeOverlayEntry = null;
+      _scheduleHide();
+    });
+  }
+
+  void _hideVolumeSlider() {
+    _volumeHideTimer?.cancel();
+    if (!_volumeSliderVisible) return;
+    _volumeSliderVisible = false;
+    _volumeOverlayEntry
+      ?..remove()
+      ..dispose();
+    _volumeOverlayEntry = null;
+    _scheduleHide();
+  }
+
+  Widget _buildVolumeControl({required bool isMuted, required bool isWide}) {
+    return MouseRegion(
+      onEnter: isWide ? (_) => _showVolumeSlider() : null,
+      onExit: isWide ? (_) => _hideVolumeSliderSoon() : null,
+      child: IconButton(
+        key: _volumeButtonKey,
+        tooltip: isMuted ? 'Unmute (M)' : 'Mute (M)',
+        visualDensity: VisualDensity.compact,
+        color: Colors.white,
+        icon: Icon(
+          isMuted
+              ? Icons.volume_off_rounded
+              : (_b.volume < 0.5
+                    ? Icons.volume_down_rounded
+                    : Icons.volume_up_rounded),
+          size: 20,
+        ),
+        onPressed: _toggleMute,
+        onLongPress: isWide ? _showVolumeSlider : null,
+      ),
+    );
+  }
+
   Future<void> _setSpeed(double rate) async {
     await _b.setPlaybackRate(rate);
     _showToast('${_formatSpeed(rate)} speed');
@@ -415,8 +574,10 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
         bestIdx = i;
       }
     }
-    final nextIdx =
-        (bestIdx + delta).clamp(0, VideoPlayerView.speeds.length - 1);
+    final nextIdx = (bestIdx + delta).clamp(
+      0,
+      VideoPlayerView.speeds.length - 1,
+    );
     await _setSpeed(VideoPlayerView.speeds[nextIdx]);
   }
 
@@ -490,6 +651,75 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     return '${s.endsWith('0') ? s.substring(0, s.length - 1) : s}×';
   }
 
+  void _selectMoreAction(String action) {
+    if (action == 'loop') {
+      setState(() => _loop = !_loop);
+      _showToast(_loop ? 'Loop on' : 'Loop off');
+    } else if (action == 'fit') {
+      _cycleFitMode();
+    } else if (action == 'captions') {
+      if (widget.subtitles.isNotEmpty) {
+        setState(() => _captionsEnabled = !_captionsEnabled);
+        _showToast(_captionsEnabled ? 'Captions: On' : 'Captions: Off');
+      } else {
+        widget.onLoadSubtitle?.call();
+      }
+    } else if (action == 'next') {
+      widget.onNextVideo?.call();
+    } else if (action == 'pip') {
+      widget.onTogglePip?.call();
+    } else if (action == 'info') {
+      setState(() => _showInfo = !_showInfo);
+      _scheduleHide();
+    } else if (action == 'external') {
+      widget.onOpenExternal?.call();
+    }
+    _scheduleHide();
+  }
+
+  Widget _buildCompactOptionsMenu() {
+    return PopupMenuButton<String>(
+      tooltip: 'More playback options',
+      onSelected: _selectMoreAction,
+      itemBuilder: (_) => [
+        PopupMenuItem(
+          value: 'loop',
+          child: Text(_loop ? 'Turn loop off' : 'Loop video'),
+        ),
+        PopupMenuItem(
+          value: 'fit',
+          child: Text('Aspect ratio: ${_fitMode.label}'),
+        ),
+        if (widget.subtitles.isNotEmpty || widget.onLoadSubtitle != null)
+          PopupMenuItem(
+            value: 'captions',
+            child: Text(
+              widget.subtitles.isEmpty
+                  ? 'Load subtitles'
+                  : (_captionsEnabled ? 'Hide captions' : 'Show captions'),
+            ),
+          ),
+        if (widget.onNextVideo != null)
+          const PopupMenuItem(value: 'next', child: Text('Next video')),
+        if (widget.onTogglePip != null)
+          const PopupMenuItem(value: 'pip', child: Text('Picture-in-Picture')),
+        PopupMenuItem(
+          value: 'info',
+          child: Text(_showInfo ? 'Hide video info' : 'Video info'),
+        ),
+        if (widget.onOpenExternal != null)
+          const PopupMenuItem(
+            value: 'external',
+            child: Text('Open in system player'),
+          ),
+      ],
+      child: const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+        child: Icon(Icons.more_vert_rounded),
+      ),
+    );
+  }
+
   String _formatDuration(Duration d) {
     final total = d.inSeconds < 0 ? 0 : d.inSeconds;
     final h = total ~/ 3600;
@@ -505,26 +735,26 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     final naturalRatio = _b.aspectRatio;
     return switch (_fitMode) {
       VideoFitMode.fit => Center(
-          child: AspectRatio(aspectRatio: naturalRatio, child: surface),
-        ),
+        child: AspectRatio(aspectRatio: naturalRatio, child: surface),
+      ),
       VideoFitMode.ratio16x9 => Center(
-          child: AspectRatio(aspectRatio: 16 / 9, child: surface),
-        ),
+        child: AspectRatio(aspectRatio: 16 / 9, child: surface),
+      ),
       VideoFitMode.ratio4x3 => Center(
-          child: AspectRatio(aspectRatio: 4 / 3, child: surface),
-        ),
+        child: AspectRatio(aspectRatio: 4 / 3, child: surface),
+      ),
       VideoFitMode.stretch => Positioned.fill(child: surface),
       VideoFitMode.fill => Positioned.fill(
-          child: FittedBox(
-            fit: BoxFit.cover,
-            clipBehavior: Clip.hardEdge,
-            child: SizedBox(
-              width: naturalRatio * 1000,
-              height: 1000,
-              child: surface,
-            ),
+        child: FittedBox(
+          fit: BoxFit.cover,
+          clipBehavior: Clip.hardEdge,
+          child: SizedBox(
+            width: naturalRatio * 1000,
+            height: 1000,
+            child: surface,
           ),
         ),
+      ),
     };
   }
 
@@ -536,6 +766,11 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _toastTimer?.cancel();
     _seekIndicatorTimer?.cancel();
     _resumeHideTimer?.cancel();
+    _volumeHideTimer?.cancel();
+    _volumeOverlayEntry
+      ?..remove()
+      ..dispose();
+    _volumeOverlayEntry = null;
     _b.listenable.removeListener(_onBackendChanged);
     _focusNode.dispose();
     super.dispose();
@@ -550,17 +785,21 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     final hasDuration = duration > Duration.zero;
     final progress = hasDuration
         ? (_draggingScrubber
-            ? _scrubFraction
-            : (position.inMilliseconds / duration.inMilliseconds)
-                .clamp(0.0, 1.0))
+              ? _scrubFraction
+              : (position.inMilliseconds / duration.inMilliseconds).clamp(
+                  0.0,
+                  1.0,
+                ))
         : 0.0;
     final bufferedFraction = hasDuration
         ? (buffered.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
         : 0.0;
     final displayPos = _draggingScrubber && hasDuration
-        ? Duration(milliseconds: (duration.inMilliseconds * _scrubFraction).round())
+        ? Duration(
+            milliseconds: (duration.inMilliseconds * _scrubFraction).round(),
+          )
         : position;
-    final isWide = MediaQuery.of(context).size.width >= 560;
+    final isWide = MediaQuery.of(context).size.width >= 960;
     final isMuted = _b.volume <= 0.001;
 
     return Focus(
@@ -615,17 +854,17 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
             if (_b.isBuffering)
               const IgnorePointer(
-                child: Center(
-                  child: CircularProgressIndicator(strokeWidth: 3),
-                ),
+                child: Center(child: CircularProgressIndicator(strokeWidth: 3)),
               ),
 
             // Timed subtitle/caption overlay (.srt / .vtt).
             if (_captionsEnabled && widget.subtitles.isNotEmpty)
               Builder(
                 builder: (context) {
-                  final activeCue =
-                      SubtitleParser.cueAt(widget.subtitles, _b.position);
+                  final activeCue = SubtitleParser.cueAt(
+                    widget.subtitles,
+                    _b.position,
+                  );
                   if (activeCue == null || activeCue.isEmpty) {
                     return const SizedBox.shrink();
                   }
@@ -653,10 +892,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                               height: 1.35,
                               fontWeight: FontWeight.w600,
                               shadows: [
-                                Shadow(
-                                  color: Colors.black,
-                                  blurRadius: 4,
-                                ),
+                                Shadow(color: Colors.black, blurRadius: 4),
                               ],
                             ),
                           ),
@@ -844,9 +1080,20 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                       const SizedBox(height: 6),
                       if (_b.width > 0 && _b.height > 0)
                         _infoRow('Resolution', '${_b.width} × ${_b.height}'),
-                      _infoRow('File size', FormatUtils.formatBytes(widget.item.size)),
-                      _infoRow('Mode', widget.isStreaming ? 'HTTP Range stream' : 'Local cache'),
-                      _infoRow('Encryption', widget.item.encrypted ? 'AES-256-GCM' : 'None'),
+                      _infoRow(
+                        'File size',
+                        FormatUtils.formatBytes(widget.item.size),
+                      ),
+                      _infoRow(
+                        'Mode',
+                        widget.isStreaming
+                            ? 'HTTP Range stream'
+                            : 'Local cache',
+                      ),
+                      _infoRow(
+                        'Encryption',
+                        widget.item.encrypted ? 'AES-256-GCM' : 'None',
+                      ),
                       _infoRow('Speed', _formatSpeed(_b.playbackRate)),
                       _infoRow('Fit mode', _fitMode.label),
                       const Divider(color: Colors.white12, height: 16),
@@ -882,7 +1129,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                         side: BorderSide(color: Colors.white24),
                       ),
                       child: IconButton(
-                        tooltip: _b.isPlaying ? 'Pause (Space)' : 'Play (Space)',
+                        tooltip: _b.isPlaying
+                            ? 'Pause (Space)'
+                            : 'Play (Space)',
                         iconSize: 48,
                         padding: const EdgeInsets.all(10),
                         color: Colors.white,
@@ -943,7 +1192,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                               children: [
                                 Positioned.fill(
                                   child: Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
                                     child: Center(
                                       child: ClipRRect(
                                         borderRadius: BorderRadius.circular(4),
@@ -951,10 +1202,14 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                           height: 4,
                                           child: LinearProgressIndicator(
                                             value: bufferedFraction,
-                                            backgroundColor: Colors.white.withValues(alpha: 0.14),
-                                            valueColor: AlwaysStoppedAnimation<Color>(
-                                              Colors.white.withValues(alpha: 0.34),
-                                            ),
+                                            backgroundColor: Colors.white
+                                                .withValues(alpha: 0.14),
+                                            valueColor:
+                                                AlwaysStoppedAnimation<Color>(
+                                                  Colors.white.withValues(
+                                                    alpha: 0.34,
+                                                  ),
+                                                ),
                                           ),
                                         ),
                                       ),
@@ -973,7 +1228,8 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     overlayShape: const RoundSliderOverlayShape(
                                       overlayRadius: 14,
                                     ),
-                                    showValueIndicator: ShowValueIndicator.onDrag,
+                                    showValueIndicator:
+                                        ShowValueIndicator.onDrag,
                                     valueIndicatorColor: accent,
                                     valueIndicatorTextStyle: const TextStyle(
                                       color: Colors.black,
@@ -994,7 +1250,8 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                           }
                                         : null,
                                     onChanged: hasDuration
-                                        ? (v) => setState(() => _scrubFraction = v)
+                                        ? (v) =>
+                                              setState(() => _scrubFraction = v)
                                         : null,
                                     onChangeEnd: hasDuration
                                         ? (v) async {
@@ -1003,7 +1260,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                                   (duration.inMilliseconds * v)
                                                       .round(),
                                             );
-                                            setState(() => _draggingScrubber = false);
+                                            setState(
+                                              () => _draggingScrubber = false,
+                                            );
                                             await _b.seekTo(target);
                                             _scheduleHide();
                                           }
@@ -1024,52 +1283,33 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                   ),
                                   onPressed: _togglePlayPause,
                                 ),
-                                Text(
-                                  '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                  ),
-                                ),
-                                const Spacer(),
-                                // Volume control.
-                                IconButton(
-                                  tooltip: isMuted ? 'Unmute (M)' : 'Mute (M)',
-                                  visualDensity: VisualDensity.compact,
-                                  color: Colors.white,
-                                  icon: Icon(
-                                    isMuted
-                                        ? Icons.volume_off_rounded
-                                        : (_b.volume < 0.5
-                                            ? Icons.volume_down_rounded
-                                            : Icons.volume_up_rounded),
-                                    size: 20,
-                                  ),
-                                  onPressed: _toggleMute,
-                                ),
                                 if (isWide)
-                                  SizedBox(
-                                    width: 78,
-                                    child: SliderTheme(
-                                      data: SliderTheme.of(context).copyWith(
-                                        trackHeight: 3,
-                                        thumbShape: const RoundSliderThumbShape(
-                                          enabledThumbRadius: 5.5,
-                                        ),
-                                        activeTrackColor: Colors.white,
-                                        inactiveTrackColor: Colors.white24,
-                                        thumbColor: Colors.white,
-                                      ),
-                                      child: Slider(
-                                        value: _b.volume.clamp(0.0, 1.0),
-                                        onChanged: (v) {
-                                          if (v > 0) _lastNonZeroVolume = v;
-                                          _b.setVolume(v);
-                                        },
+                                  Text(
+                                    '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  )
+                                else
+                                  Expanded(
+                                    child: Text(
+                                      '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w500,
                                       ),
                                     ),
                                   ),
+                                if (isWide) const Spacer(),
+                                _buildVolumeControl(
+                                  isMuted: isMuted,
+                                  isWide: isWide,
+                                ),
                                 // Playback speed selector.
                                 PopupMenuButton<double>(
                                   tooltip: 'Playback speed ([ / ])',
@@ -1084,7 +1324,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                             Icon(
                                               Icons.check_rounded,
                                               size: 16,
-                                              color: (s - _b.playbackRate).abs() < 0.01
+                                              color:
+                                                  (s - _b.playbackRate).abs() <
+                                                      0.01
                                                   ? accent
                                                   : Colors.transparent,
                                             ),
@@ -1107,7 +1349,8 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     child: Text(
                                       _formatSpeed(_b.playbackRate),
                                       style: TextStyle(
-                                        color: (_b.playbackRate - 1.0).abs() > 0.01
+                                        color:
+                                            (_b.playbackRate - 1.0).abs() > 0.01
                                             ? accent
                                             : Colors.white,
                                         fontSize: 12.5,
@@ -1117,25 +1360,29 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                   ),
                                 ),
                                 // Loop toggle.
-                                IconButton(
-                                  tooltip: _loop ? 'Loop on' : 'Loop off',
-                                  visualDensity: VisualDensity.compact,
-                                  color: _loop ? accent : Colors.white70,
-                                  icon: Icon(
-                                    _loop
-                                        ? Icons.repeat_one_rounded
-                                        : Icons.repeat_rounded,
-                                    size: 20,
+                                if (isWide)
+                                  IconButton(
+                                    tooltip: _loop ? 'Loop on' : 'Loop off',
+                                    visualDensity: VisualDensity.compact,
+                                    color: _loop ? accent : Colors.white70,
+                                    icon: Icon(
+                                      _loop
+                                          ? Icons.repeat_one_rounded
+                                          : Icons.repeat_rounded,
+                                      size: 20,
+                                    ),
+                                    onPressed: () {
+                                      setState(() => _loop = !_loop);
+                                      _showToast(
+                                        _loop ? 'Loop on' : 'Loop off',
+                                      );
+                                    },
                                   ),
-                                  onPressed: () {
-                                    setState(() => _loop = !_loop);
-                                    _showToast(_loop ? 'Loop on' : 'Loop off');
-                                  },
-                                ),
                                 // Aspect / fit mode cycle.
                                 if (isWide)
                                   IconButton(
-                                    tooltip: 'Aspect ratio: ${_fitMode.label} (R)',
+                                    tooltip:
+                                        'Aspect ratio: ${_fitMode.label} (R)',
                                     visualDensity: VisualDensity.compact,
                                     color: _fitMode == VideoFitMode.fit
                                         ? Colors.white70
@@ -1146,16 +1393,18 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     ),
                                     onPressed: _cycleFitMode,
                                   ),
-                                if (widget.subtitles.isNotEmpty ||
-                                    widget.onLoadSubtitle != null)
+                                if (isWide &&
+                                    (widget.subtitles.isNotEmpty ||
+                                        widget.onLoadSubtitle != null))
                                   IconButton(
                                     tooltip: widget.subtitles.isEmpty
                                         ? 'Load subtitles (.srt/.vtt)'
                                         : (_captionsEnabled
-                                            ? 'Hide captions (C)'
-                                            : 'Show captions (C)'),
+                                              ? 'Hide captions (C)'
+                                              : 'Show captions (C)'),
                                     visualDensity: VisualDensity.compact,
-                                    color: (widget.subtitles.isNotEmpty &&
+                                    color:
+                                        (widget.subtitles.isNotEmpty &&
                                             _captionsEnabled)
                                         ? accent
                                         : Colors.white70,
@@ -1168,18 +1417,22 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     ),
                                     onPressed: () {
                                       if (widget.subtitles.isNotEmpty) {
-                                        setState(() => _captionsEnabled =
-                                            !_captionsEnabled);
-                                        _showToast(_captionsEnabled
-                                            ? 'Captions: On'
-                                            : 'Captions: Off');
+                                        setState(
+                                          () => _captionsEnabled =
+                                              !_captionsEnabled,
+                                        );
+                                        _showToast(
+                                          _captionsEnabled
+                                              ? 'Captions: On'
+                                              : 'Captions: Off',
+                                        );
                                       } else {
                                         widget.onLoadSubtitle?.call();
                                       }
                                       _scheduleHide();
                                     },
                                   ),
-                                if (widget.onNextVideo != null)
+                                if (isWide && widget.onNextVideo != null)
                                   IconButton(
                                     tooltip: 'Next video (N)',
                                     visualDensity: VisualDensity.compact,
@@ -1190,7 +1443,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     ),
                                     onPressed: widget.onNextVideo,
                                   ),
-                                if (widget.onTogglePip != null)
+                                if (isWide && widget.onTogglePip != null)
                                   IconButton(
                                     tooltip: 'Picture-in-Picture',
                                     visualDensity: VisualDensity.compact,
@@ -1202,20 +1455,21 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     onPressed: widget.onTogglePip,
                                   ),
                                 // Info overlay.
-                                IconButton(
-                                  tooltip: 'Video info',
-                                  visualDensity: VisualDensity.compact,
-                                  color: _showInfo ? accent : Colors.white70,
-                                  icon: const Icon(
-                                    Icons.tune_rounded,
-                                    size: 20,
+                                if (isWide)
+                                  IconButton(
+                                    tooltip: 'Video info',
+                                    visualDensity: VisualDensity.compact,
+                                    color: _showInfo ? accent : Colors.white70,
+                                    icon: const Icon(
+                                      Icons.tune_rounded,
+                                      size: 20,
+                                    ),
+                                    onPressed: () {
+                                      setState(() => _showInfo = !_showInfo);
+                                      _scheduleHide();
+                                    },
                                   ),
-                                  onPressed: () {
-                                    setState(() => _showInfo = !_showInfo);
-                                    _scheduleHide();
-                                  },
-                                ),
-                                if (widget.onOpenExternal != null)
+                                if (isWide && widget.onOpenExternal != null)
                                   IconButton(
                                     tooltip: 'Open in system player',
                                     visualDensity: VisualDensity.compact,
@@ -1226,6 +1480,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                                     ),
                                     onPressed: widget.onOpenExternal,
                                   ),
+                                if (!isWide) _buildCompactOptionsMenu(),
                                 IconButton(
                                   tooltip: widget.isFullscreen
                                       ? 'Exit fullscreen (F)'

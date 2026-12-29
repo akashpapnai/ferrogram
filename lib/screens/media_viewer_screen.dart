@@ -13,6 +13,7 @@ import '../models/storage_breakdown.dart';
 import '../models/transfer_task.dart';
 import '../services/desktop_video_controller.dart';
 import '../services/format_utils.dart';
+import '../services/media_session_service.dart';
 import '../services/spreadsheet_parser.dart';
 import '../services/subtitle_parser.dart';
 import '../services/text_preview_service.dart';
@@ -78,7 +79,8 @@ class MediaViewerScreen extends StatefulWidget {
         name.endsWith('.xlsm') ||
         name.endsWith('.csv') ||
         name.endsWith('.tsv') ||
-        mime == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+        mime ==
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
         mime == 'text/csv' ||
         mime == 'text/tab-separated-values';
   }
@@ -102,10 +104,7 @@ class MediaViewerScreen extends StatefulWidget {
 
   static bool isZip(DriveItem item) {
     if (!item.isFile) return false;
-    return ZipService.isZipFile(
-      mimeType: item.mimeType,
-      fileName: item.name,
-    );
+    return ZipService.isZipFile(mimeType: item.mimeType, fileName: item.name);
   }
 
   static bool canPreview(DriveItem item) {
@@ -135,8 +134,11 @@ class MediaViewerScreen extends StatefulWidget {
 }
 
 class _MediaViewerScreenState extends State<MediaViewerScreen> {
+  late final String _videoSessionOwner =
+      'video-viewer-${identityHashCode(this)}';
   final TransformationController _zoomCtrl = TransformationController();
   final PdfViewerController _pdfCtrl = PdfViewerController();
+  final GlobalKey<AudioPreviewState> _audioPreviewKey = GlobalKey();
   late final PdfTextSearcher _pdfSearcher = PdfTextSearcher(_pdfCtrl)
     ..addListener(_onPdfSearchChanged);
   final TextEditingController _pdfFindCtrl = TextEditingController();
@@ -177,6 +179,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _tooLargePdf = false;
   bool _tooLargeZip = false;
   bool _binaryTextFile = false;
+  Duration _audioPreviewPosition = Duration.zero;
+  bool _audioPreviewPlaying = false;
+  bool _audioHandoffInProgress = false;
 
   DriveItem get _item => widget.items[_currentIndex];
   bool get _isVideo => MediaViewerScreen.isVideo(_item);
@@ -195,6 +200,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     if (!_item.encrypted) return true;
     return _driveController?.hasPassphrase ?? false;
   }
+
   bool get _hasPrev => !_isStandaloneDoc && _currentIndex > 0;
   bool get _hasNext =>
       !_isStandaloneDoc && _currentIndex < widget.items.length - 1;
@@ -225,6 +231,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       return;
     }
     _control.cancel();
+    unawaited(MediaSessionService.instance.clear(_videoSessionOwner));
     _control = TransferControl();
     _videoCtrl?.removeListener(_onVideoTick);
     final prevVideo = _videoCtrl;
@@ -257,6 +264,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _isDragging = false;
       _currentIndex = index;
       _cachedFile = null;
+      _audioPreviewPosition = Duration.zero;
+      _audioPreviewPlaying = false;
+      _audioHandoffInProgress = false;
       _streamUri = null;
       _workbook = null;
       _textPreview = null;
@@ -300,8 +310,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _total = currentItem.size;
       _stage = _canStreamDirectly
           ? (currentItem.encrypted
-              ? 'Preparing encrypted stream…'
-              : 'Starting stream…')
+                ? 'Preparing encrypted stream…'
+                : 'Starting stream…')
           : 'Connecting…';
     });
 
@@ -374,6 +384,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               _videoCtrl = vp;
               _loading = false;
             });
+            unawaited(_syncVideoMediaSession());
           } catch (_) {
             vp.removeListener(_onVideoTick);
             await vp.dispose().catchError((Object _) {});
@@ -471,6 +482,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             _videoCtrl = vp;
             _loading = false;
           });
+          unawaited(_syncVideoMediaSession());
         } catch (_) {
           vp.removeListener(_onVideoTick);
           await vp.dispose().catchError((Object _) {});
@@ -550,6 +562,45 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     return null;
   }
 
+  int? get _previousVideoIndex {
+    for (var i = _currentIndex - 1; i >= 0; i--) {
+      if (MediaViewerScreen.isVideo(widget.items[i])) return i;
+    }
+    return null;
+  }
+
+  Future<void> _syncVideoMediaSession() async {
+    final controller = _videoCtrl;
+    if (controller == null || !_isVideo) return;
+    final value = controller.value;
+    final nextIndex = _nextVideoIndex;
+    final previousIndex = _previousVideoIndex;
+    await MediaSessionService.instance.update(
+      owner: _videoSessionOwner,
+      title: _item.name,
+      position: value.position,
+      duration: value.duration,
+      playing: value.isPlaying,
+      onPlay: () async {
+        if (!controller.value.isPlaying) await controller.play();
+      },
+      onPause: () async {
+        if (controller.value.isPlaying) await controller.pause();
+      },
+      onNext: nextIndex == null
+          ? null
+          : () async {
+              _goToIndex(nextIndex);
+            },
+      onPrevious: previousIndex == null
+          ? null
+          : () async {
+              _goToIndex(previousIndex);
+            },
+      onSeek: controller.seekTo,
+    );
+  }
+
   Future<void> _loadSubtitleFromPicker() async {
     try {
       final files = await FilePicker.pickFiles(
@@ -573,33 +624,56 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not load subtitles: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Could not load subtitles: $e')));
     }
   }
 
   Future<void> _playAudioInMiniPlayer() async {
     final controller = context.read<DriveController>();
+    final navigator = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final preview = _audioPreviewKey.currentState;
     final audioItems = widget.items.where(MediaViewerScreen.isAudio).toList();
     if (audioItems.isEmpty) return;
     final startIdx = audioItems.indexWhere((a) => a.id == _item.id);
-    await controller.audioPlayback.playQueue(
-      playlist: audioItems,
-      startIndex: startIdx < 0 ? 0 : startIdx,
-      initialStreamUri: _streamUri,
-      initialFile: _cachedFile,
-      resolver: (track) async {
-        if (track.chunks.isNotEmpty &&
-            (!track.encrypted || controller.hasPassphrase)) {
-          final uri = await controller.getVideoStreamUri(track);
-          return (streamUri: uri, file: null);
-        }
-        final cached = await controller.downloadItemToCache(track);
-        return (streamUri: null, file: cached);
-      },
-    );
-    if (mounted) Navigator.of(context).pop();
+    try {
+      if (preview != null) {
+        await preview.pauseForHandoff();
+        _audioPreviewPosition = preview.position;
+      }
+
+      await controller.audioPlayback.playQueue(
+        playlist: audioItems,
+        startIndex: startIdx < 0 ? 0 : startIdx,
+        initialPosition: _audioPreviewPosition,
+        initialStreamUri: _streamUri,
+        initialFile: _cachedFile,
+        resolver: (track) async {
+          if (track.chunks.isNotEmpty &&
+              (!track.encrypted || controller.hasPassphrase)) {
+            final uri = await controller.getVideoStreamUri(track);
+            return (streamUri: uri, file: null);
+          }
+          final cached = await controller.downloadItemToCache(track);
+          return (streamUri: null, file: cached);
+        },
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() => _audioHandoffInProgress = false);
+        messenger.showSnackBar(
+          SnackBar(content: Text('Could not continue playback: $error')),
+        );
+      }
+      return;
+    }
+
+    if (mounted) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (mounted) navigator.pop();
+    }
   }
 
   void _onDesktopVideoTick() {
@@ -643,6 +717,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       });
       return;
     }
+    unawaited(_syncVideoMediaSession());
     final muted = v.volume == 0;
     // Avoid rebuilding the entire MediaViewerScreen on every position tick;
     // only rebuild when playback state changes (progress bar updates locally).
@@ -682,6 +757,23 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         : Matrix4.diagonal3Values(2.5, 2.5, 1.0);
   }
 
+  void _adjustImageZoom(double factor) {
+    final currentScale = _zoomCtrl.value.getMaxScaleOnAxis();
+    final nextScale = (currentScale * factor).clamp(0.6, 5.0).toDouble();
+    final adjustedMatrix = _zoomCtrl.value.clone()
+      ..scaleByDouble(
+        nextScale / currentScale,
+        nextScale / currentScale,
+        nextScale / currentScale,
+        1,
+      );
+    _zoomCtrl.value = adjustedMatrix;
+  }
+
+  void _resetImageZoom() {
+    _zoomCtrl.value = Matrix4.identity();
+  }
+
   void _toggleFullscreen() {
     setState(() => _isFullscreen = !_isFullscreen);
     if (Platform.isAndroid || Platform.isIOS) {
@@ -697,6 +789,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
   @override
   void dispose() {
+    unawaited(MediaSessionService.instance.clear(_videoSessionOwner));
     if (_isFullscreen && (Platform.isAndroid || Platform.isIOS)) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     }
@@ -728,256 +821,281 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         ? '${_currentIndex + 1} / ${widget.items.length} · '
         : '';
 
-    return KeyboardListener(
-      focusNode: _focusNode,
-      autofocus: true,
-      onKeyEvent: (event) {
-        if (event is! KeyDownEvent) return;
-        if (event.logicalKey == LogicalKeyboardKey.escape) {
-          if (_isFullscreen) {
-            _toggleFullscreen();
-          } else {
-            Navigator.of(context).maybePop();
-          }
-        } else if (!_isVideo &&
-            event.logicalKey == LogicalKeyboardKey.arrowRight &&
-            _hasNext) {
-          _goToIndex(_currentIndex + 1);
-        } else if (!_isVideo &&
-            event.logicalKey == LogicalKeyboardKey.arrowLeft &&
-            _hasPrev) {
-          _goToIndex(_currentIndex - 1);
+    return PopScope<Object?>(
+      canPop: !_isAudio || !_audioPreviewPlaying || _audioHandoffInProgress,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop ||
+            !_isAudio ||
+            !_audioPreviewPlaying ||
+            _audioHandoffInProgress) {
+          return;
         }
+        setState(() => _audioHandoffInProgress = true);
+        unawaited(_playAudioInMiniPlayer());
       },
-      child: Scaffold(
-        backgroundColor: const Color(0xFF090C10),
-        extendBodyBehindAppBar: !_loading && _error == null && !_isStandaloneDoc,
-        appBar: (_isFullscreen || (_isVideo && !_loading && _error == null && !_showControls))
-            ? null
-            : AppBar(
-          backgroundColor: const Color(0xB8090C10),
-          foregroundColor: Colors.white,
-          iconTheme: const IconThemeData(color: Colors.white),
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                item.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.white,
-                ),
-              ),
-              Text(
-                '$countText${FormatUtils.formatBytes(item.size)}'
-                '${_isStreaming ? ' · Streaming' : ''}'
-                '${item.encrypted ? ' · AES-256-GCM' : ''}',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: Colors.white.withValues(alpha: 0.68),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            IconButton(
-              tooltip: 'Save to device',
-              onPressed: () => widget.onDownload(item),
-              icon: const Icon(Icons.download_rounded),
-            ),
-            IconButton(
-              tooltip: 'Details',
-              onPressed: () => widget.onShowDetails(item),
-              icon: const Icon(Icons.info_outline_rounded),
-            ),
-            const SizedBox(width: 4),
-          ],
-        ),
-        body: GestureDetector(
-          behavior: HitTestBehavior.translucent,
-          onHorizontalDragStart: (_) {
-            if (_isStandaloneDoc ||
-                widget.items.length <= 1 ||
-                _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
-              return;
-            }
-            setState(() => _isDragging = true);
-          },
-          onHorizontalDragUpdate: (details) {
-            if (!_isDragging || _isStandaloneDoc) return;
-            final delta = details.primaryDelta ?? 0;
-            final atStartEdge = _currentIndex == 0 && _dragOffsetX + delta > 0;
-            final atEndEdge = _currentIndex == widget.items.length - 1 &&
-                _dragOffsetX + delta < 0;
-            final factor = (atStartEdge || atEndEdge) ? 0.25 : 1.0;
-            final maxDrag = MediaQuery.of(context).size.width * 0.45;
-            setState(() {
-              _dragOffsetX =
-                  (_dragOffsetX + delta * factor).clamp(-maxDrag, maxDrag);
-            });
-          },
-          onHorizontalDragCancel: () {
-            if (_isDragging || _dragOffsetX != 0) {
-              setState(() {
-                _isDragging = false;
-                _dragOffsetX = 0;
-              });
-            }
-          },
-          onHorizontalDragEnd: (details) {
-            if (_isStandaloneDoc || _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
-              return;
-            }
-            final velocity = details.primaryVelocity ?? 0;
-            final threshold = MediaQuery.of(context).size.width * 0.2;
-            if ((velocity < -300 || _dragOffsetX < -threshold) && _hasNext) {
-              _goToIndex(_currentIndex + 1);
-            } else if ((velocity > 300 || _dragOffsetX > threshold) &&
-                _hasPrev) {
-              _goToIndex(_currentIndex - 1);
+      child: KeyboardListener(
+        focusNode: _focusNode,
+        autofocus: true,
+        onKeyEvent: (event) {
+          if (event is! KeyDownEvent) return;
+          if (event.logicalKey == LogicalKeyboardKey.escape) {
+            if (_isFullscreen) {
+              _toggleFullscreen();
             } else {
-              setState(() {
-                _isDragging = false;
-                _dragOffsetX = 0;
-              });
+              Navigator.of(context).maybePop();
             }
-          },
-          child: Stack(
-            children: [
-              Positioned.fill(
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween<double>(end: _dragOffsetX),
-                  duration: _isDragging
-                      ? Duration.zero
-                      : const Duration(milliseconds: 220),
-                  curve: Curves.easeOutCubic,
-                  builder: (context, dx, child) {
-                    final width = MediaQuery.of(context).size.width;
-                    final progress =
-                        width > 0 ? (dx.abs() / width).clamp(0.0, 1.0) : 0.0;
-                    return Opacity(
-                      opacity: (1.0 - progress * 0.3).clamp(0.7, 1.0),
-                      child: Transform.translate(
-                        offset: Offset(dx, 0),
-                        child: Transform.scale(
-                          scale: 1.0 - progress * 0.07,
-                          child: child,
+          } else if (!_isVideo &&
+              event.logicalKey == LogicalKeyboardKey.arrowRight &&
+              _hasNext) {
+            _goToIndex(_currentIndex + 1);
+          } else if (!_isVideo &&
+              event.logicalKey == LogicalKeyboardKey.arrowLeft &&
+              _hasPrev) {
+            _goToIndex(_currentIndex - 1);
+          }
+        },
+        child: Scaffold(
+          backgroundColor: const Color(0xFF090C10),
+          extendBodyBehindAppBar:
+              !_loading && _error == null && !_isStandaloneDoc,
+          appBar:
+              (_isFullscreen ||
+                  (_isVideo && !_loading && _error == null && !_showControls))
+              ? null
+              : AppBar(
+                  backgroundColor: const Color(0xB8090C10),
+                  foregroundColor: Colors.white,
+                  iconTheme: const IconThemeData(color: Colors.white),
+                  title: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
                         ),
                       ),
-                    );
-                  },
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 300),
-                    reverseDuration: const Duration(milliseconds: 240),
-                    switchInCurve: Curves.easeOutCubic,
-                    switchOutCurve: Curves.easeInCubic,
-                    transitionBuilder: (child, animation) {
-                      if (_isStandaloneDoc) {
-                        return FadeTransition(opacity: animation, child: child);
-                      }
-                      final isIncoming = child.key == ValueKey(_item.id);
-                      final offsetTween = isIncoming
-                          ? Tween<Offset>(
-                              begin: Offset(0.32 * _slideDirection, 0),
-                              end: Offset.zero,
-                            )
-                          : Tween<Offset>(
-                              begin: Offset(-0.32 * _slideDirection, 0),
-                              end: Offset.zero,
-                            );
-                      final scaleTween = Tween<double>(begin: 0.96, end: 1.0);
-                      return SlideTransition(
-                        position: offsetTween.animate(animation),
-                        child: FadeTransition(
-                          opacity: animation,
-                          child: ScaleTransition(
-                            scale: scaleTween.animate(animation),
+                      Text(
+                        '$countText${FormatUtils.formatBytes(item.size)}'
+                        '${_isStreaming ? ' · Streaming' : ''}'
+                        '${item.encrypted ? ' · AES-256-GCM' : ''}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.white.withValues(alpha: 0.68),
+                        ),
+                      ),
+                    ],
+                  ),
+                  actions: [
+                    IconButton(
+                      tooltip: 'Save to device',
+                      onPressed: () => widget.onDownload(item),
+                      icon: const Icon(Icons.download_rounded),
+                    ),
+                    IconButton(
+                      tooltip: 'Details',
+                      onPressed: () => widget.onShowDetails(item),
+                      icon: const Icon(Icons.info_outline_rounded),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                ),
+          body: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onHorizontalDragStart: (_) {
+              if (_isStandaloneDoc ||
+                  widget.items.length <= 1 ||
+                  _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
+                return;
+              }
+              setState(() => _isDragging = true);
+            },
+            onHorizontalDragUpdate: (details) {
+              if (!_isDragging || _isStandaloneDoc) return;
+              final delta = details.primaryDelta ?? 0;
+              final atStartEdge =
+                  _currentIndex == 0 && _dragOffsetX + delta > 0;
+              final atEndEdge =
+                  _currentIndex == widget.items.length - 1 &&
+                  _dragOffsetX + delta < 0;
+              final factor = (atStartEdge || atEndEdge) ? 0.25 : 1.0;
+              final maxDrag = MediaQuery.of(context).size.width * 0.45;
+              setState(() {
+                _dragOffsetX = (_dragOffsetX + delta * factor).clamp(
+                  -maxDrag,
+                  maxDrag,
+                );
+              });
+            },
+            onHorizontalDragCancel: () {
+              if (_isDragging || _dragOffsetX != 0) {
+                setState(() {
+                  _isDragging = false;
+                  _dragOffsetX = 0;
+                });
+              }
+            },
+            onHorizontalDragEnd: (details) {
+              if (_isStandaloneDoc ||
+                  _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
+                return;
+              }
+              final velocity = details.primaryVelocity ?? 0;
+              final threshold = MediaQuery.of(context).size.width * 0.2;
+              if ((velocity < -300 || _dragOffsetX < -threshold) && _hasNext) {
+                _goToIndex(_currentIndex + 1);
+              } else if ((velocity > 300 || _dragOffsetX > threshold) &&
+                  _hasPrev) {
+                _goToIndex(_currentIndex - 1);
+              } else {
+                setState(() {
+                  _isDragging = false;
+                  _dragOffsetX = 0;
+                });
+              }
+            },
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween<double>(end: _dragOffsetX),
+                    duration: _isDragging
+                        ? Duration.zero
+                        : const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    builder: (context, dx, child) {
+                      final width = MediaQuery.of(context).size.width;
+                      final progress = width > 0
+                          ? (dx.abs() / width).clamp(0.0, 1.0)
+                          : 0.0;
+                      return Opacity(
+                        opacity: (1.0 - progress * 0.3).clamp(0.7, 1.0),
+                        child: Transform.translate(
+                          offset: Offset(dx, 0),
+                          child: Transform.scale(
+                            scale: 1.0 - progress * 0.07,
                             child: child,
                           ),
                         ),
                       );
                     },
-                    child: KeyedSubtree(
-                      key: ValueKey(_item.id),
-                      child: Center(child: _buildBody()),
-                    ),
-                  ),
-                ),
-              ),
-              if (_hasPrev && !_isFullscreen)
-                Positioned(
-                  left: 12,
-                  top: 0,
-                  bottom: 0,
-                  child: Center(
-                    child: AnimatedOpacity(
-                      opacity: _showControls ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 180),
-                      child: _navButton(
-                        icon: Icons.chevron_left_rounded,
-                        tooltip: 'Previous',
-                        onPressed: () => _goToIndex(_currentIndex - 1),
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 300),
+                      reverseDuration: const Duration(milliseconds: 240),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, animation) {
+                        if (_isStandaloneDoc) {
+                          return FadeTransition(
+                            opacity: animation,
+                            child: child,
+                          );
+                        }
+                        final isIncoming = child.key == ValueKey(_item.id);
+                        final offsetTween = isIncoming
+                            ? Tween<Offset>(
+                                begin: Offset(0.32 * _slideDirection, 0),
+                                end: Offset.zero,
+                              )
+                            : Tween<Offset>(
+                                begin: Offset(-0.32 * _slideDirection, 0),
+                                end: Offset.zero,
+                              );
+                        final scaleTween = Tween<double>(begin: 0.96, end: 1.0);
+                        return SlideTransition(
+                          position: offsetTween.animate(animation),
+                          child: FadeTransition(
+                            opacity: animation,
+                            child: ScaleTransition(
+                              scale: scaleTween.animate(animation),
+                              child: child,
+                            ),
+                          ),
+                        );
+                      },
+                      child: KeyedSubtree(
+                        key: ValueKey(_item.id),
+                        child: Center(child: _buildBody()),
                       ),
                     ),
                   ),
                 ),
-              if (_hasNext && !_isFullscreen)
-                Positioned(
-                  right: 12,
-                  top: 0,
-                  bottom: 0,
-                  child: Center(
-                    child: AnimatedOpacity(
-                      opacity: _showControls ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 180),
-                      child: _navButton(
-                        icon: Icons.chevron_right_rounded,
-                        tooltip: 'Next',
-                        onPressed: () => _goToIndex(_currentIndex + 1),
-                      ),
-                    ),
-                  ),
-                ),
-              if (!_isStandaloneDoc &&
-                  !_isVideo &&
-                  widget.items.length > 1 &&
-                  _showControls &&
-                  !_loading &&
-                  _error == null)
-                Positioned(
-                  bottom: 24,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
+                if (_hasPrev && !_isFullscreen)
+                  Positioned(
+                    left: 12,
+                    top: 0,
+                    bottom: 0,
                     child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 7,
+                      child: AnimatedOpacity(
+                        opacity: _showControls ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 180),
+                        child: _navButton(
+                          icon: Icons.chevron_left_rounded,
+                          tooltip: 'Previous',
+                          onPressed: () => _goToIndex(_currentIndex - 1),
                         ),
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.62),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.16),
+                      ),
+                    ),
+                  ),
+                if (_hasNext && !_isFullscreen)
+                  Positioned(
+                    right: 12,
+                    top: 0,
+                    bottom: 0,
+                    child: Center(
+                      child: AnimatedOpacity(
+                        opacity: _showControls ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 180),
+                        child: _navButton(
+                          icon: Icons.chevron_right_rounded,
+                          tooltip: 'Next',
+                          onPressed: () => _goToIndex(_currentIndex + 1),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (!_isStandaloneDoc &&
+                    !_isVideo &&
+                    widget.items.length > 1 &&
+                    _showControls &&
+                    !_loading &&
+                    _error == null)
+                  Positioned(
+                    bottom: 24,
+                    left: 0,
+                    right: 0,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 7,
                           ),
-                        ),
-                        child: Text(
-                          '${_currentIndex + 1} / ${widget.items.length}',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w600,
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.62),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.16),
+                            ),
+                          ),
+                          child: Text(
+                            '${_currentIndex + 1} / ${widget.items.length}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1030,8 +1148,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             Positioned(
               bottom: 32,
               child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
                 decoration: BoxDecoration(
                   color: Colors.black.withValues(alpha: 0.72),
                   borderRadius: BorderRadius.circular(20),
@@ -1082,10 +1202,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               const SizedBox(height: 12),
               ClipRRect(
                 borderRadius: BorderRadius.circular(6),
-                child: LinearProgressIndicator(
-                  value: progress,
-                  minHeight: 6,
-                ),
+                child: LinearProgressIndicator(value: progress, minHeight: 6),
               ),
               if (!_canStreamDirectly) ...[
                 const SizedBox(height: 8),
@@ -1119,12 +1236,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 _tooLargeSpreadsheet
                     ? Icons.table_chart_outlined
                     : (_tooLargePdf
-                        ? Icons.picture_as_pdf_outlined
-                        : (_tooLargeZip
-                            ? Icons.folder_zip_outlined
-                            : (_binaryTextFile
-                                ? Icons.description_outlined
-                                : Icons.error_outline_rounded))),
+                          ? Icons.picture_as_pdf_outlined
+                          : (_tooLargeZip
+                                ? Icons.folder_zip_outlined
+                                : (_binaryTextFile
+                                      ? Icons.description_outlined
+                                      : Icons.error_outline_rounded))),
                 color: isInfoNotice ? Colors.amberAccent : Colors.redAccent,
                 size: 56,
               ),
@@ -1133,12 +1250,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                 _tooLargeSpreadsheet
                     ? 'Spreadsheet is too large to open'
                     : (_tooLargePdf
-                        ? 'PDF is too large to open'
-                        : (_tooLargeZip
-                            ? 'Archive is too large to browse'
-                            : (_binaryTextFile
-                                ? 'Cannot preview binary file'
-                                : 'Could not preview media'))),
+                          ? 'PDF is too large to open'
+                          : (_tooLargeZip
+                                ? 'Archive is too large to browse'
+                                : (_binaryTextFile
+                                      ? 'Cannot preview binary file'
+                                      : 'Could not preview media'))),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
@@ -1187,35 +1304,22 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (_isAudio) {
-      final hasMultiple =
-          widget.items.where(MediaViewerScreen.isAudio).length > 1;
-      return Column(
-        children: [
-          Expanded(
-            child: AudioPreview(
-              item: _item,
-              streamUri: _streamUri,
-              file: _cachedFile,
-              isStreaming: _isStreaming,
-            ),
-          ),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: TextButton.icon(
-                style: TextButton.styleFrom(foregroundColor: Colors.white70),
-                onPressed: _playAudioInMiniPlayer,
-                icon: const Icon(Icons.picture_in_picture_alt_rounded, size: 18),
-                label: Text(
-                  hasMultiple
-                      ? 'Keep playing folder playlist in mini-player'
-                      : 'Keep playing in mini-player',
-                ),
-              ),
-            ),
-          ),
-        ],
+      return SizedBox.expand(
+        child: AudioPreview(
+          key: _audioPreviewKey,
+          item: _item,
+          onPositionChanged: (position) {
+            _audioPreviewPosition = position;
+          },
+          onPlayingChanged: (playing) {
+            if (mounted && _audioPreviewPlaying != playing) {
+              setState(() => _audioPreviewPlaying = playing);
+            }
+          },
+          streamUri: _streamUri,
+          file: _cachedFile,
+          isStreaming: _isStreaming,
+        ),
       );
     }
 
@@ -1223,8 +1327,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final preview = _textPreview;
       if (preview == null) {
         return const Center(
-          child: Text('No text loaded.',
-              style: TextStyle(color: Colors.white70)),
+          child: Text(
+            'No text loaded.',
+            style: TextStyle(color: Colors.white70),
+          ),
         );
       }
       return CodePreview(
@@ -1238,8 +1344,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final listing = _zipListing;
       if (file == null || listing == null) {
         return const Center(
-          child: Text('No archive loaded.',
-              style: TextStyle(color: Colors.white70)),
+          child: Text(
+            'No archive loaded.',
+            style: TextStyle(color: Colors.white70),
+          ),
         );
       }
       return ZipPreview(
@@ -1253,8 +1361,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final workbook = _workbook;
       if (workbook == null) {
         return const Center(
-          child: Text('No spreadsheet loaded.',
-              style: TextStyle(color: Colors.white70)),
+          child: Text(
+            'No spreadsheet loaded.',
+            style: TextStyle(color: Colors.white70),
+          ),
         );
       }
       return SpreadsheetPreview(workbook: workbook);
@@ -1264,8 +1374,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final file = _cachedFile;
       if (file == null) {
         return const Center(
-          child: Text('No PDF loaded.',
-              style: TextStyle(color: Colors.white70)),
+          child: Text(
+            'No PDF loaded.',
+            style: TextStyle(color: Colors.white70),
+          ),
         );
       }
       return Stack(
@@ -1276,9 +1388,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             controller: _pdfCtrl,
             params: PdfViewerParams(
               backgroundColor: const Color(0xFF141923),
-              pagePaintCallbacks: [
-                _pdfSearcher.pageTextMatchPaintCallback,
-              ],
+              pagePaintCallbacks: [_pdfSearcher.pageTextMatchPaintCallback],
               onViewerReady: (doc, _) {
                 if (mounted) {
                   setState(() {
@@ -1382,30 +1492,103 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       final file = _cachedFile;
       if (file == null) {
         return const Center(
-          child: Text('No image loaded.',
-              style: TextStyle(color: Colors.white70)),
+          child: Text(
+            'No image loaded.',
+            style: TextStyle(color: Colors.white70),
+          ),
         );
       }
       return GestureDetector(
         onTap: () => setState(() => _showControls = !_showControls),
         onDoubleTap: _toggleZoom,
-        child: InteractiveViewer(
-          transformationController: _zoomCtrl,
-          panEnabled: _isZoomed,
-          minScale: 0.6,
-          maxScale: 5.0,
-          child: Center(
-            child: Image.file(
-              file,
-              fit: BoxFit.contain,
-              gaplessPlayback: true,
-              cacheWidth: Platform.isAndroid ? 1600 : 2560,
-              errorBuilder: (_, error, _) => Text(
-                'Failed to render image: $error',
-                style: const TextStyle(color: Colors.redAccent),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            InteractiveViewer(
+              transformationController: _zoomCtrl,
+              panEnabled: _isZoomed,
+              minScale: 0.6,
+              maxScale: 5.0,
+              child: Center(
+                child: Image.file(
+                  file,
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                  cacheWidth: Platform.isAndroid ? 1600 : 2560,
+                  errorBuilder: (_, error, _) => Text(
+                    'Failed to render image: $error',
+                    style: const TextStyle(color: Colors.redAccent),
+                  ),
+                ),
               ),
             ),
-          ),
+            Positioned(
+              right: 16,
+              bottom: 16 + MediaQuery.of(context).viewPadding.bottom,
+              child: AnimatedOpacity(
+                opacity: _showControls ? 1 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: IgnorePointer(
+                  ignoring: !_showControls,
+                  child: ValueListenableBuilder<Matrix4>(
+                    valueListenable: _zoomCtrl,
+                    builder: (context, transform, _) {
+                      final scale = transform.getMaxScaleOnAxis();
+                      return Container(
+                        decoration: BoxDecoration(
+                          color: const Color(0xE610141A),
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Zoom out',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: scale > 0.6
+                                  ? () => _adjustImageZoom(0.8)
+                                  : null,
+                              icon: const Icon(Icons.remove_rounded),
+                            ),
+                            Tooltip(
+                              message: 'Reset zoom',
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(16),
+                                onTap: _resetImageZoom,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                    vertical: 10,
+                                  ),
+                                  child: Text(
+                                    '${(scale * 100).round()}%',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Zoom in',
+                              visualDensity: VisualDensity.compact,
+                              onPressed: scale < 5
+                                  ? () => _adjustImageZoom(1.25)
+                                  : null,
+                              icon: const Icon(Icons.add_rounded),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ],
         ),
       );
     }
@@ -1444,8 +1627,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         onControlsVisibilityChanged: (v) {
           if (mounted && _showControls != v) setState(() => _showControls = v);
         },
-        onOpenExternal:
-            (Platform.isLinux || Platform.isWindows) ? _openInSystemPlayer : null,
+        onOpenExternal: (Platform.isLinux || Platform.isWindows)
+            ? _openInSystemPlayer
+            : null,
       );
     }
 

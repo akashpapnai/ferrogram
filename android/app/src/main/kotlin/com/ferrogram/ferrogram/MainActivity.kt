@@ -2,6 +2,7 @@ package com.ferrogram.ferrogram
 
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.Context
@@ -13,6 +14,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.DragEvent
@@ -21,9 +23,13 @@ import android.view.ViewGroup
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
+import android.support.v4.media.session.MediaSessionCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import java.io.File
 import java.io.FileOutputStream
 import java.util.LinkedHashSet
@@ -34,14 +40,26 @@ class MainActivity : FlutterActivity() {
         private const val TAG = "FerroGramDrop"
         private const val DROP_CHANNEL = "com.ferrogram.ferrogram/android_drop"
         private const val BIOMETRIC_CHANNEL = "com.ferrogram.ferrogram/biometrics"
+        private const val MEDIA_CHANNEL = "com.ferrogram.ferrogram/media_session"
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
         private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
         private const val TRANSFER_NOTIFICATION_ID = 4102
+        private const val MEDIA_CHANNEL_ID = "ferrogram_media"
+        private const val MEDIA_NOTIFICATION_ID = 4103
+
+        @Volatile
+        private var mediaControlHandler: ((String, Long?) -> Unit)? = null
+
+        fun dispatchMediaControl(command: String?, positionMs: Long?) {
+            if (command != null) mediaControlHandler?.invoke(command, positionMs)
+        }
     }
 
     private var dropChannel: MethodChannel? = null
     private var dropHandlerReady = false
+    private var mediaSession: MediaSessionCompat? = null
+    private var mediaChannel: MethodChannel? = null
     private val pendingDroppedPaths = mutableListOf<String>()
     private val activeDragViews = mutableSetOf<Int>()
     private val activeEnteredViews = mutableSetOf<Int>()
@@ -206,6 +224,23 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        mediaChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            MEDIA_CHANNEL
+        ).also { channel ->
+            configureMediaSession(channel)
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "update" -> updateMediaSession(call, result)
+                    "clear" -> {
+                        clearMediaSession()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_RETAIN_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -278,6 +313,194 @@ class MainActivity : FlutterActivity() {
             }
         }
         dropChannel = channel
+    }
+
+    private fun configureMediaSession(channel: MethodChannel) {
+        mediaSession?.release()
+        mediaSession = MediaSessionCompat(this, "FerroGramMedia").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() = sendMediaCommand("play")
+                override fun onPause() = sendMediaCommand("pause")
+                override fun onSkipToNext() = sendMediaCommand("next")
+                override fun onSkipToPrevious() = sendMediaCommand("previous")
+                override fun onSeekTo(position: Long) =
+                    sendMediaCommand("seekTo", position)
+            })
+        }
+        mediaControlHandler = { command, position ->
+            sendMediaCommand(command, position)
+        }
+        createMediaNotificationChannel()
+    }
+
+    private fun sendMediaCommand(command: String, positionMs: Long? = null) {
+        val args = positionMs?.let { mapOf("positionMs" to it) }
+        runOnUiThread { mediaChannel?.invokeMethod(command, args) }
+    }
+
+    private fun updateMediaSession(call: MethodCall, result: MethodChannel.Result) {
+        val title = call.argument<String>("title")
+        if (title.isNullOrBlank()) {
+            result.error("BAD_ARGS", "Missing media title", null)
+            return
+        }
+        val positionMs = (call.argument<Number>("positionMs")?.toLong() ?: 0L)
+            .coerceAtLeast(0L)
+        val durationMs = (call.argument<Number>("durationMs")?.toLong() ?: 0L)
+            .coerceAtLeast(0L)
+        val isPlaying = call.argument<Boolean>("playing") ?: false
+        val hasPrevious = call.argument<Boolean>("hasPrevious") ?: false
+        val hasNext = call.argument<Boolean>("hasNext") ?: false
+        val session = mediaSession
+        if (session == null) {
+            result.error("NO_MEDIA_SESSION", "Media session is unavailable", null)
+            return
+        }
+
+        session.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "FerroGram")
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
+                .build()
+        )
+        var actions = PlaybackStateCompat.ACTION_PLAY or
+            PlaybackStateCompat.ACTION_PAUSE or
+            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SEEK_TO
+        if (hasPrevious) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+        if (hasNext) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+        session.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(actions)
+                .setState(
+                    if (isPlaying) PlaybackStateCompat.STATE_PLAYING
+                    else PlaybackStateCompat.STATE_PAUSED,
+                    positionMs,
+                    if (isPlaying) 1f else 0f,
+                    SystemClock.elapsedRealtime()
+                )
+                .build()
+        )
+        session.isActive = true
+        try {
+            showMediaNotification(title, isPlaying, hasPrevious, hasNext)
+            result.success(null)
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Unable to show media notification", e)
+            result.error("NOTIFICATION_DENIED", e.message, null)
+        }
+    }
+
+    private fun createMediaNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        manager.createNotificationChannel(
+            android.app.NotificationChannel(
+                MEDIA_CHANNEL_ID,
+                "Media playback",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Currently playing media"
+                setShowBadge(false)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            }
+        )
+    }
+
+    private fun showMediaNotification(
+        title: String,
+        isPlaying: Boolean,
+        hasPrevious: Boolean,
+        hasNext: Boolean
+    ) {
+        val session = mediaSession ?: return
+        val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val actions = mutableListOf<NotificationCompat.Action>()
+        if (hasPrevious) {
+            actions.add(
+                NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_media_previous,
+                    "Previous",
+                    mediaActionIntent("previous", 2, pendingIntentFlags)
+                ).build()
+            )
+        }
+        actions.add(
+            NotificationCompat.Action.Builder(
+                if (isPlaying) android.R.drawable.ic_media_pause
+                else android.R.drawable.ic_media_play,
+                if (isPlaying) "Pause" else "Play",
+                mediaActionIntent(if (isPlaying) "pause" else "play", 3, pendingIntentFlags)
+            ).build()
+        )
+        if (hasNext) {
+            actions.add(
+                NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_media_next,
+                    "Next",
+                    mediaActionIntent("next", 4, pendingIntentFlags)
+                ).build()
+            )
+        }
+        val builder = NotificationCompat.Builder(this, MEDIA_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText("FerroGram")
+            .setContentIntent(
+                PendingIntent.getActivity(this, 1, launchIntent, pendingIntentFlags)
+            )
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setOnlyAlertOnce(true)
+            .setOngoing(isPlaying)
+            .setSilent(true)
+        actions.forEach { builder.addAction(it) }
+        val compactActions = IntArray(actions.size.coerceAtMost(3)) { it }
+        val notification = builder
+            .setStyle(
+                androidx.media.app.NotificationCompat.MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    .setShowActionsInCompactView(*compactActions)
+            )
+            .build()
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        manager.notify(MEDIA_NOTIFICATION_ID, notification)
+    }
+
+    private fun mediaActionIntent(command: String, requestCode: Int, flags: Int): PendingIntent {
+        val intent = Intent(this, MediaControlReceiver::class.java)
+            .setAction("com.ferrogram.ferrogram.MEDIA_CONTROL")
+            .putExtra("command", command)
+        return PendingIntent.getBroadcast(this, requestCode, intent, flags)
+    }
+
+    private fun clearMediaSession() {
+        mediaSession?.apply {
+            isActive = false
+            setMetadata(null)
+            setPlaybackState(null)
+        }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        manager?.cancel(MEDIA_NOTIFICATION_ID)
+    }
+
+    override fun onDestroy() {
+        clearMediaSession()
+        mediaSession?.release()
+        mediaSession = null
+        mediaChannel = null
+        mediaControlHandler = null
+        super.onDestroy()
         attachDropListener()
     }
 
