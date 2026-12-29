@@ -3,9 +3,9 @@
 #include <d3d11.h>
 #include <flutter/encodable_value.h>
 #include <flutter/method_channel.h>
-#include <flutter/plugin_registrar_windows.h>
 #include <flutter/standard_method_codec.h>
-#include <flutter/texture_registrar.h>
+#include <flutter_plugin_registrar.h>
+#include <flutter_texture_registrar.h>
 #include <mfapi.h>
 #include <mfmediaengine.h>
 #include <wrl/client.h>
@@ -89,9 +89,33 @@ class MediaEngineNotify final : public IMFMediaEngineNotify {
   std::atomic<bool> has_error_{false};
 };
 
+struct PixelBufferState {
+  std::mutex mutex;
+  std::vector<uint8_t> rgba_pixels;
+  FlutterDesktopPixelBuffer pixel_buffer{};
+};
+
+const FlutterDesktopPixelBuffer* CopyPixelBufferCallback(size_t /*width*/,
+                                                         size_t /*height*/,
+                                                         void* user_data) {
+  auto* state = static_cast<PixelBufferState*>(user_data);
+  if (!state) return nullptr;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  if (state->pixel_buffer.buffer == nullptr ||
+      state->pixel_buffer.width == 0 || state->pixel_buffer.height == 0) {
+    return nullptr;
+  }
+  return &state->pixel_buffer;
+}
+
+void ReleasePixelBufferState(void* user_data) {
+  delete static_cast<PixelBufferState*>(user_data);
+}
+
 class WinVideoInstance {
  public:
-  WinVideoInstance(int64_t player_id, flutter::TextureRegistrar* registrar)
+  WinVideoInstance(int64_t player_id,
+                   FlutterDesktopTextureRegistrarRef registrar)
       : player_id_(player_id), registrar_(registrar) {}
 
   ~WinVideoInstance() { Dispose(); }
@@ -168,18 +192,19 @@ class WinVideoInstance {
       return false;
     }
 
-    texture_ = std::make_unique<flutter::TextureVariant>(
-        flutter::PixelBufferTexture(
-            [this](size_t /*width*/,
-                   size_t /*height*/) -> const FlutterDesktopPixelBuffer* {
-              std::lock_guard<std::mutex> lock(frame_mutex_);
-              if (pixel_buffer_.buffer == nullptr ||
-                  pixel_buffer_.width == 0 || pixel_buffer_.height == 0) {
-                return nullptr;
-              }
-              return &pixel_buffer_;
-            }));
-    texture_id_ = registrar_->RegisterTexture(texture_.get());
+    pixel_state_ = new PixelBufferState();
+    FlutterDesktopTextureInfo texture_info{};
+    texture_info.type = kFlutterDesktopPixelBufferTexture;
+    texture_info.pixel_buffer_config.callback = CopyPixelBufferCallback;
+    texture_info.pixel_buffer_config.user_data = pixel_state_;
+    texture_id_ = FlutterDesktopTextureRegistrarRegisterExternalTexture(
+        registrar_, &texture_info);
+    if (texture_id_ < 0) {
+      delete pixel_state_;
+      pixel_state_ = nullptr;
+      if (out_error) *out_error = "Failed to register external video texture.";
+      return false;
+    }
 
     engine_->SetAutoPlay(TRUE);
     engine_->Play();
@@ -288,10 +313,17 @@ class WinVideoInstance {
       engine_.Reset();
     }
     if (texture_id_ >= 0 && registrar_) {
-      registrar_->UnregisterTexture(texture_id_);
+      // Flutter invokes ReleasePixelBufferState once the raster thread finishes
+      // accessing the texture, preventing use-after-free during teardown.
+      PixelBufferState* state_to_release = pixel_state_;
+      pixel_state_ = nullptr;
+      FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+          registrar_, texture_id_, ReleasePixelBufferState, state_to_release);
       texture_id_ = -1;
+    } else if (pixel_state_) {
+      delete pixel_state_;
+      pixel_state_ = nullptr;
     }
-    texture_.reset();
     render_tex_.Reset();
     staging_tex_.Reset();
     dxgi_manager_.Reset();
@@ -368,15 +400,17 @@ class WinVideoInstance {
                   }
                 }
                 d3d_context_->Unmap(staging_tex_.Get(), 0);
-                {
-                  std::lock_guard<std::mutex> lock(frame_mutex_);
-                  rgba_pixels_.swap(rgba);
-                  pixel_buffer_.buffer = rgba_pixels_.data();
-                  pixel_buffer_.width = w;
-                  pixel_buffer_.height = h;
+                if (pixel_state_) {
+                  std::lock_guard<std::mutex> lock(pixel_state_->mutex);
+                  pixel_state_->rgba_pixels.swap(rgba);
+                  pixel_state_->pixel_buffer.buffer =
+                      pixel_state_->rgba_pixels.data();
+                  pixel_state_->pixel_buffer.width = w;
+                  pixel_state_->pixel_buffer.height = h;
                 }
                 if (texture_id_ >= 0 && registrar_) {
-                  registrar_->MarkTextureFrameAvailable(texture_id_);
+                  FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+                      registrar_, texture_id_);
                 }
               }
             }
@@ -388,7 +422,7 @@ class WinVideoInstance {
   }
 
   int64_t player_id_ = -1;
-  flutter::TextureRegistrar* registrar_ = nullptr;
+  FlutterDesktopTextureRegistrarRef registrar_ = nullptr;
   bool mf_started_ = false;
   std::atomic<bool> running_{false};
   std::atomic<bool> disposed_{false};
@@ -404,17 +438,14 @@ class WinVideoInstance {
   UINT tex_width_ = 0;
   UINT tex_height_ = 0;
 
-  std::unique_ptr<flutter::TextureVariant> texture_;
   int64_t texture_id_ = -1;
-  std::mutex frame_mutex_;
-  std::vector<uint8_t> rgba_pixels_;
-  FlutterDesktopPixelBuffer pixel_buffer_{};
+  PixelBufferState* pixel_state_ = nullptr;
 };
 
 class DesktopVideoManager {
  public:
   DesktopVideoManager(flutter::BinaryMessenger* messenger,
-                      flutter::TextureRegistrar* registrar)
+                      FlutterDesktopTextureRegistrarRef registrar)
       : registrar_(registrar) {
     channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
         messenger, "com.ferrogram.ferrogram/desktop_video",
@@ -526,7 +557,7 @@ class DesktopVideoManager {
     }
   }
 
-  flutter::TextureRegistrar* registrar_ = nullptr;
+  FlutterDesktopTextureRegistrarRef registrar_ = nullptr;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   int64_t next_id_ = 1;
   std::map<int64_t, std::unique_ptr<WinVideoInstance>> players_;
@@ -539,12 +570,12 @@ std::unique_ptr<DesktopVideoManager> g_manager;
 void RegisterDesktopVideoPlayer(flutter::FlutterEngine* engine) {
   if (!engine) return;
   auto* registrar_ref = engine->GetRegistrarForPlugin("FerroGramDesktopVideo");
-  auto* registrar =
-      flutter::PluginRegistrarManager::GetInstance()
-          ->GetRegistrar<flutter::PluginRegistrarWindows>(registrar_ref);
-  if (!registrar) return;
-  g_manager = std::make_unique<DesktopVideoManager>(
-      registrar->messenger(), registrar->texture_registrar());
+  if (!registrar_ref) return;
+  auto* texture_registrar =
+      FlutterDesktopRegistrarGetTextureRegistrar(registrar_ref);
+  if (!texture_registrar) return;
+  g_manager = std::make_unique<DesktopVideoManager>(engine->messenger(),
+                                                    texture_registrar);
 }
 
 void ShutdownDesktopVideoPlayer() {
