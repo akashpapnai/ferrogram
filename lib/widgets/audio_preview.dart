@@ -6,8 +6,10 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 
 import '../models/drive_item.dart';
+import '../services/audio_playback_service.dart';
 import '../services/format_utils.dart';
 import '../services/media_session_service.dart';
+import '../services/music_metadata_service.dart';
 
 /// Cross-platform inline audio player supporting direct HTTP Range streaming
 /// (both unencrypted and AES-256-GCM encrypted streams via `MediaStreamServer`)
@@ -21,6 +23,7 @@ class AudioPreview extends StatefulWidget {
     this.streamUri,
     this.file,
     this.isStreaming = false,
+    this.metadataService,
   });
 
   final DriveItem item;
@@ -29,6 +32,7 @@ class AudioPreview extends StatefulWidget {
   final Uri? streamUri;
   final File? file;
   final bool isStreaming;
+  final MusicMetadataService? metadataService;
 
   @override
   AudioPreviewState createState() => AudioPreviewState();
@@ -39,6 +43,8 @@ class AudioPreviewState extends State<AudioPreview> {
   final List<StreamSubscription<dynamic>> _subs = [];
   late final String _mediaSessionOwner =
       'audio-preview-${identityHashCode(this)}';
+  late final Future<void> Function() _pauseCallback = _pauseIfPlaying;
+  late final VoidCallback _unregisterPauseListener;
 
   PlayerState _state = PlayerState.stopped;
   Duration _position = Duration.zero;
@@ -50,15 +56,26 @@ class AudioPreviewState extends State<AudioPreview> {
   bool _loading = true;
   String? _error;
 
+  MusicMetadataService get _metadataService =>
+      widget.metadataService ?? MusicMetadataService.instance;
+
   Duration get position => _position;
 
   Future<void> pauseForHandoff() async {
     await _player.pause();
   }
 
+  Future<void> _pauseIfPlaying() async {
+    if (_state == PlayerState.playing) {
+      await _player.pause();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _unregisterPauseListener =
+        AudioPlaybackService.registerPauseListener(_pauseCallback);
     _subs.add(
       _player.onPlayerStateChanged.listen((s) {
         if (mounted) setState(() => _state = s);
@@ -91,6 +108,7 @@ class AudioPreviewState extends State<AudioPreview> {
       }),
     );
     _startPlayback();
+    _metadataService.prefetch(widget.item.name);
   }
 
   Future<void> _syncMediaSession() async {
@@ -101,7 +119,10 @@ class AudioPreviewState extends State<AudioPreview> {
       duration: _duration,
       playing: _state == PlayerState.playing,
       onPlay: () async {
-        if (_state != PlayerState.playing) await _player.resume();
+        if (_state != PlayerState.playing) {
+          await AudioPlaybackService.pauseAllExcept(_pauseCallback);
+          await _player.resume();
+        }
       },
       onPause: () async {
         if (_state == PlayerState.playing) await _player.pause();
@@ -118,6 +139,9 @@ class AudioPreviewState extends State<AudioPreview> {
       });
       final uri = widget.streamUri;
       final file = widget.file;
+      if (uri != null || file != null) {
+        await AudioPlaybackService.pauseAllExcept(_pauseCallback);
+      }
       if (uri != null) {
         await _player.play(
           UrlSource(uri.toString(), mimeType: widget.item.mimeType),
@@ -142,6 +166,7 @@ class AudioPreviewState extends State<AudioPreview> {
       if (_state == PlayerState.playing) {
         await _player.pause();
       } else {
+        await AudioPlaybackService.pauseAllExcept(_pauseCallback);
         if (_state == PlayerState.completed ||
             (_duration > Duration.zero && _position >= _duration)) {
           await _player.seek(Duration.zero);
@@ -189,6 +214,7 @@ class AudioPreviewState extends State<AudioPreview> {
 
   @override
   void dispose() {
+    _unregisterPauseListener();
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -199,85 +225,145 @@ class AudioPreviewState extends State<AudioPreview> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final accent = theme.colorScheme.primary;
-    final isDark = theme.brightness == Brightness.dark;
-    final maxMs = _duration.inMilliseconds > 0
-        ? _duration.inMilliseconds.toDouble()
-        : 1.0;
-    final currentMs = _dragging
-        ? _dragValue.clamp(0.0, maxMs)
-        : _position.inMilliseconds.toDouble().clamp(0.0, maxMs);
-    final isPlaying = _state == PlayerState.playing;
+    return ListenableBuilder(
+      listenable: _metadataService,
+      builder: (context, _) {
+        final meta =
+            _metadataService.cachedFor(widget.item.name) ??
+            _metadataService.fallbackFor(widget.item.name);
+        final theme = Theme.of(context);
+        final accent = theme.colorScheme.primary;
+        final isDark = theme.brightness == Brightness.dark;
+        final maxMs = _duration.inMilliseconds > 0
+            ? _duration.inMilliseconds.toDouble()
+            : 1.0;
+        final currentMs = _dragging
+            ? _dragValue.clamp(0.0, maxMs)
+            : _position.inMilliseconds.toDouble().clamp(0.0, maxMs);
+        final isPlaying = _state == PlayerState.playing;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final wide = constraints.maxWidth >= 740;
-        final artworkSize = math
-            .min(
-              math.min(
-                constraints.maxWidth * (wide ? 0.38 : 0.72),
-                constraints.maxHeight * (wide ? 0.72 : 0.38),
-              ),
-              340.0,
-            )
-            .clamp(168.0, 340.0)
-            .toDouble();
-        final artwork = _buildArtwork(artworkSize, accent, isPlaying);
-        final panel = _buildControlPanel(
-          context,
-          accent: accent,
-          isPlaying: isPlaying,
-          maxMs: maxMs,
-          currentMs: currentMs,
-          wide: wide,
-        );
-
-        return DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: RadialGradient(
-              center: const Alignment(0, -0.8),
-              radius: 1.45,
-              colors: [
-                accent.withValues(alpha: isDark ? 0.19 : 0.1),
-                theme.scaffoldBackgroundColor,
-              ],
-            ),
-          ),
-          child: SafeArea(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1120),
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.symmetric(
-                    horizontal: wide ? 44 : 22,
-                    vertical: wide ? 24 : 20,
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final wide = constraints.maxWidth >= 740;
+            final artworkSize = math
+                .min(
+                  math.min(
+                    constraints.maxWidth * (wide ? 0.38 : 0.72),
+                    constraints.maxHeight * (wide ? 0.72 : 0.38),
                   ),
-                  child: wide
-                      ? Row(
-                          children: [
-                            Expanded(flex: 5, child: Center(child: artwork)),
-                            const SizedBox(width: 56),
-                            Expanded(flex: 6, child: panel),
-                          ],
-                        )
-                      : Column(
-                          children: [
-                            artwork,
-                            const SizedBox(height: 28),
-                            panel,
-                          ],
-                        ),
+                  340.0,
+                )
+                .clamp(168.0, 340.0)
+                .toDouble();
+            final artwork = _buildArtwork(
+              artworkSize,
+              accent,
+              isPlaying,
+              artworkUrl: meta.artworkUrl,
+            );
+            final panel = _buildControlPanel(
+              context,
+              accent: accent,
+              isPlaying: isPlaying,
+              maxMs: maxMs,
+              currentMs: currentMs,
+              wide: wide,
+              meta: meta,
+            );
+
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: RadialGradient(
+                  center: const Alignment(0, -0.8),
+                  radius: 1.45,
+                  colors: [
+                    accent.withValues(alpha: isDark ? 0.19 : 0.1),
+                    theme.scaffoldBackgroundColor,
+                  ],
                 ),
               ),
-            ),
-          ),
+              child: SafeArea(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1120),
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: wide ? 44 : 22,
+                        vertical: wide ? 24 : 20,
+                      ),
+                      child: wide
+                          ? Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Expanded(
+                                  flex: 5,
+                                  child: Center(child: artwork),
+                                ),
+                                const SizedBox(width: 56),
+                                Expanded(flex: 6, child: panel),
+                              ],
+                            )
+                          : Column(
+                              children: [
+                                artwork,
+                                const SizedBox(height: 28),
+                                panel,
+                              ],
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
         );
       },
     );
   }
 
-  Widget _buildArtwork(double size, Color accent, bool isPlaying) {
+  Widget _buildArtwork(
+    double size,
+    Color accent,
+    bool isPlaying, {
+    String? artworkUrl,
+  }) {
+    if (artworkUrl != null && artworkUrl.isNotEmpty) {
+      return SizedBox.square(
+        dimension: size,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(26),
+            boxShadow: [
+              BoxShadow(
+                color: accent.withValues(alpha: 0.28),
+                blurRadius: 38,
+                offset: const Offset(0, 18),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(26),
+            child: Image.network(
+              artworkUrl,
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              frameBuilder: (context, child, frame, wasSync) {
+                if (wasSync || frame != null) return child;
+                return _buildDefaultArtwork(size, accent, isPlaying);
+              },
+              errorBuilder: (_, _, _) =>
+                  _buildDefaultArtwork(size, accent, isPlaying),
+            ),
+          ),
+        ),
+      );
+    }
+    return _buildDefaultArtwork(size, accent, isPlaying);
+  }
+
+  Widget _buildDefaultArtwork(double size, Color accent, bool isPlaying) {
     return SizedBox.square(
       dimension: size,
       child: DecoratedBox(
@@ -397,6 +483,7 @@ class AudioPreviewState extends State<AudioPreview> {
     required double maxMs,
     required double currentMs,
     required bool wide,
+    required MusicMetadata meta,
   }) {
     final theme = Theme.of(context);
     final alignment = wide
@@ -459,6 +546,18 @@ class AudioPreviewState extends State<AudioPreview> {
             letterSpacing: -0.7,
           ),
         ),
+        if (meta.artist != null && meta.artist!.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text(
+            meta.album != null && meta.album!.isNotEmpty
+                ? '${meta.artist!}  •  ${meta.album!}'
+                : meta.artist!,
+            textAlign: textAlign,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(color: muted),
+          ),
+        ],
         const SizedBox(height: 12),
         Wrap(
           alignment: wide ? WrapAlignment.start : WrapAlignment.center,

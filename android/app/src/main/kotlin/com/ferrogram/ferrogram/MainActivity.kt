@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
@@ -43,6 +44,7 @@ class MainActivity : FlutterActivity() {
         private const val MEDIA_CHANNEL = "com.ferrogram.ferrogram/media_session"
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
         private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
+        private const val SCREEN_LOCK_CHANNEL = "com.ferrogram.ferrogram/screen_lock"
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
         private const val TRANSFER_NOTIFICATION_ID = 4102
         private const val MEDIA_CHANNEL_ID = "ferrogram_media"
@@ -60,6 +62,17 @@ class MainActivity : FlutterActivity() {
     private var dropHandlerReady = false
     private var mediaSession: MediaSessionCompat? = null
     private var mediaChannel: MethodChannel? = null
+    private var screenLockChannel: MethodChannel? = null
+    private var screenLockedSinceClear = false
+    private var screenOffReceiverRegistered = false
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                screenLockedSinceClear = true
+                runOnUiThread { screenLockChannel?.invokeMethod("onScreenLocked", null) }
+            }
+        }
+    }
     private val pendingDroppedPaths = mutableListOf<String>()
     private val activeDragViews = mutableSetOf<Int>()
     private val activeEnteredViews = mutableSetOf<Int>()
@@ -313,6 +326,47 @@ class MainActivity : FlutterActivity() {
             }
         }
         dropChannel = channel
+
+        screenLockChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SCREEN_LOCK_CHANNEL
+        ).also { lockChannel ->
+            lockChannel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "consumeScreenLocked" -> {
+                        val locked = screenLockedSinceClear
+                        screenLockedSinceClear = false
+                        result.success(locked)
+                    }
+                    "clearPending" -> {
+                        screenLockedSinceClear = false
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        registerScreenOffReceiver()
+    }
+
+    private fun registerScreenOffReceiver() {
+        if (screenOffReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenOffReceiver, filter)
+        }
+        screenOffReceiverRegistered = true
+    }
+
+    private fun unregisterScreenOffReceiver() {
+        if (!screenOffReceiverRegistered) return
+        try {
+            unregisterReceiver(screenOffReceiver)
+        } catch (_: Exception) {
+        }
+        screenOffReceiverRegistered = false
     }
 
     private fun configureMediaSession(channel: MethodChannel) {
@@ -495,13 +549,14 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        unregisterScreenOffReceiver()
+        screenLockChannel = null
         clearMediaSession()
         mediaSession?.release()
         mediaSession = null
         mediaChannel = null
         mediaControlHandler = null
         super.onDestroy()
-        attachDropListener()
     }
 
     override fun onPostCreate(savedInstanceState: Bundle?) {

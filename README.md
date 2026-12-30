@@ -9,7 +9,7 @@ No backend server. No analytics. No ads. Your files stay between your device and
 - **Cross-Platform Flutter App** — Android, iOS, Linux, macOS, and Windows from one codebase.
 - **Direct Telegram Integration via TDLib** — Powered by [`tdlib`](https://pub.dev/packages/tdlib) (`libtdjson`). Bring your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
 - **Full Auth Flow** — Supports phone number, OTP verification, 2FA cloud passwords, and private storage channel selection.
-- **Chunked Transfers & Background Support** — Uploads unencrypted files natively up to Telegram's per-document limit (splitting larger files into chunks), chunks encrypted uploads at 32 MB, tracks live progress, deduplicates by SHA-256, and uses a foreground service on Android (`flutter_foreground_task`).
+- **Chunked Transfers & Background Support** — Uploads unencrypted files natively up to Telegram's per-document limit (splitting larger files into chunks), chunks encrypted uploads at 32 MB, tracks live progress, deduplicates by SHA-256, uses a foreground service on Android (`flutter_foreground_task`), and keeps desktop transfers active when the window is closed to the system tray.
 - **Optional AES-256-GCM Encryption & App Lock** — Encrypts chunks and synced index snapshots locally using PBKDF2-HMAC-SHA256 derived keys (`FGEM` binary envelope), with optional PIN-based app lock.
 - **Rich Media & File Previews** —
   - **Images** with cached thumbnails, pinch/double-tap zoom, and swipe gallery navigation.
@@ -23,6 +23,20 @@ No backend server. No analytics. No ads. Your files stay between your device and
 - **Serverless Multi-Device Sync** — 2-way timestamp-based merge with deletion tombstones, backed by a pinned snapshot message in your Telegram channel plus manual JSON index export.
 - **Adaptive Material 3 UI** — Dark/light themes, selectable accent themes, desktop sidebar + mobile drawer, grid/list views, and live transfers queue.
 
+## Desktop MCP Integration
+
+FerroGram can expose a local, read-only MCP server to compatible AI clients on Linux, macOS, and Windows:
+
+1. Open **Settings → MCP Integration** and enable the server.
+2. Configure your MCP client to use the Streamable HTTP endpoint shown in Settings and send the copied token as an `Authorization: Bearer <token>` header.
+3. Keep FerroGram running while using the connection. Closing its desktop window hides it to the system tray, so MCP remains available.
+
+The server listens only on `127.0.0.1`. It provides `search_files`, `list_folder`, and `get_file_metadata`; it does not expose file contents or write/delete operations. Requests are denied while FerroGram is app-locked, and contents within locked vault folders are hidden. The bearer token is stored in OS secure storage (with the app's existing Linux secure-preferences fallback). Treat it as a password and do not share it.
+
+To revoke a token, use **Revoke bearer token** in **Settings → MCP Integration** and confirm. FerroGram immediately invalidates the old token and generates a replacement; update your MCP client using the new token.
+
+On desktop, closing the window keeps FerroGram running in the system tray so transfers and MCP can continue. Select **Open FerroGram** from the tray menu to restore the window, or **Quit FerroGram** to stop the app and its background services. Tray icons on Linux GNOME require the AppIndicator extension.
+
 ## Getting Started
 
 ### 1. Get Telegram API Credentials
@@ -31,10 +45,10 @@ No backend server. No analytics. No ads. Your files stay between your device and
 3. Copy your `api_id` and `api_hash` (entered inside the app during onboarding; stored locally in your OS secure storage).
 
 ### 2. Prerequisites (Linux Desktop)
-Linux builds require GTK 3 and GStreamer 1.0 development headers for native inline video playback (and `audioplayers_linux`):
+Linux builds require GTK 3, Ayatana AppIndicator, and GStreamer 1.0 development headers for system-tray support, native inline video playback, and `audioplayers_linux`:
 
 ```bash
-sudo apt install libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+sudo apt install libgtk-3-dev libayatana-appindicator3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 ```
 
 ### 3. Run Locally

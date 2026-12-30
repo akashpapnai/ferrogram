@@ -28,6 +28,7 @@ import '../services/desktop_notify_service.dart';
 import '../services/format_utils.dart';
 import '../services/index_merge_service.dart';
 import '../services/media_stream_server.dart';
+import '../services/mcp_server_service.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
 import '../services/thumbnail_service.dart';
@@ -44,12 +45,12 @@ class DriveController extends ChangeNotifier {
     CryptoService? cryptoService,
     BackgroundTransferService? backgroundService,
     PreloadedPrefs? initialPrefs,
-  })  : _telegram = telegramService ?? TelegramService(),
-        _db = databaseService ?? DatabaseService(),
-        _prefs = prefsService ?? SecurePrefsService(),
-        _crypto = cryptoService ?? CryptoService(),
-        _background = backgroundService ?? BackgroundTransferService(),
-        _hasPreloadedPrefs = initialPrefs != null {
+  }) : _telegram = telegramService ?? TelegramService(),
+       _db = databaseService ?? DatabaseService(),
+       _prefs = prefsService ?? SecurePrefsService(),
+       _crypto = cryptoService ?? CryptoService(),
+       _background = backgroundService ?? BackgroundTransferService(),
+       _hasPreloadedPrefs = initialPrefs != null {
     if (initialPrefs != null) {
       _themeMode = initialPrefs.themeMode;
       _accentTheme = initialPrefs.accentTheme;
@@ -66,13 +67,16 @@ class DriveController extends ChangeNotifier {
       _hasAppLockPin = initialPrefs.hasAppLockPin;
       _biometricUnlockEnabled = initialPrefs.biometricUnlockEnabled;
       _desktopNotify.enabled = initialPrefs.desktopNotificationsEnabled;
-      _bandwidthLimiter.updateConfig(TransferScheduleConfig(
-        maxUploadBytesPerSec: initialPrefs.maxUploadBytesPerSec,
-        maxDownloadBytesPerSec: initialPrefs.maxDownloadBytesPerSec,
-        scheduleEnabled: initialPrefs.transferScheduleEnabled,
-        startHour: initialPrefs.transferScheduleStartHour,
-        endHour: initialPrefs.transferScheduleEndHour,
-      ));
+      _mcpServerEnabled = initialPrefs.mcpServerEnabled;
+      _bandwidthLimiter.updateConfig(
+        TransferScheduleConfig(
+          maxUploadBytesPerSec: initialPrefs.maxUploadBytesPerSec,
+          maxDownloadBytesPerSec: initialPrefs.maxDownloadBytesPerSec,
+          scheduleEnabled: initialPrefs.transferScheduleEnabled,
+          startHour: initialPrefs.transferScheduleStartHour,
+          endHour: initialPrefs.transferScheduleEndHour,
+        ),
+      );
       _vaultService.loadFromJson(initialPrefs.vaultFoldersJson);
     }
     _telegram.onRemoteIndexUpdated = (hintMessageId) {
@@ -98,6 +102,12 @@ class DriveController extends ChangeNotifier {
     getChannel: () => _session?.channel,
     crypto: _crypto,
     getPassphrase: () => _passphrase,
+  );
+  late final McpServerService _mcpServer = McpServerService(
+    searchFiles: _mcpSearchFiles,
+    listFolder: _mcpListFolder,
+    getFileMetadata: _mcpGetFileMetadata,
+    canAccessDrive: () => _mcpAccessUnlocked && isReady,
   );
   final Uuid _uuid = const Uuid();
 
@@ -143,6 +153,10 @@ class DriveController extends ChangeNotifier {
   int _appLockTimeoutSeconds = 60;
   bool _hasAppLockPin = false;
   bool _biometricUnlockEnabled = false;
+  bool _mcpServerEnabled = false;
+  bool _mcpAccessUnlocked = false;
+  String? _mcpAccessToken;
+  String? _mcpServerError;
   DateTime? _lastTrashPurgeAt;
   int _trashCount = 0;
   int _starredCount = 0;
@@ -156,6 +170,7 @@ class DriveController extends ChangeNotifier {
   StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
 
   final List<TransferTask> _transfers = [];
+
   /// Fires at most every ~120 ms during active transfers so progress bars and
   /// speed readouts update smoothly without rebuilding the entire file grid.
   final ValueNotifier<int> transfersTick = ValueNotifier<int>(0);
@@ -172,7 +187,8 @@ class DriveController extends ChangeNotifier {
   // Bound peak memory when encrypting/decrypting large multi-file batches.
   static const int _maxConcurrentEncryptedChunks = 2;
   int _activeEncryptedChunks = 0;
-  final Queue<Completer<void>> _encryptedChunkWaiters = Queue<Completer<void>>();
+  final Queue<Completer<void>> _encryptedChunkWaiters =
+      Queue<Completer<void>>();
   Future<void> _encryptionQueue = Future.value();
 
   @override
@@ -278,6 +294,13 @@ class DriveController extends ChangeNotifier {
   bool get hasAppLockPin => _hasAppLockPin;
   bool get biometricUnlockEnabled => _biometricUnlockEnabled;
   bool get desktopNotificationsEnabled => _desktopNotify.enabled;
+  bool get supportsMcpServer =>
+      Platform.isLinux || Platform.isMacOS || Platform.isWindows;
+  bool get mcpServerEnabled => _mcpServerEnabled;
+  bool get mcpServerRunning => _mcpServer.isRunning;
+  String? get mcpAccessToken => _mcpAccessToken;
+  String? get mcpServerError => _mcpServerError;
+  String get mcpServerEndpoint => _mcpServer.endpoint;
   TransferScheduleConfig get transferScheduleConfig => _bandwidthLimiter.config;
   bool isVaultFolder(String folderId) => _vaultService.isVaultFolder(folderId);
   bool isVaultUnlocked(String folderId) => _vaultService.isUnlocked(folderId);
@@ -307,35 +330,42 @@ class DriveController extends ChangeNotifier {
         DriveFilter.all => true,
         DriveFilter.encrypted => item.encrypted,
         DriveFilter.offline => item.pinnedOffline,
-        DriveFilter.images => StorageCategory.classify(
-              mimeType: item.mimeType,
-              fileName: item.name,
-            ) ==
-            StorageCategory.images,
-        DriveFilter.videos => StorageCategory.classify(
-              mimeType: item.mimeType,
-              fileName: item.name,
-            ) ==
-            StorageCategory.videos,
-        DriveFilter.audio => StorageCategory.classify(
-              mimeType: item.mimeType,
-              fileName: item.name,
-            ) ==
-            StorageCategory.audio,
-        DriveFilter.documents => StorageCategory.classify(
-              mimeType: item.mimeType,
-              fileName: item.name,
-            ) ==
-            StorageCategory.documents,
-        DriveFilter.archives => StorageCategory.classify(
-              mimeType: item.mimeType,
-              fileName: item.name,
-            ) ==
-            StorageCategory.archives,
+        DriveFilter.images =>
+          StorageCategory.classify(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              ) ==
+              StorageCategory.images,
+        DriveFilter.videos =>
+          StorageCategory.classify(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              ) ==
+              StorageCategory.videos,
+        DriveFilter.audio =>
+          StorageCategory.classify(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              ) ==
+              StorageCategory.audio,
+        DriveFilter.documents =>
+          StorageCategory.classify(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              ) ==
+              StorageCategory.documents,
+        DriveFilter.archives =>
+          StorageCategory.classify(
+                mimeType: item.mimeType,
+                fileName: item.name,
+              ) ==
+              StorageCategory.archives,
       };
     }).toList();
 
-    if (preserveRecentOrder && sortField == DriveSortField.updatedAt && !sortAscending) {
+    if (preserveRecentOrder &&
+        sortField == DriveSortField.updatedAt &&
+        !sortAscending) {
       return filtered;
     }
 
@@ -348,7 +378,9 @@ class DriveController extends ChangeNotifier {
 
     int compareByField(DriveItem a, DriveItem b) {
       var cmp = switch (sortField) {
-        DriveSortField.name => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        DriveSortField.name => a.name.toLowerCase().compareTo(
+          b.name.toLowerCase(),
+        ),
         DriveSortField.updatedAt => a.updatedAt.compareTo(b.updatedAt),
         DriveSortField.size => a.size.compareTo(b.size),
         DriveSortField.type => extOf(a).compareTo(extOf(b)),
@@ -423,13 +455,16 @@ class DriveController extends ChangeNotifier {
         _hasAppLockPin = prefs.hasAppLockPin;
         _biometricUnlockEnabled = prefs.biometricUnlockEnabled;
         _desktopNotify.enabled = prefs.desktopNotificationsEnabled;
-        _bandwidthLimiter.updateConfig(TransferScheduleConfig(
-          maxUploadBytesPerSec: prefs.maxUploadBytesPerSec,
-          maxDownloadBytesPerSec: prefs.maxDownloadBytesPerSec,
-          scheduleEnabled: prefs.transferScheduleEnabled,
-          startHour: prefs.transferScheduleStartHour,
-          endHour: prefs.transferScheduleEndHour,
-        ));
+        _mcpServerEnabled = prefs.mcpServerEnabled;
+        _bandwidthLimiter.updateConfig(
+          TransferScheduleConfig(
+            maxUploadBytesPerSec: prefs.maxUploadBytesPerSec,
+            maxDownloadBytesPerSec: prefs.maxDownloadBytesPerSec,
+            scheduleEnabled: prefs.transferScheduleEnabled,
+            startHour: prefs.transferScheduleStartHour,
+            endHour: prefs.transferScheduleEndHour,
+          ),
+        );
         _vaultService.loadFromJson(prefs.vaultFoldersJson);
       }
       _session = await _prefs.loadSession();
@@ -439,8 +474,7 @@ class DriveController extends ChangeNotifier {
         if (TelegramService.isLegacyMtprotoSession(_session)) {
           // One-time migration from legacy pure-Dart `tg` session to native TDLib.
           _authStep = AuthStep.credentials;
-          _statusMessage =
-              'FerroGram upgraded to native TDLib for faster, smoother transfers. Please sign in once again (your files in Telegram are safe).';
+          _statusMessage = 'FerroGram upgraded to native TDLib for faster, smoother transfers. Please sign in once again (your files in Telegram are safe).';
         } else if (_session!.hasChannel) {
           _authStep = AuthStep.ready;
           await _reloadItems();
@@ -458,8 +492,182 @@ class DriveController extends ChangeNotifier {
       _error = e.toString();
     } finally {
       _initializing = false;
+      if (_mcpServerEnabled && isReady && supportsMcpServer) {
+        try {
+          await _startMcpServer();
+        } catch (e) {
+          _mcpServerError = e.toString();
+          _mcpServerEnabled = false;
+          try {
+            await _prefs.saveMcpServerEnabled(false);
+          } catch (saveError) {
+            _mcpServerError =
+                '$e\nCould not save the disabled MCP setting: $saveError';
+          }
+        }
+      }
       notifyListeners();
     }
+  }
+
+  Future<void> setMcpServerEnabled(bool enabled) async {
+    if (!supportsMcpServer) {
+      throw UnsupportedError('FerroGram MCP is available on desktop only.');
+    }
+    if (enabled && _mcpServerEnabled && _mcpServer.isRunning) {
+      return;
+    }
+    if (!enabled) {
+      await _mcpServer.stop();
+      _mcpServerEnabled = false;
+      _mcpServerError = null;
+      await _prefs.saveMcpServerEnabled(false);
+      notifyListeners();
+      return;
+    }
+    if (!isReady) {
+      throw StateError('Sign in to FerroGram before enabling MCP.');
+    }
+
+    try {
+      await _startMcpServer();
+      _mcpServerEnabled = true;
+      _mcpServerError = null;
+      await _prefs.saveMcpServerEnabled(true);
+    } catch (e) {
+      _mcpServerEnabled = false;
+      _mcpServerError = e.toString();
+      await _mcpServer.stop();
+      notifyListeners();
+      rethrow;
+    }
+    notifyListeners();
+  }
+
+  Future<void> revokeMcpAccessToken() async {
+    if (!supportsMcpServer) {
+      throw UnsupportedError('FerroGram MCP is available on desktop only.');
+    }
+    if (!_mcpServerEnabled || !_mcpServer.isRunning) {
+      throw StateError('Enable the MCP server before revoking its token.');
+    }
+
+    final token = _generateMcpAccessToken();
+    await _mcpServer.stop();
+    _mcpAccessToken = token;
+
+    try {
+      await _prefs.saveMcpServerToken(token);
+      await _mcpServer.start(token);
+      _mcpServerEnabled = true;
+      _mcpServerError = null;
+      await _prefs.saveMcpServerEnabled(true);
+    } catch (e) {
+      _mcpServerEnabled = false;
+      _mcpServerError = e.toString();
+      await _mcpServer.stop();
+      await _prefs.saveMcpServerEnabled(false);
+      notifyListeners();
+      rethrow;
+    }
+    notifyListeners();
+  }
+
+  Future<void> _startMcpServer() async {
+    var token = _mcpAccessToken ?? await _prefs.loadMcpServerToken();
+    if (token == null || token.length < 32) {
+      token = _generateMcpAccessToken();
+      await _prefs.saveMcpServerToken(token);
+    }
+    _mcpAccessToken = token;
+    await _mcpServer.start(token);
+  }
+
+  String _generateMcpAccessToken() {
+    final random = Random.secure();
+    return base64Url
+        .encode(List<int>.generate(32, (_) => random.nextInt(256)))
+        .replaceAll('=', '');
+  }
+
+  void setMcpAccessUnlocked(bool unlocked) {
+    _mcpAccessUnlocked = unlocked;
+  }
+
+  Future<List<DriveItem>> _mcpSearchFiles(String query, int limit) async {
+    _ensureMcpDriveAccess();
+    if (query.trim().isEmpty) {
+      throw ArgumentError.value(
+        query,
+        'query',
+        'Search query must not be empty.',
+      );
+    }
+    final boundedLimit = limit.clamp(1, 100);
+    final results = <DriveItem>[];
+    for (final item in await _db.search(query)) {
+      if (await _isMcpItemVisible(item)) {
+        results.add(item);
+        if (results.length >= boundedLimit) break;
+      }
+    }
+    return results;
+  }
+
+  Future<List<DriveItem>> _mcpListFolder(String? folderId, int limit) async {
+    _ensureMcpDriveAccess();
+    if (folderId != null) {
+      final folder = await _db.getById(folderId);
+      if (folder == null ||
+          !folder.isFolder ||
+          folder.isTrashed ||
+          !await _isMcpItemVisible(folder)) {
+        throw StateError('Folder is unavailable or locked.');
+      }
+    }
+    final boundedLimit = limit.clamp(1, 100);
+    final items = await _db.listChildren(folderId);
+    final visible = <DriveItem>[];
+    for (final item in items) {
+      if (await _isMcpItemVisible(item)) {
+        visible.add(item);
+        if (visible.length >= boundedLimit) break;
+      }
+    }
+    return visible;
+  }
+
+  Future<DriveItem?> _mcpGetFileMetadata(String fileId) async {
+    _ensureMcpDriveAccess();
+    final item = await _db.getById(fileId);
+    if (item == null || item.isTrashed || !await _isMcpItemVisible(item)) {
+      return null;
+    }
+    return item;
+  }
+
+  void _ensureMcpDriveAccess() {
+    if (!_mcpAccessUnlocked || !isReady) {
+      throw StateError(
+        'Unlock FerroGram before accessing drive data over MCP.',
+      );
+    }
+  }
+
+  Future<bool> _isMcpItemVisible(DriveItem item) async {
+    var parentId = item.parentId;
+    final visited = <String>{item.id};
+    for (var depth = 0; parentId != null && depth < 100; depth++) {
+      if (!visited.add(parentId)) return false;
+      final parent = await _db.getById(parentId);
+      if (parent == null || parent.isTrashed || !parent.isFolder) return false;
+      if (_vaultService.isVaultFolder(parent.id) &&
+          !_vaultService.isUnlocked(parent.id)) {
+        return false;
+      }
+      parentId = parent.parentId;
+    }
+    return parentId == null;
   }
 
   void _startPeriodicSync() {
@@ -588,14 +796,13 @@ class DriveController extends ChangeNotifier {
         final updated = current.copyWith(indexMessageId: msgId);
         _session = updated;
         await _prefs.saveSession(updated);
-      })()
-          .timeout(
-            const Duration(seconds: 30),
-            onTimeout: () {
-              timedOut = true;
-              throw TimeoutException('Auto-push timed out');
-            },
-          );
+      })().timeout(
+        const Duration(seconds: 30),
+        onTimeout: () {
+          timedOut = true;
+          throw TimeoutException('Auto-push timed out');
+        },
+      );
 
       _autoPushRetries = 0;
       if (_localMutationVersion == targetVersion) {
@@ -606,10 +813,7 @@ class DriveController extends ChangeNotifier {
       } else {
         // Another local change happened while this snapshot was uploading.
         _pendingAutoPush = true;
-        _scheduleAutoPush(
-          delay: const Duration(seconds: 1),
-          isRetry: true,
-        );
+        _scheduleAutoPush(delay: const Duration(seconds: 1), isRetry: true);
       }
     } catch (e) {
       debugPrint('[FerroGram] Auto-push failed: $e');
@@ -688,7 +892,8 @@ class DriveController extends ChangeNotifier {
             _session = updated;
             await _prefs.saveSession(updated);
             if (manual) {
-              _statusMessage = 'Re-synced ${localItems.length} items to Telegram.';
+              _statusMessage =
+                  'Re-synced ${localItems.length} items to Telegram.';
             }
           } else if (manual) {
             _statusMessage = 'Already up to date.';
@@ -744,14 +949,13 @@ class DriveController extends ChangeNotifier {
             _statusMessage = 'Merged remote changes with local edits.';
           }
         }
-      })()
-          .timeout(
-            const Duration(seconds: 30),
-            onTimeout: () {
-              timedOut = true;
-              throw TimeoutException('Sync timed out');
-            },
-          );
+      })().timeout(
+        const Duration(seconds: 30),
+        onTimeout: () {
+          timedOut = true;
+          throw TimeoutException('Sync timed out');
+        },
+      );
     } on TimeoutException {
       debugPrint('[FerroGram] Sync timed out — resetting connection.');
       if (activeTransferCount == 0) {
@@ -783,16 +987,16 @@ class DriveController extends ChangeNotifier {
       throw TelegramAuthException('Not signed in to Telegram.');
     }
     late final Future<void> future;
-    future = () async {
-      final updated = await _telegram.connect(s);
-      _session = updated;
-      await _prefs.saveSession(updated);
-    }()
-        .whenComplete(() {
-      if (identical(_connectingFuture, future)) {
-        _connectingFuture = null;
-      }
-    });
+    future =
+        () async {
+          final updated = await _telegram.connect(s);
+          _session = updated;
+          await _prefs.saveSession(updated);
+        }().whenComplete(() {
+          if (identical(_connectingFuture, future)) {
+            _connectingFuture = null;
+          }
+        });
     _connectingFuture = future;
     await future;
   }
@@ -826,6 +1030,14 @@ class DriveController extends ChangeNotifier {
     _gridView = !_gridView;
     await _prefs.saveGridView(_gridView);
     notifyListeners();
+  }
+
+  Future<String?> loadMarkdownReaderPrefsJson() {
+    return _prefs.loadMarkdownReaderPrefsJson();
+  }
+
+  Future<void> saveMarkdownReaderPrefsJson(String json) {
+    return _prefs.saveMarkdownReaderPrefsJson(json);
   }
 
   Future<void> setEncryptionSettings({
@@ -880,9 +1092,11 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> setAppLockTimeoutSeconds(int seconds) async {
-    final clamped = seconds.clamp(0, 3600);
-    _appLockTimeoutSeconds = clamped;
-    await _prefs.saveAppLockTimeoutSeconds(clamped);
+    final normalized = seconds == SecurePrefsService.appLockUntilDeviceLock
+        ? SecurePrefsService.appLockUntilDeviceLock
+        : seconds.clamp(0, 3600);
+    _appLockTimeoutSeconds = normalized;
+    await _prefs.saveAppLockTimeoutSeconds(normalized);
     notifyListeners();
   }
 
@@ -904,8 +1118,7 @@ class DriveController extends ChangeNotifier {
 
   Future<bool> authenticateWithBiometrics({
     String reason = 'Unlock FerroGram',
-  }) =>
-      _biometrics.authenticate(reason: reason);
+  }) => _biometrics.authenticate(reason: reason);
 
   Future<void> setDesktopNotificationsEnabled(bool enabled) async {
     _desktopNotify.enabled = enabled;
@@ -993,14 +1206,11 @@ class DriveController extends ChangeNotifier {
     }
     try {
       final cutoff = DateTime.now().toUtc().subtract(
-            Duration(days: _trashRetentionDays),
-          );
+        Duration(days: _trashRetentionDays),
+      );
       final expired = await _db.listExpiredTrashed(cutoff);
       if (expired.isEmpty) return 0;
-      await deleteItemsForever(
-        expired,
-        deleteRemote: isConnected,
-      );
+      await deleteItemsForever(expired, deleteRemote: isConnected);
       _statusMessage =
           'Auto-emptied ${expired.length} expired ${expired.length == 1 ? 'item' : 'items'} from Trash.';
       notifyListeners();
@@ -1012,10 +1222,7 @@ class DriveController extends ChangeNotifier {
 
   // -------------------- AUTH & ONBOARDING --------------------
 
-  void submitApiCredentials({
-    required int apiId,
-    required String apiHash,
-  }) {
+  void submitApiCredentials({required int apiId, required String apiHash}) {
     final trimmedHash = apiHash.trim();
     _pendingApiId = apiId;
     _pendingApiHash = trimmedHash;
@@ -1032,9 +1239,7 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> startPhoneLogin({
-    required String phoneNumber,
-  }) async {
+  Future<void> startPhoneLogin({required String phoneNumber}) async {
     final apiId = _pendingApiId;
     final apiHash = _pendingApiHash;
     if (apiId == null || apiHash == null || apiHash.isEmpty) {
@@ -1150,7 +1355,7 @@ class DriveController extends ChangeNotifier {
         final withIdx = updated.copyWith(indexMessageId: snapshot.messageId);
         _session = withIdx;
         await _prefs.saveSession(withIdx);
-      await _reloadItems();
+        await _reloadItems();
         _statusMessage =
             'Restored ${snapshot.items.length} items from "${channel.title}".';
       }
@@ -1206,6 +1411,9 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> logOut() async {
+    if (_mcpServerEnabled || _mcpServer.isRunning) {
+      await setMcpServerEnabled(false);
+    }
     _sessionGeneration++;
     _busy = true;
     _autoPushTimer?.cancel();
@@ -1254,22 +1462,22 @@ class DriveController extends ChangeNotifier {
     _pendingProgressTick = true;
     _transferProgressThrottle?.cancel();
     final waitMs = (120 - elapsedMs).clamp(0, 120);
-    _transferProgressThrottle = Timer(
-      Duration(milliseconds: waitMs),
-      () {
-        _pendingProgressTick = false;
-        if (_disposed) return;
-        _lastProgressEmit = DateTime.now();
-        transfersTick.value++;
-      },
-    );
+    _transferProgressThrottle = Timer(Duration(milliseconds: waitMs), () {
+      _pendingProgressTick = false;
+      if (_disposed) return;
+      _lastProgressEmit = DateTime.now();
+      transfersTick.value++;
+    });
   }
 
   /// Synchronous check used by tiles so rebuilds don't queue duplicate
   /// post-frame thumbnail callbacks for items already checked or queued.
-  bool isThumbnailChecked(DriveItem item) => _thumbnailChecked.contains(item.id);
+  bool isThumbnailChecked(DriveItem item) =>
+      _thumbnailChecked.contains(item.id);
 
-  void _scheduleReloadItems({Duration delay = const Duration(milliseconds: 280)}) {
+  void _scheduleReloadItems({
+    Duration delay = const Duration(milliseconds: 280),
+  }) {
     if (_disposed) return;
     _reloadDebounce?.cancel();
     _reloadDebounce = Timer(delay, () {
@@ -1316,17 +1524,22 @@ class DriveController extends ChangeNotifier {
         _activeFilter != DriveFilter.all;
     final tagFiltered = (_activeTag != null && _activeTag!.isNotEmpty)
         ? rawItems
-            .where((i) => i.tags
-                .any((t) => t.toLowerCase() == _activeTag!.toLowerCase()))
-            .toList()
+              .where(
+                (i) => i.tags.any(
+                  (t) => t.toLowerCase() == _activeTag!.toLowerCase(),
+                ),
+              )
+              .toList()
         : rawItems;
     final qLower = _searchQuery.trim().toLowerCase();
     final searchFiltered = (_activeTag != null && qLower.isNotEmpty)
         ? tagFiltered
-            .where((i) =>
-                i.name.toLowerCase().contains(qLower) ||
-                i.tags.any((t) => t.toLowerCase().contains(qLower)))
-            .toList()
+              .where(
+                (i) =>
+                    i.name.toLowerCase().contains(qLower) ||
+                    i.tags.any((t) => t.toLowerCase().contains(qLower)),
+              )
+              .toList()
         : tagFiltered;
     final nextItems = (view == DriveView.trash || skipInMemoryFilter)
         ? searchFiltered
@@ -1364,12 +1577,13 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> setSort(DriveSortField field, {bool? ascending}) async {
-    final nextAsc = ascending ??
+    final nextAsc =
+        ascending ??
         (field == _sortField
             ? !_sortAscending
             : (field == DriveSortField.updatedAt || field == DriveSortField.size
-                ? false
-                : true));
+                  ? false
+                  : true));
     if (_sortField == field && _sortAscending == nextAsc) return;
     _sortField = field;
     _sortAscending = nextAsc;
@@ -2052,8 +2266,11 @@ class DriveController extends ChangeNotifier {
         if (onConflict != null) {
           final suggested = pickUniqueLocal(originalName);
           cachedFolderLabel ??= await _folderLabel(targetParentId);
-          final resolution =
-              await onConflict(existing, suggested, cachedFolderLabel);
+          final resolution = await onConflict(
+            existing,
+            suggested,
+            cachedFolderLabel,
+          );
           switch (resolution) {
             case DuplicateResolution.skip:
               skipped++;
@@ -2095,8 +2312,7 @@ class DriveController extends ChangeNotifier {
 
     if (prepared.isEmpty) {
       if (emitStatus && skipped > 0) {
-        _statusMessage =
-            'Skipped $skipped ${skipped == 1 ? 'file' : 'files'}';
+        _statusMessage = 'Skipped $skipped ${skipped == 1 ? 'file' : 'files'}';
         notifyListeners();
       }
       return (succeeded: 0, failed: 0, skipped: skipped);
@@ -2183,7 +2399,8 @@ class DriveController extends ChangeNotifier {
     final shouldEncrypt = (_encryptByDefault || inVault) && hasPassphrase;
     final mimeType = lookupMimeType(filePath) ?? 'application/octet-stream';
 
-    final task = existingTask ??
+    final task =
+        existingTask ??
         TransferTask(
           id: _uuid.v4(),
           fileName: effectiveName,
@@ -2229,7 +2446,9 @@ class DriveController extends ChangeNotifier {
         contentSha256 = null;
       }
 
-      if (_deduplicateUploads && contentSha256 != null && contentSha256.isNotEmpty) {
+      if (_deduplicateUploads &&
+          contentSha256 != null &&
+          contentSha256.isNotEmpty) {
         final duplicate = await _db.findActiveBySha256(
           contentSha256,
           encrypted: shouldEncrypt,
@@ -2301,8 +2520,9 @@ class DriveController extends ChangeNotifier {
         if (generatedThumb != null) {
           try {
             final tempDir = await getTemporaryDirectory();
-            final stagingDir =
-                Directory(p.join(tempDir.path, 'ferrogram_tdlib_staging'));
+            final stagingDir = Directory(
+              p.join(tempDir.path, 'ferrogram_tdlib_staging'),
+            );
             await stagingDir.create(recursive: true);
             stagedThumbFile = File(
               p.join(stagingDir.path, '${_uuid.v4()}_thumb.jpg'),
@@ -2330,15 +2550,17 @@ class DriveController extends ChangeNotifier {
               ? (shouldEncrypt ? '$effectiveName.fgem' : effectiveName)
               : '$effectiveName.part${(i + 1).toString().padLeft(3, '0')}${shouldEncrypt ? '.fgem' : ''}';
 
-          final caption = 'FerroGram: $effectiveName'
+          final caption =
+              'FerroGram: $effectiveName'
               '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
               '${shouldEncrypt ? ' [AES-256-GCM]' : ''}';
 
           var lastSentRaw = 0;
           void handleChunkProgress(int sent, int total) {
             if (task.control.isCancelled) return;
-            final chunkProgress =
-                total == 0 ? rawLength : (rawLength * sent / total).round();
+            final chunkProgress = total == 0
+                ? rawLength
+                : (rawLength * sent / total).round();
             final delta = chunkProgress - lastSentRaw;
             if (delta > 0) {
               lastSentRaw = chunkProgress;
@@ -2373,7 +2595,8 @@ class DriveController extends ChangeNotifier {
               onFloodWait: handleFloodWait,
               checkpoint: task.control.checkpoint,
             );
-          } else if (!shouldEncrypt && rawLength > TelegramService.bigFileThreshold) {
+          } else if (!shouldEncrypt &&
+              rawLength > TelegramService.bigFileThreshold) {
             // Stream large unencrypted chunks via TDLib without buffering in Dart RAM.
             task.detail = 'Uploading chunk ${i + 1}/$totalChunks…';
             _notifyTransferProgress();
@@ -2438,8 +2661,9 @@ class DriveController extends ChangeNotifier {
             }
           } else {
             await raf.setPosition(uploadedRawTotal);
-            final rawBytes =
-                rawLength == 0 ? Uint8List(0) : await raf.read(rawLength);
+            final rawBytes = rawLength == 0
+                ? Uint8List(0)
+                : await raf.read(rawLength);
             task.detail = totalChunks == 1
                 ? 'Uploading…'
                 : 'Uploading chunk ${i + 1}/$totalChunks…';
@@ -2487,7 +2711,8 @@ class DriveController extends ChangeNotifier {
       }
 
       final now = DateTime.now().toUtc();
-      final nextRevisions = itemToReplace != null && itemToReplace.chunks.isNotEmpty
+      final nextRevisions =
+          itemToReplace != null && itemToReplace.chunks.isNotEmpty
           ? _archivePreviousRevision(itemToReplace, now)
           : (itemToReplace?.revisions ?? const <FileRevision>[]);
       final item = DriveItem(
@@ -2518,7 +2743,8 @@ class DriveController extends ChangeNotifier {
 
       // If more than maxRevisions existed, safely delete evicted chunks no
       // longer referenced anywhere else.
-      if (itemToReplace != null && itemToReplace.revisions.length >= DriveItem.maxRevisions) {
+      if (itemToReplace != null &&
+          itemToReplace.revisions.length >= DriveItem.maxRevisions) {
         await _cleanupUnreferencedChunks(
           itemToReplace.revisions.last.chunks.map((c) => c.messageId).toSet(),
         );
@@ -2528,8 +2754,9 @@ class DriveController extends ChangeNotifier {
       if (generatedThumb != null) {
         try {
           final tempDir = await getTemporaryDirectory();
-          final thumbDir =
-              Directory(p.join(tempDir.path, 'ferrogram_thumb_cache'));
+          final thumbDir = Directory(
+            p.join(tempDir.path, 'ferrogram_thumb_cache'),
+          );
           await thumbDir.create(recursive: true);
           final thumbFile = File(p.join(thumbDir.path, '${item.id}.jpg'));
           await thumbFile.writeAsBytes(generatedThumb.bytes, flush: true);
@@ -2540,11 +2767,14 @@ class DriveController extends ChangeNotifier {
           fileSize <= _maxAutoImageThumbBytes) {
         try {
           final tempDir = await getTemporaryDirectory();
-          final cacheDir =
-              Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+          final cacheDir = Directory(
+            p.join(tempDir.path, 'ferrogram_media_cache'),
+          );
           await cacheDir.create(recursive: true);
-          final safeName =
-              effectiveName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+          final safeName = effectiveName.replaceAll(
+            RegExp(r'[^a-zA-Z0-9._-]'),
+            '_',
+          );
           final cachedCopy = await file.copy(
             p.join(cacheDir.path, '${item.id}_$safeName'),
           );
@@ -2659,8 +2889,7 @@ class DriveController extends ChangeNotifier {
         ? (existingItem.encrypted || (_encryptByDefault && hasPassphrase))
         : (_encryptByDefault && hasPassphrase);
     if (wantsEncrypt && !hasPassphrase) {
-      _error =
-          'This document is AES-256-GCM encrypted. Set your passphrase in Settings before saving.';
+      _error = 'This document is AES-256-GCM encrypted. Set your passphrase in Settings before saving.';
       notifyListeners();
       return null;
     }
@@ -2730,7 +2959,8 @@ class DriveController extends ChangeNotifier {
           data: payload,
           fileName: tgFileName,
           mimeType: wantsEncrypt ? 'application/octet-stream' : mimeType,
-          caption: 'FerroGram: $effectiveName'
+          caption:
+              'FerroGram: $effectiveName'
               '${totalChunks > 1 ? ' (${i + 1}/$totalChunks)' : ''}'
               '${wantsEncrypt ? ' [AES-256-GCM]' : ''}',
           onProgress: (sent, total) {
@@ -2770,7 +3000,8 @@ class DriveController extends ChangeNotifier {
 
       final now = DateTime.now().toUtc();
       final contentSha256 = CryptoService.sha256Hex(bytes);
-      final nextRevisions = existingItem != null && existingItem.chunks.isNotEmpty
+      final nextRevisions =
+          existingItem != null && existingItem.chunks.isNotEmpty
           ? _archivePreviousRevision(existingItem, now)
           : (existingItem?.revisions ?? const <FileRevision>[]);
       final item = DriveItem(
@@ -2802,7 +3033,8 @@ class DriveController extends ChangeNotifier {
         } catch (_) {}
       }
 
-      if (existingItem != null && existingItem.revisions.length >= DriveItem.maxRevisions) {
+      if (existingItem != null &&
+          existingItem.revisions.length >= DriveItem.maxRevisions) {
         await _cleanupUnreferencedChunks(
           existingItem.revisions.last.chunks.map((c) => c.messageId).toSet(),
         );
@@ -2811,22 +3043,27 @@ class DriveController extends ChangeNotifier {
       // Immediately refresh local media cache (and remove stale cache file if renamed).
       try {
         final tempDir = await getTemporaryDirectory();
-        final cacheDir =
-            Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+        final cacheDir = Directory(
+          p.join(tempDir.path, 'ferrogram_media_cache'),
+        );
         await cacheDir.create(recursive: true);
         if (existingItem != null && existingItem.name != effectiveName) {
-          final oldSafeName =
-              existingItem.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-          final oldCache =
-              File(p.join(cacheDir.path, '${existingItem.id}_$oldSafeName'));
+          final oldSafeName = existingItem.name.replaceAll(
+            RegExp(r'[^a-zA-Z0-9._-]'),
+            '_',
+          );
+          final oldCache = File(
+            p.join(cacheDir.path, '${existingItem.id}_$oldSafeName'),
+          );
           if (await oldCache.exists()) {
             await oldCache.delete();
           }
         }
-        final safeName =
-            effectiveName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-        final cacheFile =
-            File(p.join(cacheDir.path, '${item.id}_$safeName'));
+        final safeName = effectiveName.replaceAll(
+          RegExp(r'[^a-zA-Z0-9._-]'),
+          '_',
+        );
+        final cacheFile = File(p.join(cacheDir.path, '${item.id}_$safeName'));
         await cacheFile.writeAsBytes(bytes, flush: true);
       } catch (_) {}
 
@@ -2892,8 +3129,10 @@ class DriveController extends ChangeNotifier {
     final normalizedRoot = p.normalize(rootDir.path);
     final startParentId = _currentFolderId;
 
-    final existingRoot =
-        await _db.findChildByName(startParentId, originalRootName);
+    final existingRoot = await _db.findChildByName(
+      startParentId,
+      originalRootName,
+    );
     if (existingRoot != null) {
       if (onConflict != null) {
         final suggested = await _db.generateUniqueName(
@@ -2902,8 +3141,11 @@ class DriveController extends ChangeNotifier {
           isFolder: true,
         );
         final folderLabel = await _folderLabel(startParentId);
-        final resolution =
-            await onConflict(existingRoot, suggested, folderLabel);
+        final resolution = await onConflict(
+          existingRoot,
+          suggested,
+          folderLabel,
+        );
         switch (resolution) {
           case DuplicateResolution.skip:
             _statusMessage = 'Skipped folder "$originalRootName"';
@@ -3030,17 +3272,12 @@ class DriveController extends ChangeNotifier {
   ) async {
     if (entries.isEmpty) return (succeeded: 0, failed: 0);
     if (entries.length == 1) {
-      final ok = await downloadItem(
-        entries.first.item,
-        entries.first.savePath,
-      );
+      final ok = await downloadItem(entries.first.item, entries.first.savePath);
       return (succeeded: ok ? 1 : 0, failed: ok ? 0 : 1);
     }
 
     final results = await Future.wait(
-      entries.map(
-        (e) => downloadItem(e.item, e.savePath, emitStatus: false),
-      ),
+      entries.map((e) => downloadItem(e.item, e.savePath, emitStatus: false)),
     );
     final succeeded = results.where((ok) => ok).length;
     final failed = results.length - succeeded;
@@ -3067,8 +3304,7 @@ class DriveController extends ChangeNotifier {
     }
 
     if (item.encrypted && !hasPassphrase) {
-      _error =
-          'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.';
+      _error = 'This file is AES-256-GCM encrypted. Set your passphrase in Settings first.';
       notifyListeners();
       return false;
     }
@@ -3105,7 +3341,8 @@ class DriveController extends ChangeNotifier {
       var totalReceived = 0;
 
       try {
-        final ordered = [...item.chunks]..sort((a, b) => a.index.compareTo(b.index));
+        final ordered = [...item.chunks]
+          ..sort((a, b) => a.index.compareTo(b.index));
         for (var i = 0; i < ordered.length; i++) {
           await task.control.checkpoint();
 
@@ -3137,7 +3374,10 @@ class DriveController extends ChangeNotifier {
           final localFile = File(localPath);
           var needsDecrypt = chunk.encrypted;
           if (!needsDecrypt) {
-            final header = await localFile.openRead(0, 64).expand((b) => b).toList();
+            final header = await localFile
+                .openRead(0, 64)
+                .expand((b) => b)
+                .toList();
             if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
               needsDecrypt = true;
             }
@@ -3170,7 +3410,10 @@ class DriveController extends ChangeNotifier {
             await sink.addStream(localFile.openRead());
             totalReceived += chunkLen;
           }
-          task.transferredBytes = min(totalReceived, item.size > 0 ? item.size : totalReceived);
+          task.transferredBytes = min(
+            totalReceived,
+            item.size > 0 ? item.size : totalReceived,
+          );
           notifyListeners();
         }
       } finally {
@@ -3231,17 +3474,23 @@ class DriveController extends ChangeNotifier {
       return;
     }
 
-    final running = active.where((t) => t.status == TransferStatus.running).toList();
+    final running = active
+        .where((t) => t.status == TransferStatus.running)
+        .toList();
     running.sort((a, b) {
       final bySpeed = b.bytesPerSecond.compareTo(a.bytesPerSecond);
       if (bySpeed != 0) return bySpeed;
       return b.progress.compareTo(a.progress);
     });
     final current = running.isNotEmpty ? running.first : active.first;
-    final totalActiveBytes =
-        active.fold<int>(0, (sum, t) => sum + t.totalBytes);
-    final doneActiveBytes =
-        active.fold<int>(0, (sum, t) => sum + t.transferredBytes);
+    final totalActiveBytes = active.fold<int>(
+      0,
+      (sum, t) => sum + t.totalBytes,
+    );
+    final doneActiveBytes = active.fold<int>(
+      0,
+      (sum, t) => sum + t.transferredBytes,
+    );
     final overallProgress = totalActiveBytes > 0
         ? (doneActiveBytes / totalActiveBytes).clamp(0.0, 1.0)
         : current.progress;
@@ -3261,8 +3510,8 @@ class DriveController extends ChangeNotifier {
     final text = current.status == TransferStatus.paused
         ? 'Paused · $pct%'
         : speedText.isNotEmpty
-            ? '${current.fileName} · $speedText'
-            : '${current.detail ?? verb} · $pct%';
+        ? '${current.fileName} · $speedText'
+        : '${current.detail ?? verb} · $pct%';
 
     _background.sync(
       activeCount: active.length,
@@ -3272,10 +3521,12 @@ class DriveController extends ChangeNotifier {
       indeterminate: isIndeterminate,
       force: force,
     );
-    unawaited(_desktopNotify.updateTrayStatus(
-      activeTransfers: active.length,
-      summary: '$title — $text',
-    ));
+    unawaited(
+      _desktopNotify.updateTrayStatus(
+        activeTransfers: active.length,
+        summary: '$title — $text',
+      ),
+    );
   }
 
   void pauseAllTransfers() {
@@ -3313,10 +3564,7 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  void notifyTransferFinished({
-    required String title,
-    required String body,
-  }) {
+  void notifyTransferFinished({required String title, required String body}) {
     unawaited(_desktopNotify.notify(title: title, body: body));
   }
 
@@ -3367,11 +3615,13 @@ class DriveController extends ChangeNotifier {
   }
 
   /// Downloads [item] (and decrypts if needed) into a temporary cache file
-  /// for instant in-app image/video previews. Reuses the cached copy if present.
+  /// for instant in-app image/video previews. Reuses the cached copy if present,
+  /// unless [forceRefresh] requests a fresh download for a remote update.
   Future<File> downloadItemToCache(
     DriveItem item, {
     TransferControl? control,
     void Function(int received, int total, String stage)? onProgress,
+    bool forceRefresh = false,
   }) async {
     final channel = _session?.channel;
     if (channel == null) {
@@ -3384,7 +3634,7 @@ class DriveController extends ChangeNotifier {
     }
 
     final offlineFile = await _offlineFileFor(item);
-    if (await offlineFile.exists()) {
+    if (!forceRefresh && await offlineFile.exists()) {
       final offlineLen = await offlineFile.length();
       if (item.size == 0 || offlineLen == item.size) {
         onProgress?.call(offlineLen, item.size, 'Loaded offline copy');
@@ -3399,7 +3649,7 @@ class DriveController extends ChangeNotifier {
     final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     final targetFile = File(p.join(cacheDir.path, '${item.id}_$safeName'));
 
-    if (await targetFile.exists()) {
+    if (!forceRefresh && await targetFile.exists()) {
       final cachedLen = await targetFile.length();
       if (item.size == 0 || cachedLen == item.size) {
         onProgress?.call(cachedLen, item.size, 'Loaded from cache');
@@ -3411,7 +3661,8 @@ class DriveController extends ChangeNotifier {
     // race on the same `.part` file.
     final existingFuture = _cacheInFlight[item.id];
     if (existingFuture != null) {
-      return existingFuture;
+      if (!forceRefresh) return existingFuture;
+      await existingFuture;
     }
 
     final future = _downloadItemToCacheInternal(
@@ -3423,7 +3674,12 @@ class DriveController extends ChangeNotifier {
     );
     _cacheInFlight[item.id] = future;
     try {
-      return await future;
+      final downloadedFile = await future;
+      if (forceRefresh && item.pinnedOffline) {
+        await offlineFile.parent.create(recursive: true);
+        await downloadedFile.copy(offlineFile.path);
+      }
+      return downloadedFile;
     } finally {
       if (identical(_cacheInFlight[item.id], future)) {
         _cacheInFlight.remove(item.id);
@@ -3487,7 +3743,10 @@ class DriveController extends ChangeNotifier {
         final localFile = File(localPath);
         var needsDecrypt = chunk.encrypted;
         if (!needsDecrypt) {
-          final header = await localFile.openRead(0, 64).expand((b) => b).toList();
+          final header = await localFile
+              .openRead(0, 64)
+              .expand((b) => b)
+              .toList();
           if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
             needsDecrypt = true;
           }
@@ -3531,7 +3790,8 @@ class DriveController extends ChangeNotifier {
         mimeType: item.mimeType,
         fileName: item.name,
       );
-      if (cat == StorageCategory.images && !_thumbnailCache.containsKey(item.id)) {
+      if (cat == StorageCategory.images &&
+          !_thumbnailCache.containsKey(item.id)) {
         _thumbnailCache[item.id] = saved;
         _thumbnailChecked.add(item.id);
         notifyListeners();
@@ -3557,10 +3817,16 @@ class DriveController extends ChangeNotifier {
     return _streamServer.registerAndGetStreamUri(item);
   }
 
+  /// Immediately aborts open loopback HTTP media streams for [itemId] so native
+  /// players (especially GStreamer on Linux) release cleanly without deadlocking.
+  void abortMediaStreamsFor(String itemId) {
+    _streamServer.abortStreamsFor(itemId);
+  }
+
   /// Collects all active (non-trashed) descendant files inside [folder] with
   /// safe relative archive paths (`folderName/sub/file.ext`).
   Future<List<({DriveItem item, String relativePath})>>
-      collectFolderFilesForZip(DriveItem folder) async {
+  collectFolderFilesForZip(DriveItem folder) async {
     if (!folder.isFolder) return const [];
     final subtree = await _db.collectSubtree(folder.id);
     final byId = {for (final n in subtree) n.id: n};
@@ -3587,7 +3853,9 @@ class DriveController extends ChangeNotifier {
       var rel = segments.reversed.join('/');
       if (!usedPaths.add(rel)) {
         final ext = p.extension(rel);
-        final stem = ext.isEmpty ? rel : rel.substring(0, rel.length - ext.length);
+        final stem = ext.isEmpty
+            ? rel
+            : rel.substring(0, rel.length - ext.length);
         var counter = 2;
         while (!usedPaths.add('$stem ($counter)$ext')) {
           counter++;
@@ -3604,10 +3872,7 @@ class DriveController extends ChangeNotifier {
   /// Downloads all active files inside [folder] and packs them into a ZIP file
   /// at [savePath] using streaming disk-to-disk compression (`ZipFileEncoder`)
   /// so large folders never accumulate in memory.
-  Future<bool> downloadFolderAsZip(
-    DriveItem folder,
-    String savePath,
-  ) async {
+  Future<bool> downloadFolderAsZip(DriveItem folder, String savePath) async {
     final channel = _session?.channel;
     if (channel == null) {
       _error = 'No Telegram storage channel selected.';
@@ -3623,8 +3888,7 @@ class DriveController extends ChangeNotifier {
     }
 
     if (entries.any((e) => e.item.encrypted) && !hasPassphrase) {
-      _error =
-          'This folder contains AES-256-GCM encrypted files. Set your passphrase in Settings first.';
+      _error = 'This folder contains AES-256-GCM encrypted files. Set your passphrase in Settings first.';
       notifyListeners();
       return false;
     }
@@ -3671,7 +3935,8 @@ class DriveController extends ChangeNotifier {
       for (var i = 0; i < entries.length; i++) {
         await task.control.checkpoint();
         final entry = entries[i];
-        task.detail = 'Archiving ${i + 1}/${entries.length}: ${entry.item.name}';
+        task.detail =
+            'Archiving ${i + 1}/${entries.length}: ${entry.item.name}';
         _notifyTransferProgress();
 
         final stagedFile = File(p.join(stageDir.path, 'entry_$i'));
@@ -3682,24 +3947,29 @@ class DriveController extends ChangeNotifier {
             ..sort((a, b) => a.index.compareTo(b.index));
           for (final chunk in ordered) {
             await task.control.checkpoint();
-            final localPath = await _telegram.downloadMessageDocumentToLocalPath(
-              channel: channel,
-              messageId: chunk.messageId,
-              onProgress: (received, _) {
-                if (task.control.isCancelled) return;
-                task.updateProgress(completedBytes + fileReceived + received);
-                _syncBackgroundService();
-                _notifyTransferProgress();
-              },
-              checkpoint: task.control.checkpoint,
-            );
+            final localPath = await _telegram
+                .downloadMessageDocumentToLocalPath(
+                  channel: channel,
+                  messageId: chunk.messageId,
+                  onProgress: (received, _) {
+                    if (task.control.isCancelled) return;
+                    task.updateProgress(
+                      completedBytes + fileReceived + received,
+                    );
+                    _syncBackgroundService();
+                    _notifyTransferProgress();
+                  },
+                  checkpoint: task.control.checkpoint,
+                );
             await task.control.checkpoint();
 
             final localFile = File(localPath);
             var needsDecrypt = chunk.encrypted || entry.item.encrypted;
             if (!needsDecrypt) {
-              final header =
-                  await localFile.openRead(0, 64).expand((b) => b).toList();
+              final header = await localFile
+                  .openRead(0, 64)
+                  .expand((b) => b)
+                  .toList();
               if (_crypto.isEncryptedBlob(Uint8List.fromList(header))) {
                 needsDecrypt = true;
               }
@@ -3740,8 +4010,10 @@ class DriveController extends ChangeNotifier {
         } catch (_) {}
 
         completedBytes += entry.item.size > 0 ? entry.item.size : fileReceived;
-        task.transferredBytes =
-            min(completedBytes, totalBytes > 0 ? totalBytes : completedBytes);
+        task.transferredBytes = min(
+          completedBytes,
+          totalBytes > 0 ? totalBytes : completedBytes,
+        );
         _notifyTransferProgress();
       }
 
@@ -4085,7 +4357,10 @@ class DriveController extends ChangeNotifier {
     try {
       final dir = await _offlineCacheDir();
       if (!await dir.exists()) return 0;
-      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+      await for (final entity in dir.list(
+        recursive: true,
+        followLinks: false,
+      )) {
         if (entity is File) {
           try {
             total += await entity.length();
@@ -4121,7 +4396,10 @@ class DriveController extends ChangeNotifier {
       ]) {
         final dir = Directory(p.join(tempDir.path, name));
         if (!await dir.exists()) continue;
-        await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        await for (final entity in dir.list(
+          recursive: true,
+          followLinks: false,
+        )) {
           if (entity is File) {
             try {
               total += await entity.length();
@@ -4158,7 +4436,10 @@ class DriveController extends ChangeNotifier {
 
   // -------------------- VERSION HISTORY --------------------
 
-  List<FileRevision> _archivePreviousRevision(DriveItem previous, DateTime savedAt) {
+  List<FileRevision> _archivePreviousRevision(
+    DriveItem previous,
+    DateTime savedAt,
+  ) {
     final snapshot = FileRevision(
       id: _uuid.v4(),
       name: previous.name,
@@ -4178,8 +4459,9 @@ class DriveController extends ChangeNotifier {
     final channel = _session?.channel;
     if (channel == null || candidateMsgIds.isEmpty) return;
     final stillReferenced = await _db.collectReferencedMessageIds();
-    final toDelete =
-        candidateMsgIds.where((id) => !stillReferenced.contains(id)).toList();
+    final toDelete = candidateMsgIds
+        .where((id) => !stillReferenced.contains(id))
+        .toList();
     if (toDelete.isEmpty) return;
     try {
       await _ensureConnected();
@@ -4238,8 +4520,9 @@ class DriveController extends ChangeNotifier {
   }
 
   Future<void> deleteRevision(DriveItem item, FileRevision revision) async {
-    final nextRevisions =
-        item.revisions.where((r) => r.id != revision.id).toList();
+    final nextRevisions = item.revisions
+        .where((r) => r.id != revision.id)
+        .toList();
     final updated = item.copyWith(
       revisions: nextRevisions,
       updatedAt: DateTime.now().toUtc(),
@@ -4280,10 +4563,7 @@ class DriveController extends ChangeNotifier {
     return bytes;
   }
 
-  Future<void> exportIndexJson(
-    String filePath, {
-    bool encrypt = false,
-  }) async {
+  Future<void> exportIndexJson(String filePath, {bool encrypt = false}) async {
     final bytes = await buildIndexBackupBytes(encrypt: encrypt);
     await File(filePath).writeAsBytes(bytes, flush: true);
     _statusMessage = 'Exported index backup.';
@@ -4419,7 +4699,8 @@ class DriveController extends ChangeNotifier {
       );
       if (_disposed || gen != _sessionGeneration) return;
       if (snapshot == null) {
-        _statusMessage = 'No pinned FerroGram index found in "${channel.title}".';
+        _statusMessage =
+            'No pinned FerroGram index found in "${channel.title}".';
       } else {
         _pendingAutoPush = false;
         _autoPushFirstPendingAt = null;
@@ -4471,6 +4752,7 @@ class DriveController extends ChangeNotifier {
     _cancelAllActiveTransfers();
     audioPlayback.dispose();
     transfersTick.dispose();
+    unawaited(_mcpServer.stop().catchError((Object _) {}));
     unawaited(_streamServer.dispose().catchError((Object _) {}));
     unawaited(_background.stop().catchError((Object _) {}));
     unawaited(_telegram.disconnect().catchError((Object _) {}));

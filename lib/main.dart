@@ -11,6 +11,7 @@ import 'screens/drive_home_screen.dart';
 import 'screens/onboarding_screen.dart';
 import 'services/background_transfer_service.dart';
 import 'services/database_service.dart';
+import 'services/desktop_background_service.dart';
 import 'services/secure_prefs_service.dart';
 import 'state/drive_controller.dart';
 import 'theme/app_theme.dart';
@@ -44,6 +45,11 @@ void main() {
     };
     DatabaseService.ensureInitializedForPlatform();
     BackgroundTransferService.init();
+    try {
+      await DesktopBackgroundService.initialize();
+    } catch (error, stack) {
+      _logCrash('DesktopBackground', error, stack);
+    }
     final prefsService = SecurePrefsService();
     final initialPrefs = await prefsService.loadStartupPrefs();
     runApp(

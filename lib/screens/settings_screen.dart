@@ -1,10 +1,12 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/telegram_session.dart';
 import '../services/format_utils.dart';
 import '../services/desktop_notify_service.dart';
+import '../services/secure_prefs_service.dart';
 import '../state/drive_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_lock_screen.dart';
@@ -63,19 +65,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isWide = constraints.maxWidth >= 900;
-                final horizontalPadding =
-                    constraints.maxWidth >= 600 ? 28.0 : 16.0;
+                final horizontalPadding = constraints.maxWidth >= 600
+                    ? 28.0
+                    : 16.0;
 
                 final accountCard = _buildAccountSection(controller, theme);
-                final encryptionCard =
-                    _buildEncryptionSection(controller, theme);
+                final encryptionCard = _buildEncryptionSection(
+                  controller,
+                  theme,
+                );
                 final appLockCard = _buildAppLockSection(controller, theme);
+                final mcpCard = _buildMcpSection(controller, theme);
                 final syncCard = _buildSyncSection(controller, theme);
                 final cacheCard = _buildCacheSection(controller, theme);
-                final transfersCard =
-                    _buildTransfersAndNotifySection(controller, theme);
-                final appearanceCard =
-                    _buildAppearanceSection(controller, theme);
+                final transfersCard = _buildTransfersAndNotifySection(
+                  controller,
+                  theme,
+                );
+                final appearanceCard = _buildAppearanceSection(
+                  controller,
+                  theme,
+                );
                 final logoutButton = _buildLogoutButton(controller);
 
                 return SingleChildScrollView(
@@ -120,6 +130,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                           const SizedBox(height: 24),
                                           appLockCard,
                                           const SizedBox(height: 24),
+                                          if (controller.supportsMcpServer) ...[
+                                            mcpCard,
+                                            const SizedBox(height: 24),
+                                          ],
                                           transfersCard,
                                           const SizedBox(height: 24),
                                           logoutButton,
@@ -139,6 +153,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 const SizedBox(height: 22),
                                 appLockCard,
                                 const SizedBox(height: 22),
+                                if (controller.supportsMcpServer) ...[
+                                  mcpCard,
+                                  const SizedBox(height: 22),
+                                ],
                                 transfersCard,
                                 const SizedBox(height: 22),
                                 syncCard,
@@ -187,10 +205,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     controller.isConnected ? 'Online' : 'Offline',
                     style: const TextStyle(fontSize: 14),
                   ),
-                  backgroundColor: (controller.isConnected
-                          ? const Color(0xFF3FB950)
-                          : Colors.orange)
-                      .withValues(alpha: 0.16),
+                  backgroundColor:
+                      (controller.isConnected
+                              ? const Color(0xFF3FB950)
+                              : Colors.orange)
+                          .withValues(alpha: 0.16),
                   side: BorderSide.none,
                 ),
               ),
@@ -230,11 +249,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
           if (channels == null && loadErr == null) {
-            controller.listAvailableChannels().then((list) {
-              if (ctx.mounted) setDialogState(() => channels = list);
-            }).catchError((Object e) {
-              if (ctx.mounted) setDialogState(() => loadErr = e.toString());
-            });
+            controller
+                .listAvailableChannels()
+                .then((list) {
+                  if (ctx.mounted) setDialogState(() => channels = list);
+                })
+                .catchError((Object e) {
+                  if (ctx.mounted) setDialogState(() => loadErr = e.toString());
+                });
           }
 
           return AlertDialog(
@@ -244,66 +266,67 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: loadErr != null
                   ? Text('Could not load channels: $loadErr')
                   : channels == null
-                      ? const Padding(
-                          padding: EdgeInsets.all(24),
-                          child: Center(child: CircularProgressIndicator()),
-                        )
-                      : channels!.isEmpty
-                          ? const Text('No private channels found.')
-                          : ConstrainedBox(
-                              constraints: const BoxConstraints(maxHeight: 320),
-                              child: ListView.builder(
-                                shrinkWrap: true,
-                                itemCount: channels!.length,
-                                itemBuilder: (_, idx) {
-                                  final ch = channels![idx];
-                                  final isCurrent = ch.id == currentId;
-                                  return ListTile(
-                                    dense: true,
-                                    leading: Icon(
-                                      isCurrent
-                                          ? Icons.check_circle_rounded
-                                          : Icons.forum_outlined,
-                                      color: isCurrent
-                                          ? Theme.of(ctx).colorScheme.primary
-                                          : null,
-                                    ),
-                                    title: Text(
-                                      ch.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    subtitle: isCurrent
-                                        ? const Text('Active workspace')
-                                        : null,
-                                    onTap: isCurrent
-                                        ? () => Navigator.pop(ctx)
-                                        : () async {
-                                            Navigator.pop(ctx);
-                                            final ok = await controller
-                                                .switchStorageChannel(ch);
-                                            if (!mounted) return;
-                                            ScaffoldMessenger.of(context)
-                                                .showSnackBar(
-                                              SnackBar(
-                                                content: Text(
-                                                  ok
-                                                      ? 'Switched to "${ch.title}"'
-                                                      : (controller.error ??
-                                                          'Could not switch workspace'),
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                  );
-                                },
-                              ),
+                  ? const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  : channels!.isEmpty
+                  ? const Text('No private channels found.')
+                  : ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 320),
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: channels!.length,
+                        itemBuilder: (_, idx) {
+                          final ch = channels![idx];
+                          final isCurrent = ch.id == currentId;
+                          return ListTile(
+                            dense: true,
+                            leading: Icon(
+                              isCurrent
+                                  ? Icons.check_circle_rounded
+                                  : Icons.forum_outlined,
+                              color: isCurrent
+                                  ? Theme.of(ctx).colorScheme.primary
+                                  : null,
                             ),
+                            title: Text(
+                              ch.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: isCurrent
+                                ? const Text('Active workspace')
+                                : null,
+                            onTap: isCurrent
+                                ? () => Navigator.pop(ctx)
+                                : () async {
+                                    Navigator.pop(ctx);
+                                    final ok = await controller
+                                        .switchStorageChannel(ch);
+                                    if (!mounted) return;
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          ok
+                                              ? 'Switched to "${ch.title}"'
+                                              : (controller.error ??
+                                                    'Could not switch workspace'),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                          );
+                        },
+                      ),
+                    ),
             ),
             actions: [
               TextButton.icon(
                 onPressed: () async {
-                  final nameCtrl = TextEditingController(text: 'FerroGram Work');
+                  final nameCtrl = TextEditingController(
+                    text: 'FerroGram Work',
+                  );
                   final name = await showDialog<String>(
                     context: ctx,
                     builder: (dCtx) => AlertDialog(
@@ -334,13 +357,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   );
                   if (name == null || name.isEmpty || !ctx.mounted) return;
                   try {
-                    final created = await controller.createWorkspaceChannel(name);
+                    final created = await controller.createWorkspaceChannel(
+                      name,
+                    );
                     if (!ctx.mounted) return;
                     Navigator.pop(ctx);
                     await controller.switchStorageChannel(created);
                     if (!mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Created & switched to "${created.title}"')),
+                      SnackBar(
+                        content: Text(
+                          'Created & switched to "${created.title}"',
+                        ),
+                      ),
                     );
                   } catch (e) {
                     if (!mounted) return;
@@ -381,8 +410,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     if (enabled && !controller.hasPassphrase) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
-                          content:
-                              Text('Set an encryption passphrase below first.'),
+                          content: Text(
+                            'Set an encryption passphrase below first.',
+                          ),
                         ),
                       );
                       return;
@@ -428,14 +458,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           if (!mounted) return;
                           final message = switch (ok) {
                             true => 'Passphrase check succeeded.',
-                            false =>
-                              'Passphrase does NOT match the stored verification check!',
-                            null =>
-                              'No verification check saved yet. Re-save your passphrase to create one.',
+                            false => 'Passphrase does NOT match the stored verification check!',
+                            null => 'No verification check saved yet. Re-save your passphrase to create one.',
                           };
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(message)),
-                          );
+                          ScaffoldMessenger.of(context)
+                              .showSnackBar(SnackBar(content: Text(message)));
                         },
                         child: const Text('Verify'),
                       ),
@@ -449,8 +476,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           if (mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
-                                content:
-                                    Text('Passphrase cleared from device.'),
+                                content: Text(
+                                  'Passphrase cleared from device.',
+                                ),
                               ),
                             );
                           }
@@ -461,8 +489,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onPressed: () async {
                         final value = _passphraseCtrl.text;
                         if (value.isEmpty) return;
-                        final existingCheck =
-                            await controller.verifyPassphrase(candidate: value);
+                        final existingCheck = await controller.verifyPassphrase(
+                          candidate: value,
+                        );
                         if (!mounted) return;
                         if (existingCheck == false) {
                           final override = await showDialog<bool>(
@@ -588,12 +617,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ListTile(
                   leading: const Icon(Icons.timer_outlined),
                   title: const Text('Auto-lock after background'),
+                  subtitle:
+                      controller.appLockTimeoutSeconds ==
+                          SecurePrefsService.appLockUntilDeviceLock
+                      ? const Text(
+                          'Stays unlocked until you lock your device screen.',
+                        )
+                      : null,
                   trailing: FerroDropdown<int>(
-                    value: const [0, 60, 300, 900]
-                            .contains(controller.appLockTimeoutSeconds)
+                    value:
+                        const [
+                          0,
+                          60,
+                          300,
+                          900,
+                          SecurePrefsService.appLockUntilDeviceLock,
+                        ].contains(controller.appLockTimeoutSeconds)
                         ? controller.appLockTimeoutSeconds
                         : 60,
-                    minMenuWidth: 180,
+                    minMenuWidth: 230,
+                    maxMenuWidth: 290,
                     options: const [
                       FerroDropdownOption(
                         value: 0,
@@ -615,6 +658,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         label: '15 minutes',
                         icon: Icons.schedule_rounded,
                       ),
+                      FerroDropdownOption(
+                        value: SecurePrefsService.appLockUntilDeviceLock,
+                        label: 'Until screen lock',
+                        subtitle: "Don't lock until I lock my device",
+                        icon: Icons.screen_lock_portrait_rounded,
+                      ),
                     ],
                     onChanged: controller.setAppLockTimeoutSeconds,
                   ),
@@ -625,6 +674,149 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ],
     );
+  }
+
+  Widget _buildMcpSection(DriveController controller, ThemeData theme) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionLabel(theme, 'MCP INTEGRATION'),
+        Card(
+          child: Column(
+            children: [
+              SwitchListTile(
+                secondary: const Icon(Icons.hub_outlined),
+                title: const Text('Enable FerroGram MCP server'),
+                subtitle: Text(
+                  controller.mcpServerRunning
+                      ? 'Available to local AI clients while FerroGram is running, including in the system tray.'
+                      : 'Let local AI clients search your drive and read file metadata.',
+                ),
+                value: controller.mcpServerEnabled,
+                onChanged: (enabled) =>
+                    _setMcpServerEnabled(controller, enabled),
+              ),
+              if (controller.mcpServerRunning) ...[
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Streamable HTTP endpoint'),
+                  subtitle: SelectableText(controller.mcpServerEndpoint),
+                  trailing: IconButton(
+                    tooltip: 'Copy MCP endpoint',
+                    onPressed: () =>
+                        _copyMcpValue(controller.mcpServerEndpoint),
+                    icon: const Icon(Icons.copy_rounded),
+                  ),
+                ),
+                ListTile(
+                  title: const Text('Bearer access token'),
+                  subtitle: const Text(
+                    'Stored in secure preferences. Copy it into your MCP client; keep it private.',
+                  ),
+                  trailing: IconButton(
+                    tooltip: 'Copy MCP access token',
+                    onPressed: controller.mcpAccessToken == null
+                        ? null
+                        : () => _copyMcpValue(controller.mcpAccessToken!),
+                    icon: const Icon(Icons.key_rounded),
+                  ),
+                ),
+                ListTile(
+                  leading: Icon(
+                    Icons.key_off_rounded,
+                    color: theme.colorScheme.error,
+                  ),
+                  title: const Text('Revoke bearer token'),
+                  subtitle: const Text(
+                    'Invalidates the current token and creates a replacement. Update your MCP client.',
+                  ),
+                  trailing: TextButton(
+                    onPressed: () => _confirmMcpTokenRevocation(controller),
+                    child: const Text('Revoke'),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Text(
+                    'Read-only tools: search_files, list_folder, and get_file_metadata. '
+                    'File contents and locked vault contents are not exposed. '
+                    'MCP requests are blocked while FerroGram is locked.',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+              if (controller.mcpServerError != null)
+                ListTile(
+                  leading: const Icon(Icons.error_outline, color: Colors.red),
+                  title: const Text('MCP server could not start'),
+                  subtitle: Text(controller.mcpServerError!),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _setMcpServerEnabled(
+    DriveController controller,
+    bool enabled,
+  ) async {
+    try {
+      await controller.setMcpServerEnabled(enabled);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not update MCP server: $error')),
+      );
+    }
+  }
+
+  Future<void> _confirmMcpTokenRevocation(DriveController controller) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Revoke MCP bearer token?'),
+        content: const Text(
+          'The current token will stop working immediately. FerroGram will '
+          'generate a replacement token, and you will need to update your MCP '
+          'client with it.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Revoke token'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      await controller.revokeMcpAccessToken();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('MCP token revoked. Copy the replacement token.'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not revoke MCP token: $error')),
+      );
+    }
+  }
+
+  Future<void> _copyMcpValue(String value) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('Copied to clipboard')));
   }
 
   Widget _buildTransfersAndNotifySection(
@@ -642,12 +834,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ];
     final validUpload =
         speedOptions.any((o) => o.value == cfg.maxUploadBytesPerSec)
-            ? cfg.maxUploadBytesPerSec
-            : 0;
+        ? cfg.maxUploadBytesPerSec
+        : 0;
     final validDownload =
         speedOptions.any((o) => o.value == cfg.maxDownloadBytesPerSec)
-            ? cfg.maxDownloadBytesPerSec
-            : 0;
+        ? cfg.maxDownloadBytesPerSec
+        : 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -716,9 +908,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               label: '${h.toString().padLeft(2, '0')}:00',
                             ),
                         ],
-                        onChanged: (h) => controller.updateTransferScheduleConfig(
-                          cfg.copyWith(startHour: h),
-                        ),
+                        onChanged: (h) =>
+                            controller.updateTransferScheduleConfig(
+                              cfg.copyWith(startHour: h),
+                            ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
@@ -737,9 +930,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               label: '${h.toString().padLeft(2, '0')}:00',
                             ),
                         ],
-                        onChanged: (h) => controller.updateTransferScheduleConfig(
-                          cfg.copyWith(endHour: h),
-                        ),
+                        onChanged: (h) =>
+                            controller.updateTransferScheduleConfig(
+                              cfg.copyWith(endHour: h),
+                            ),
                       ),
                     ],
                   ),
@@ -787,8 +981,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 subtitle: const Text(
                   'Smart-merges the latest pinned snapshot with local edits using timestamps and tombstones.',
                 ),
-                onTap:
-                    controller.busy ? null : controller.pullIndexFromTelegram,
+                onTap: controller.busy
+                    ? null
+                    : controller.pullIndexFromTelegram,
               ),
               const Divider(height: 1),
               ListTile(
@@ -802,7 +997,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     : () async {
                         try {
                           final bytes = await controller.buildIndexBackupBytes(
-                            encrypt: controller.encryptByDefault &&
+                            encrypt:
+                                controller.encryptByDefault &&
                                 controller.hasPassphrase,
                           );
                           final uri = await FilePicker.saveFile(
@@ -897,8 +1093,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   'Automatically permanently deletes items older than the retention period.',
                 ),
                 trailing: FerroDropdown<int>(
-                  value: const [0, 7, 14, 30, 90]
-                          .contains(controller.trashRetentionDays)
+                  value:
+                      const [
+                        0,
+                        7,
+                        14,
+                        30,
+                        90,
+                      ].contains(controller.trashRetentionDays)
                       ? controller.trashRetentionDays
                       : 30,
                   minMenuWidth: 176,
@@ -946,7 +1148,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : TextButton(
-                        onPressed: (_offlineBytes ?? 0) == 0 &&
+                        onPressed:
+                            (_offlineBytes ?? 0) == 0 &&
                                 controller.offlineCount == 0
                             ? null
                             : () async {
@@ -1110,8 +1313,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final swatchColor = isDark ? option.darkPrimary : option.lightPrimary;
     final onSwatch =
         ThemeData.estimateBrightnessForColor(swatchColor) == Brightness.dark
-            ? Colors.white
-            : const Color(0xFF0A0F18);
+        ? Colors.white
+        : const Color(0xFF0A0F18);
 
     return Material(
       color: selected

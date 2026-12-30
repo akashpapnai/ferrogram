@@ -148,12 +148,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   final FocusNode _focusNode = FocusNode();
 
   late int _currentIndex;
-  int _slideDirection = 1; // 1 = forward (next), -1 = backward (prev)
   double _dragOffsetX = 0;
   bool _isDragging = false;
   bool _isZoomed = false;
   TransferControl _control = TransferControl();
   int _loadToken = 0;
+  int _navToken = 0;
 
   File? _cachedFile;
   File? _previewThumb;
@@ -182,6 +182,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   Duration _audioPreviewPosition = Duration.zero;
   bool _audioPreviewPlaying = false;
   bool _audioHandoffInProgress = false;
+  bool _audioStreamTransferred = false;
 
   DriveItem get _item => widget.items[_currentIndex];
   bool get _isVideo => MediaViewerScreen.isVideo(_item);
@@ -226,13 +227,32 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
   }
 
-  void _goToIndex(int index) {
+  Future<void> _goToIndex(int index) async {
     if (index < 0 || index >= widget.items.length || index == _currentIndex) {
       return;
     }
+    final navToken = ++_navToken;
+    final prevItem = _item;
+    final wasStreamingAudio = _isAudio && _isStreaming;
     _control.cancel();
     unawaited(MediaSessionService.instance.clear(_videoSessionOwner));
     _control = TransferControl();
+    // Abort any active loopback HTTP stream for the outgoing item BEFORE
+    // pausing or disposing GStreamer/mpv players so `GST_STATE_NULL` never
+    // deadlocks the GTK/Dart main thread on Linux.
+    _driveController?.abortMediaStreamsFor(prevItem.id);
+    if (wasStreamingAudio) {
+      if (Platform.isLinux) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      if (!mounted || navToken != _navToken) return;
+      try {
+        await _audioPreviewKey.currentState
+            ?.pauseForHandoff()
+            .timeout(const Duration(milliseconds: 250));
+      } catch (_) {}
+      if (!mounted || navToken != _navToken) return;
+    }
     _videoCtrl?.removeListener(_onVideoTick);
     final prevVideo = _videoCtrl;
     _videoCtrl = null;
@@ -259,7 +279,6 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     _zoomCtrl.value = Matrix4.identity();
 
     setState(() {
-      _slideDirection = index > _currentIndex ? 1 : -1;
       _dragOffsetX = 0;
       _isDragging = false;
       _currentIndex = index;
@@ -292,6 +311,10 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     final currentItem = _item;
     final currentControl = _control;
     final controller = context.read<DriveController>();
+
+    if (_isAudio || _isVideo) {
+      unawaited(controller.audioPlayback.pauseIfPlaying());
+    }
 
     setState(() {
       _loading = true;
@@ -650,6 +673,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         initialPosition: _audioPreviewPosition,
         initialStreamUri: _streamUri,
         initialFile: _cachedFile,
+        onAbortStream: controller.abortMediaStreamsFor,
         resolver: (track) async {
           if (track.chunks.isNotEmpty &&
               (!track.encrypted || controller.hasPassphrase)) {
@@ -671,6 +695,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
 
     if (mounted) {
+      _audioStreamTransferred = true;
       await WidgetsBinding.instance.endOfFrame;
       if (mounted) navigator.pop();
     }
@@ -795,6 +820,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
     _loadToken++;
     _control.cancel();
+    if (widget.items.isNotEmpty && !_audioStreamTransferred) {
+      _driveController?.abortMediaStreamsFor(_item.id);
+    }
     _videoCtrl?.removeListener(_onVideoTick);
     final vp = _videoCtrl;
     _videoCtrl = null;
@@ -908,6 +936,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             behavior: HitTestBehavior.translucent,
             onHorizontalDragStart: (_) {
               if (_isStandaloneDoc ||
+                  _isAudio ||
+                  _isVideo ||
                   widget.items.length <= 1 ||
                   _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
                 return;
@@ -915,7 +945,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
               setState(() => _isDragging = true);
             },
             onHorizontalDragUpdate: (details) {
-              if (!_isDragging || _isStandaloneDoc) return;
+              if (!_isDragging || _isStandaloneDoc || _isAudio || _isVideo) {
+                return;
+              }
               final delta = details.primaryDelta ?? 0;
               final atStartEdge =
                   _currentIndex == 0 && _dragOffsetX + delta > 0;
@@ -941,7 +973,15 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             },
             onHorizontalDragEnd: (details) {
               if (_isStandaloneDoc ||
+                  _isAudio ||
+                  _isVideo ||
                   _zoomCtrl.value.getMaxScaleOnAxis() > 1.05) {
+                if (_isDragging || _dragOffsetX != 0) {
+                  setState(() {
+                    _isDragging = false;
+                    _dragOffsetX = 0;
+                  });
+                }
                 return;
               }
               final velocity = details.primaryVelocity ?? 0;
@@ -961,68 +1001,56 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             child: Stack(
               children: [
                 Positioned.fill(
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween<double>(end: _dragOffsetX),
-                    duration: _isDragging
-                        ? Duration.zero
-                        : const Duration(milliseconds: 220),
-                    curve: Curves.easeOutCubic,
-                    builder: (context, dx, child) {
-                      final width = MediaQuery.of(context).size.width;
-                      final progress = width > 0
-                          ? (dx.abs() / width).clamp(0.0, 1.0)
-                          : 0.0;
-                      return Opacity(
-                        opacity: (1.0 - progress * 0.3).clamp(0.7, 1.0),
-                        child: Transform.translate(
-                          offset: Offset(dx, 0),
-                          child: Transform.scale(
-                            scale: 1.0 - progress * 0.07,
-                            child: child,
+                  child: (_isAudio || _isVideo || _isStandaloneDoc)
+                      ? AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 220),
+                          switchInCurve: Curves.easeOutCubic,
+                          switchOutCurve: Curves.easeInCubic,
+                          transitionBuilder: (child, animation) =>
+                              FadeTransition(opacity: animation, child: child),
+                          child: KeyedSubtree(
+                            key: ValueKey(_item.id),
+                            child: Center(child: _buildBody()),
                           ),
-                        ),
-                      );
-                    },
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 300),
-                      reverseDuration: const Duration(milliseconds: 240),
-                      switchInCurve: Curves.easeOutCubic,
-                      switchOutCurve: Curves.easeInCubic,
-                      transitionBuilder: (child, animation) {
-                        if (_isStandaloneDoc) {
-                          return FadeTransition(
-                            opacity: animation,
-                            child: child,
-                          );
-                        }
-                        final isIncoming = child.key == ValueKey(_item.id);
-                        final offsetTween = isIncoming
-                            ? Tween<Offset>(
-                                begin: Offset(0.32 * _slideDirection, 0),
-                                end: Offset.zero,
-                              )
-                            : Tween<Offset>(
-                                begin: Offset(-0.32 * _slideDirection, 0),
-                                end: Offset.zero,
-                              );
-                        final scaleTween = Tween<double>(begin: 0.96, end: 1.0);
-                        return SlideTransition(
-                          position: offsetTween.animate(animation),
-                          child: FadeTransition(
-                            opacity: animation,
-                            child: ScaleTransition(
-                              scale: scaleTween.animate(animation),
-                              child: child,
+                        )
+                      : TweenAnimationBuilder<double>(
+                          tween: Tween<double>(end: _dragOffsetX),
+                          duration: _isDragging
+                              ? Duration.zero
+                              : const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          builder: (context, dx, child) {
+                            final width = MediaQuery.of(context).size.width;
+                            final progress = width > 0
+                                ? (dx.abs() / width).clamp(0.0, 1.0)
+                                : 0.0;
+                            return Opacity(
+                              opacity: (1.0 - progress * 0.3).clamp(0.7, 1.0),
+                              child: Transform.translate(
+                                offset: Offset(dx, 0),
+                                child: Transform.scale(
+                                  scale: 1.0 - progress * 0.07,
+                                  child: child,
+                                ),
+                              ),
+                            );
+                          },
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 240),
+                            reverseDuration: const Duration(milliseconds: 200),
+                            switchInCurve: Curves.easeOutCubic,
+                            switchOutCurve: Curves.easeInCubic,
+                            transitionBuilder: (child, animation) =>
+                                FadeTransition(
+                                  opacity: animation,
+                                  child: child,
+                                ),
+                            child: KeyedSubtree(
+                              key: ValueKey(_item.id),
+                              child: Center(child: _buildBody()),
                             ),
                           ),
-                        );
-                      },
-                      child: KeyedSubtree(
-                        key: ValueKey(_item.id),
-                        child: Center(child: _buildBody()),
-                      ),
-                    ),
-                  ),
+                        ),
                 ),
                 if (_hasPrev && !_isFullscreen)
                   Positioned(
