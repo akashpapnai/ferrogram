@@ -36,6 +36,7 @@ class PreloadedPrefs {
     this.transferScheduleStartHour = 22,
     this.transferScheduleEndHour = 7,
     this.vaultFoldersJson,
+    this.mcpServerEnabled = false,
   });
 
   final ThemeMode themeMode;
@@ -59,6 +60,7 @@ class PreloadedPrefs {
   final int transferScheduleStartHour;
   final int transferScheduleEndHour;
   final String? vaultFoldersJson;
+  final bool mcpServerEnabled;
 }
 
 /// Persists sensitive Telegram credentials, session auth key, and optional
@@ -68,9 +70,11 @@ class SecurePrefsService {
     FlutterSecureStorage? storage,
     Future<File> Function()? fallbackFileProvider,
     bool? enableLinuxFallback,
-  })  : _storage = storage ?? const FlutterSecureStorage(),
-        _fallbackFileProvider = fallbackFileProvider ?? _defaultFallbackFile,
-        _enableLinuxFallback = enableLinuxFallback ?? Platform.isLinux;
+  }) : _storage = storage ?? const FlutterSecureStorage(),
+       _fallbackFileProvider = fallbackFileProvider ?? _defaultFallbackFile,
+       _enableLinuxFallback = enableLinuxFallback ?? Platform.isLinux;
+
+  static const int appLockUntilDeviceLock = -1;
 
   static const _fallbackFileName = 'secure_prefs_fallback.json';
   static const _sessionKey = 'ferrogram_session_v1';
@@ -80,7 +84,8 @@ class SecurePrefsService {
   static const _themeModeKey = 'ferrogram_theme_mode_v1';
   static const _accentThemeKey = 'ferrogram_accent_theme_v1';
   static const _gridViewKey = 'ferrogram_grid_view_v1';
-  static const _maxConcurrentTransfersKey = 'ferrogram_max_concurrent_transfers_v1';
+  static const _maxConcurrentTransfersKey =
+      'ferrogram_max_concurrent_transfers_v1';
   static const _sortFieldKey = 'ferrogram_sort_field_v1';
   static const _sortAscendingKey = 'ferrogram_sort_ascending_v1';
   static const _deduplicateUploadsKey = 'ferrogram_deduplicate_uploads_v1';
@@ -97,6 +102,9 @@ class SecurePrefsService {
   static const _scheduleStartHourKey = 'ferrogram_transfer_schedule_start_v1';
   static const _scheduleEndHourKey = 'ferrogram_transfer_schedule_end_v1';
   static const _vaultFoldersKey = 'ferrogram_vault_folders_v1';
+  static const _mcpServerEnabledKey = 'ferrogram_mcp_server_enabled_v1';
+  static const _mcpServerTokenKey = 'ferrogram_mcp_server_token_v1';
+  static const _markdownReaderPrefsKey = 'ferrogram_markdown_reader_prefs_v1';
 
   final FlutterSecureStorage _storage;
   final Future<File> Function() _fallbackFileProvider;
@@ -249,6 +257,7 @@ class SecurePrefsService {
       loadTransferScheduleStartHour(),
       loadTransferScheduleEndHour(),
       loadVaultFoldersJson(),
+      loadMcpServerEnabled(),
     ]);
     final pinHash = results[12] as String?;
     return PreloadedPrefs(
@@ -273,6 +282,7 @@ class SecurePrefsService {
       transferScheduleStartHour: results[18]! as int,
       transferScheduleEndHour: results[19]! as int,
       vaultFoldersJson: results[20] as String?,
+      mcpServerEnabled: results[21]! as bool,
     );
   }
 
@@ -438,11 +448,15 @@ class SecurePrefsService {
     final raw = await _safeRead(_appLockTimeoutKey);
     final parsed = raw == null ? null : int.tryParse(raw);
     if (parsed == null) return 60;
+    if (parsed == appLockUntilDeviceLock) return appLockUntilDeviceLock;
     return parsed.clamp(0, 3600);
   }
 
   Future<void> saveAppLockTimeoutSeconds(int seconds) {
-    return _safeWrite(_appLockTimeoutKey, seconds.clamp(0, 3600).toString());
+    final value = seconds == appLockUntilDeviceLock
+        ? appLockUntilDeviceLock
+        : seconds.clamp(0, 3600);
+    return _safeWrite(_appLockTimeoutKey, value.toString());
   }
 
   Future<bool> loadBiometricUnlockEnabled() async {
@@ -512,5 +526,29 @@ class SecurePrefsService {
 
   Future<void> saveVaultFoldersJson(String json) {
     return _safeWrite(_vaultFoldersKey, json);
+  }
+
+  Future<bool> loadMcpServerEnabled() async {
+    return (await _safeRead(_mcpServerEnabledKey)) == 'true';
+  }
+
+  Future<void> saveMcpServerEnabled(bool enabled) {
+    return _safeWrite(_mcpServerEnabledKey, enabled ? 'true' : 'false');
+  }
+
+  Future<String?> loadMcpServerToken() {
+    return _safeRead(_mcpServerTokenKey);
+  }
+
+  Future<void> saveMcpServerToken(String token) {
+    return _safeWrite(_mcpServerTokenKey, token);
+  }
+
+  Future<String?> loadMarkdownReaderPrefsJson() {
+    return _safeRead(_markdownReaderPrefsKey);
+  }
+
+  Future<void> saveMarkdownReaderPrefsJson(String json) {
+    return _safeWrite(_markdownReaderPrefsKey, json);
   }
 }

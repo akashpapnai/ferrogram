@@ -21,6 +21,7 @@ import '../services/pptx_codec.dart';
 import '../services/xlsx_codec.dart';
 import '../services/zip_service.dart';
 import '../state/drive_controller.dart';
+import '../theme/app_theme.dart';
 import '../widgets/context_menu.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
@@ -46,10 +47,12 @@ class DriveHomeScreen extends StatefulWidget {
 
 class _DriveHomeScreenState extends State<DriveHomeScreen>
     with WidgetsBindingObserver {
-  static const MethodChannel _androidDropChannel =
-      MethodChannel('com.ferrogram.ferrogram/android_drop');
-  static const MethodChannel _appRetainChannel =
-      MethodChannel('com.ferrogram.ferrogram/app_retain');
+  static const MethodChannel _androidDropChannel = MethodChannel(
+    'com.ferrogram.ferrogram/android_drop',
+  );
+  static const MethodChannel _appRetainChannel = MethodChannel(
+    'com.ferrogram.ferrogram/app_retain',
+  );
 
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -103,8 +106,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     final items = controller.items;
     if (items.isEmpty) return;
     setState(() {
-      final allSelected =
-          items.every((item) => _selectedIds.contains(item.id));
+      final allSelected = items.every((item) => _selectedIds.contains(item.id));
       if (allSelected) {
         _selectedIds.clear();
         _selectionAnchorId = null;
@@ -124,8 +126,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   }) {
     setState(() {
       if (range && _selectionAnchorId != null) {
-        final anchorIndex =
-            visibleItems.indexWhere((e) => e.id == _selectionAnchorId);
+        final anchorIndex = visibleItems.indexWhere(
+          (e) => e.id == _selectionAnchorId,
+        );
         final targetIndex = visibleItems.indexWhere((e) => e.id == item.id);
         if (anchorIndex != -1 && targetIndex != -1) {
           final start = anchorIndex < targetIndex ? anchorIndex : targetIndex;
@@ -153,7 +156,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   ) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
-    final isCtrlOrMeta = HardwareKeyboard.instance.isControlPressed ||
+    final isCtrlOrMeta =
+        HardwareKeyboard.instance.isControlPressed ||
         HardwareKeyboard.instance.isMetaPressed;
 
     if (isCtrlOrMeta &&
@@ -207,8 +211,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Future<void> _drainPendingAndroidDrops() async {
     if (!mounted) return;
     try {
-      final raw = await _androidDropChannel
-          .invokeListMethod<dynamic>('drainPendingDrops');
+      final raw = await _androidDropChannel.invokeListMethod<dynamic>(
+        'drainPendingDrops',
+      );
       if (!mounted || raw == null || raw.isEmpty) return;
       final paths = raw.whereType<String>().where((s) => s.isNotEmpty).toList();
       if (paths.isNotEmpty) {
@@ -247,9 +252,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         final message = call.arguments is String
             ? call.arguments as String
             : 'Could not read dropped file.';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(message)),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
       case 'onFilesDropped':
         if (_isDragging) setState(() => _isDragging = false);
         final rawPaths = call.arguments;
@@ -293,7 +297,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Future<void> _cleanupAndroidDropTempFiles(List<String> paths) async {
     for (final filePath in paths) {
       try {
-        if (!filePath.contains('${Platform.pathSeparator}ferrogram_drops${Platform.pathSeparator}')) {
+        if (!filePath.contains(
+          '${Platform.pathSeparator}ferrogram_drops${Platform.pathSeparator}',
+        )) {
           continue;
         }
         final file = File(filePath);
@@ -327,10 +333,12 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     if (!mounted || shared.isEmpty || _handlingShare) return;
 
     final filePaths = shared
-        .where((s) =>
-            s.type == SharedMediaType.file ||
-            s.type == SharedMediaType.image ||
-            s.type == SharedMediaType.video)
+        .where(
+          (s) =>
+              s.type == SharedMediaType.file ||
+              s.type == SharedMediaType.image ||
+              s.type == SharedMediaType.video,
+        )
         .map((s) => s.path)
         .where((path) => path.isNotEmpty)
         .toList();
@@ -426,10 +434,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       ListTile(
                         leading: const Icon(Icons.home_outlined),
                         title: const Text('My Drive (Root)'),
-                        onTap: () => Navigator.pop(
-                          ctx,
-                          (confirmed: true, folderId: null),
-                        ),
+                        onTap: () => Navigator.pop(ctx, (
+                          confirmed: true,
+                          folderId: null,
+                        )),
                       ),
                       for (final folder in folders)
                         ListTile(
@@ -442,10 +450,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
-                          onTap: () => Navigator.pop(
-                            ctx,
-                            (confirmed: true, folderId: folder.id),
-                          ),
+                          onTap: () => Navigator.pop(ctx, (
+                            confirmed: true,
+                            folderId: folder.id,
+                          )),
                         ),
                     ],
                   ),
@@ -492,7 +500,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isAndroid) {
       unawaited(
-        _androidDropChannel.invokeMethod<void>('detach').catchError((Object _) {}),
+        _androidDropChannel
+            .invokeMethod<void>('detach')
+            .catchError((Object _) {}),
       );
       _androidDropChannel.setMethodCallHandler(null);
     }
@@ -581,9 +591,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       );
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not pick folder: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Could not pick folder: $e')));
       }
       return;
     }
@@ -613,110 +622,135 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     final folderName = controller.breadcrumbs.last.name;
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 22),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Add to "$folderName"',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Add to "$folderName"',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 18),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.upload_file_rounded,
-                      label: 'File',
-                      color: theme.colorScheme.primary,
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _handleUpload(controller);
-                      },
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.upload_file_rounded,
+                        label: 'File',
+                        color: theme.colorScheme.primary,
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _handleUpload(controller);
+                        },
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.drive_folder_upload_rounded,
-                      label: 'Folder',
-                      color: const Color(0xFF2AB7A9),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _handleUploadFolder(controller);
-                      },
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.drive_folder_upload_rounded,
+                        label: 'Folder',
+                        color: const Color(0xFF2AB7A9),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _handleUploadFolder(controller);
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.create_new_folder_rounded,
-                      label: 'New folder',
-                      color: const Color(0xFF5B8DEF),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _showNewFolderDialog(controller);
-                      },
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.create_new_folder_rounded,
+                        label: 'New folder',
+                        color: const Color(0xFF5B8DEF),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _showNewFolderDialog(controller);
+                        },
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.article_rounded,
-                      label: 'Word doc',
-                      color: const Color(0xFF2B7CD3),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _openNewWordDocument();
-                      },
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.article_rounded,
+                        label: 'Word doc',
+                        color: const Color(0xFF2B7CD3),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _openNewWordDocument();
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.table_chart_rounded,
-                      label: 'Excel sheet',
-                      color: const Color(0xFF1D6F42),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _openNewSpreadsheet();
-                      },
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.table_chart_rounded,
+                        label: 'Excel sheet',
+                        color: const Color(0xFF1D6F42),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _openNewSpreadsheet();
+                        },
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: _buildSheetActionTile(
-                      theme: theme,
-                      icon: Icons.slideshow_rounded,
-                      label: 'PowerPoint',
-                      color: const Color(0xFFD24726),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _openNewPresentation();
-                      },
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.slideshow_rounded,
+                        label: 'PowerPoint',
+                        color: const Color(0xFFD24726),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _openNewPresentation();
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              ),
-            ],
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildSheetActionTile(
+                        theme: theme,
+                        icon: Icons.description_outlined,
+                        label: 'Markdown',
+                        color: const Color(0xFF7C3AED),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          _openNewMarkdownDocument();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(child: SizedBox.shrink()),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -737,7 +771,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         borderRadius: BorderRadius.circular(20),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 8),
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -805,7 +839,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
-        title: Text(Platform.isAndroid ? 'Preparing to share…' : 'Opening file…'),
+        title: Text(
+          Platform.isAndroid ? 'Preparing to share…' : 'Opening file…',
+        ),
         content: Row(
           children: [
             const SizedBox(
@@ -895,8 +931,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           }
 
           final suggestions = existingAll
-              .where((t) =>
-                  !current.any((c) => c.toLowerCase() == t.toLowerCase()))
+              .where(
+                (t) => !current.any((c) => c.toLowerCase() == t.toLowerCase()),
+              )
               .toList();
 
           return AlertDialog(
@@ -982,10 +1019,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         },
       ),
     );
-    Future<void>.delayed(
-      const Duration(milliseconds: 350),
-      inputCtrl.dispose,
-    );
+    Future<void>.delayed(const Duration(milliseconds: 350), inputCtrl.dispose);
     if (saved == null || !mounted) return;
     await controller.setItemTags(item, saved);
   }
@@ -1120,7 +1154,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       final fallback = Platform.isAndroid || Platform.isIOS
           ? await getApplicationDocumentsDirectory()
           : (await getDownloadsDirectory() ??
-              await getApplicationDocumentsDirectory());
+                await getApplicationDocumentsDirectory());
       targetDir = fallback.path;
     }
 
@@ -1151,9 +1185,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
     String? targetDir;
     try {
-      final dirUri = await FilePicker.pickDirectory(
-        dialogTitle: dialogTitle,
-      );
+      final dirUri = await FilePicker.pickDirectory(dialogTitle: dialogTitle);
       if (dirUri != null && dirUri.scheme == 'file') {
         targetDir = dirUri.toFilePath();
       }
@@ -1165,7 +1197,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       final fallback = Platform.isAndroid || Platform.isIOS
           ? await getApplicationDocumentsDirectory()
           : (await getDownloadsDirectory() ??
-              await getApplicationDocumentsDirectory());
+                await getApplicationDocumentsDirectory());
       targetDir = fallback.path;
     }
 
@@ -1220,8 +1252,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     List<DriveItem> items,
   ) async {
     if (items.isEmpty) return;
-    final blockedIds =
-        await controller.collectSubtreeIds(items.where((i) => i.isFolder));
+    final blockedIds = await controller.collectSubtreeIds(
+      items.where((i) => i.isFolder),
+    );
     final folders = (await controller.listAllFolders())
         .where((f) => !blockedIds.contains(f.id))
         .toList();
@@ -1256,10 +1289,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     leading: const Icon(Icons.folder_outlined),
                     title: Text(folder.name),
                     selected: items.length == 1 && singleParentId == folder.id,
-                    onTap: () => Navigator.pop(
-                      ctx,
-                      (selected: true, parentId: folder.id),
-                    ),
+                    onTap: () => Navigator.pop(ctx, (
+                      selected: true,
+                      parentId: folder.id,
+                    )),
                   ),
               ],
             ),
@@ -1290,7 +1323,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _detailRow('Type', item.isFolder ? 'Folder' : (item.mimeType ?? 'File')),
+              _detailRow(
+                'Type',
+                item.isFolder ? 'Folder' : (item.mimeType ?? 'File'),
+              ),
               if (item.isFile) ...[
                 _detailRow('Size', FormatUtils.formatBytes(item.size)),
                 _detailRow('Chunks', '${item.chunks.length}'),
@@ -1363,8 +1399,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         content: Text(
           single != null
               ? (single.isFolder
-                  ? 'This folder and everything inside it will be moved to Trash. You can restore it anytime.'
-                  : 'This file will be moved to Trash. You can restore it anytime.')
+                    ? 'This folder and everything inside it will be moved to Trash. You can restore it anytime.'
+                    : 'This file will be moved to Trash. You can restore it anytime.')
               : 'Selected items (and anything inside selected folders) will be moved to Trash. You can restore them anytime.',
         ),
         actions: [
@@ -1411,8 +1447,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         content: Text(
           single != null
               ? (single.isFolder
-                  ? 'This permanently deletes the folder and all nested files from FerroGram and your Telegram channel. This cannot be undone.'
-                  : 'This permanently deletes the file from FerroGram and your Telegram channel. This cannot be undone.')
+                    ? 'This permanently deletes the folder and all nested files from FerroGram and your Telegram channel. This cannot be undone.'
+                    : 'This permanently deletes the file from FerroGram and your Telegram channel. This cannot be undone.')
               : 'This permanently deletes the selected items and all nested files from FerroGram and your Telegram channel. This cannot be undone.',
         ),
         actions: [
@@ -1506,9 +1542,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         );
         controller.clearError();
       } else if (controller.statusMessage != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(controller.statusMessage!)),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(controller.statusMessage!)));
         controller.clearStatus();
       }
     });
@@ -1528,7 +1563,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         !controller.viewingTrash && controller.breadcrumbs.length > 1;
     final hasInternalBack =
         selectionActive || hasSearch || controller.viewingTrash || inSubfolder;
-    final allSelected = controller.items.isNotEmpty &&
+    final allSelected =
+        controller.items.isNotEmpty &&
         selectedItems.length == controller.items.length;
 
     return PopScope(
@@ -1576,311 +1612,385 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   isWide: isWide,
                 )
               : isWide
-                  ? AppBar(
-                      titleSpacing: 20,
-                      title: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 460),
-                        child: TextField(
-                          controller: _searchCtrl,
-                          focusNode: _searchFocusNode,
-                          onChanged: controller.setSearchQuery,
-                          decoration: InputDecoration(
-                            hintText: 'Search files & folders…',
-                            prefixIcon: const Icon(
-                              Icons.search_rounded,
-                              size: 21,
-                            ),
-                            suffixIcon: controller.searchQuery.isNotEmpty
-                                ? IconButton(
-                                    icon: const Icon(
-                                      Icons.close_rounded,
-                                      size: 19,
-                                    ),
-                                    onPressed: () {
-                                      _searchCtrl.clear();
-                                      controller.setSearchQuery('');
-                                    },
-                                  )
-                                : null,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 12,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(
-                                color: theme.colorScheme.outline,
-                              ),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(
-                                color: theme.colorScheme.outline,
-                              ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(14),
-                              borderSide: BorderSide(
-                                color: theme.colorScheme.primary,
-                                width: 1.5,
-                              ),
-                            ),
+              ? AppBar(
+                  titleSpacing: 20,
+                  title: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: TextField(
+                      controller: _searchCtrl,
+                      focusNode: _searchFocusNode,
+                      onChanged: controller.setSearchQuery,
+                      decoration: InputDecoration(
+                        hintText: 'Search files & folders…',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 21),
+                        suffixIcon: controller.searchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.close_rounded, size: 19),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  controller.setSearchQuery('');
+                                },
+                              )
+                            : null,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.outline,
+                          ),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide(
+                            color: theme.colorScheme.primary,
+                            width: 1.5,
                           ),
                         ),
                       ),
-                      actions: [
-                        IconButton(
-                          tooltip: 'Sync now',
-                          onPressed: controller.syncing
-                              ? null
-                              : () => controller.syncFromTelegramIfNewer(
-                                    manual: true,
-                                  ),
-                          icon: controller.syncing
-                              ? const SizedBox(
-                                  width: 20,
-                                  height: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.2,
-                                  ),
-                                )
-                              : const Icon(Icons.sync_rounded),
-                        ),
-                        IconButton(
-                          tooltip:
-                              controller.gridView ? 'List view' : 'Grid view',
-                          onPressed: controller.toggleViewMode,
-                          icon: Icon(
-                            controller.gridView
-                                ? Icons.view_list_rounded
-                                : Icons.grid_view_rounded,
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Transfers',
-                          onPressed: _openTransfers,
-                          icon: Badge(
-                            isLabelVisible: controller.activeTransferCount > 0,
-                            label: Text('${controller.activeTransferCount}'),
-                            child: const Icon(Icons.swap_vert_rounded),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: 'Settings',
-                          onPressed: _openSettings,
-                          icon: const Icon(Icons.settings_outlined),
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                    )
-                  : _buildMobileSearchAppBar(controller, theme),
-      body: DropTarget(
-        enable: !controller.viewingTrash &&
-            (Platform.isLinux || Platform.isMacOS || Platform.isWindows) &&
-            (ModalRoute.of(context)?.isCurrent ?? true),
-        onDragEntered: (_) {
-          if (!mounted || _isDragging) return;
-          if (WidgetsBinding.instance.schedulerPhase ==
-              SchedulerPhase.persistentCallbacks) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted && !_isDragging) setState(() => _isDragging = true);
-            });
-          } else {
-            setState(() => _isDragging = true);
-          }
-        },
-        onDragExited: (_) {
-          if (!mounted || !_isDragging) return;
-          // DropTarget.didUpdateWidget can invoke onDragExited synchronously
-          // during build when `enable` flips to false (e.g., dialog opens).
-          if (WidgetsBinding.instance.schedulerPhase ==
-              SchedulerPhase.persistentCallbacks) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted && _isDragging) setState(() => _isDragging = false);
-            });
-          } else {
-            setState(() => _isDragging = false);
-          }
-        },
-        onDragDone: (details) {
-          if (mounted && _isDragging) setState(() => _isDragging = false);
-          unawaited(
-            _handleDroppedItems(controller, details.files).catchError((Object _) {}),
-          );
-        },
-        child: Stack(
-          children: [
-            Row(
-              children: [
-                if (isWide) ...[
-                  Container(
-                    width: isCompactHeight ? 240 : 276,
-                    color: sidebarBg,
-                    child: SafeArea(
-                      top: false,
-                      right: false,
-                      child: sidebar,
                     ),
                   ),
-                  const VerticalDivider(width: 1),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (controller.busy)
-                        const LinearProgressIndicator(minHeight: 2),
-                      _buildBreadcrumbBar(controller, theme, isWide: isWide),
-                      if (!controller.viewingTrash)
-                        _buildFilterChipBar(controller, theme, isWide: isWide),
-                      if (controller.viewingTrash && controller.items.isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 18,
-                            vertical: 10,
-                          ),
-                          decoration: BoxDecoration(
-                            color: theme.colorScheme.surface,
-                            border: Border(
-                              top: BorderSide(color: theme.colorScheme.outline),
+                  actions: [
+                    IconButton(
+                      tooltip: 'Sync now',
+                      onPressed: controller.syncing
+                          ? null
+                          : () => controller.syncFromTelegramIfNewer(
+                              manual: true,
                             ),
-                          ),
-                          child: Wrap(
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 12,
-                            runSpacing: 8,
-                            children: [
-                              Text(
-                                'Items stay in Telegram until deleted forever.',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurface
-                                      .withValues(alpha: 0.7),
-                                ),
+                      icon: controller.syncing
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
                               ),
-                              TextButton.icon(
-                                style: TextButton.styleFrom(
-                                  foregroundColor: Colors.redAccent,
-                                ),
-                                onPressed: controller.busy
-                                    ? null
-                                    : () => _confirmEmptyTrash(controller),
-                                icon: const Icon(Icons.delete_forever_outlined),
-                                label: const Text('Empty Trash'),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (isWide) const Divider(height: 1),
-                      Expanded(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.translucent,
-                          onSecondaryTapUp: controller.viewingTrash
-                              ? null
-                              : (details) => _showCanvasContextMenu(
-                                    controller,
-                                    details.globalPosition,
-                                  ),
-                          child: controller.items.isEmpty
-                              ? _buildEmptyView(controller)
-                              : _buildItemsView(controller),
+                            )
+                          : const Icon(Icons.sync_rounded),
+                    ),
+                    IconButton(
+                      tooltip: controller.gridView ? 'List view' : 'Grid view',
+                      onPressed: controller.toggleViewMode,
+                      icon: Icon(
+                        controller.gridView
+                            ? Icons.view_list_rounded
+                            : Icons.grid_view_rounded,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Transfers',
+                      onPressed: _openTransfers,
+                      icon: Badge(
+                        isLabelVisible: controller.activeTransferCount > 0,
+                        label: Text('${controller.activeTransferCount}'),
+                        child: const Icon(Icons.swap_vert_rounded),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Settings',
+                      onPressed: _openSettings,
+                      icon: const Icon(Icons.settings_outlined),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                )
+              : _buildMobileSearchAppBar(controller, theme),
+          body: DropTarget(
+            enable:
+                !controller.viewingTrash &&
+                (Platform.isLinux || Platform.isMacOS || Platform.isWindows) &&
+                (ModalRoute.of(context)?.isCurrent ?? true),
+            onDragEntered: (_) {
+              if (!mounted || _isDragging) return;
+              if (WidgetsBinding.instance.schedulerPhase ==
+                  SchedulerPhase.persistentCallbacks) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && !_isDragging) {
+                    setState(() => _isDragging = true);
+                  }
+                });
+              } else {
+                setState(() => _isDragging = true);
+              }
+            },
+            onDragExited: (_) {
+              if (!mounted || !_isDragging) return;
+              // DropTarget.didUpdateWidget can invoke onDragExited synchronously
+              // during build when `enable` flips to false (e.g., dialog opens).
+              if (WidgetsBinding.instance.schedulerPhase ==
+                  SchedulerPhase.persistentCallbacks) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && _isDragging) {
+                    setState(() => _isDragging = false);
+                  }
+                });
+              } else {
+                setState(() => _isDragging = false);
+              }
+            },
+            onDragDone: (details) {
+              if (mounted && _isDragging) setState(() => _isDragging = false);
+              unawaited(
+                _handleDroppedItems(
+                  controller,
+                  details.files,
+                ).catchError((Object _) {}),
+              );
+            },
+            child: Stack(
+              children: [
+                Row(
+                  children: [
+                    if (isWide) ...[
+                      Container(
+                        width: isCompactHeight ? 240 : 276,
+                        color: sidebarBg,
+                        child: SafeArea(
+                          top: false,
+                          right: false,
+                          child: sidebar,
                         ),
                       ),
+                      const VerticalDivider(width: 1),
                     ],
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (controller.busy)
+                            const LinearProgressIndicator(minHeight: 2),
+                          _buildBreadcrumbBar(
+                            controller,
+                            theme,
+                            isWide: isWide,
+                          ),
+                          if (!controller.viewingTrash)
+                            _buildFilterChipBar(
+                              controller,
+                              theme,
+                              isWide: isWide,
+                            ),
+                          if (controller.viewingTrash &&
+                              controller.items.isNotEmpty)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 18,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                color: theme.colorScheme.surface,
+                                border: Border(
+                                  top: BorderSide(
+                                    color: theme.colorScheme.outline,
+                                  ),
+                                ),
+                              ),
+                              child: Wrap(
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                spacing: 12,
+                                runSpacing: 8,
+                                children: [
+                                  Text(
+                                    'Items stay in Telegram until deleted forever.',
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurface
+                                          .withValues(alpha: 0.7),
+                                    ),
+                                  ),
+                                  TextButton.icon(
+                                    style: TextButton.styleFrom(
+                                      foregroundColor: Colors.redAccent,
+                                    ),
+                                    onPressed: controller.busy
+                                        ? null
+                                        : () => _confirmEmptyTrash(controller),
+                                    icon: const Icon(
+                                      Icons.delete_forever_outlined,
+                                    ),
+                                    label: const Text('Empty Trash'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (isWide) const Divider(height: 1),
+                          Expanded(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.translucent,
+                              onSecondaryTapUp: controller.viewingTrash
+                                  ? null
+                                  : (details) => _showCanvasContextMenu(
+                                      controller,
+                                      details.globalPosition,
+                                    ),
+                              child: controller.items.isEmpty
+                                  ? _buildEmptyView(controller)
+                                  : _buildItemsView(controller),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                if (_isDragging)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                        child: Container(
+                          color: theme.scaffoldBackgroundColor.withValues(
+                            alpha: 0.90,
+                          ),
+                          padding: const EdgeInsets.all(24),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.surface,
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
+                                color: theme.colorScheme.primary,
+                                width: 2.5,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.25),
+                                  blurRadius: 32,
+                                  offset: const Offset(0, 12),
+                                ),
+                              ],
+                            ),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 88,
+                                    height: 88,
+                                    decoration: BoxDecoration(
+                                      color: theme.colorScheme.primary
+                                          .withValues(alpha: 0.14),
+                                      borderRadius: BorderRadius.circular(24),
+                                    ),
+                                    child: Icon(
+                                      Icons.cloud_upload_rounded,
+                                      size: 46,
+                                      color: theme.colorScheme.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 20),
+                                  Text(
+                                    'Drop files or folders to upload',
+                                    style: theme.textTheme.titleLarge?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'Uploading to "${controller.breadcrumbs.last.name}"',
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      color: theme.colorScheme.onSurface
+                                          .withValues(alpha: 0.65),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
+                _buildFloatingTransferOverlay(
+                  controller,
+                  theme,
+                  isWide: isWide,
+                  selectionActive: selectionActive,
                 ),
               ],
             ),
-            if (_isDragging)
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                    child: Container(
-                      color: theme.scaffoldBackgroundColor
-                          .withValues(alpha: 0.90),
-                      padding: const EdgeInsets.all(24),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: theme.colorScheme.surface,
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(
-                            color: theme.colorScheme.primary,
-                            width: 2.5,
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.25),
-                              blurRadius: 32,
-                              offset: const Offset(0, 12),
-                            ),
-                          ],
-                        ),
-                        child: Center(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 88,
-                                height: 88,
-                                decoration: BoxDecoration(
-                                  color: theme.colorScheme.primary
-                                      .withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(24),
-                                ),
-                                child: Icon(
-                                  Icons.cloud_upload_rounded,
-                                  size: 46,
-                                  color: theme.colorScheme.primary,
-                                ),
-                              ),
-                              const SizedBox(height: 20),
-                              Text(
-                                'Drop files or folders to upload',
-                                style: theme.textTheme.titleLarge?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                'Uploading to "${controller.breadcrumbs.last.name}"',
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: theme.colorScheme.onSurface
-                                      .withValues(alpha: 0.65),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            _buildFloatingTransferOverlay(
-              controller,
-              theme,
-              isWide: isWide,
-              selectionActive: selectionActive,
-            ),
-          ],
+          ),
+          bottomNavigationBar: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              MiniAudioPlayer(service: controller.audioPlayback),
+              if (!isWide && !selectionActive)
+                _buildMobileBottomNav(controller, theme),
+            ],
+          ),
+          floatingActionButton:
+              (isWide || controller.viewingTrash || selectionActive)
+              ? null
+              : _buildCompactNewFab(controller, theme),
         ),
       ),
-      bottomNavigationBar: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          MiniAudioPlayer(service: controller.audioPlayback),
-          if (!isWide && !selectionActive)
-            _buildMobileBottomNav(controller, theme),
-        ],
-      ),
-      floatingActionButton: (isWide || controller.viewingTrash || selectionActive)
-          ? null
-          : FloatingActionButton.extended(
-              onPressed: () => _showUploadMenu(controller),
-              icon: const Icon(Icons.add_rounded),
-              label: const Text('New'),
+    );
+  }
+
+  Widget _buildCompactNewFab(DriveController controller, ThemeData theme) {
+    final accent = FerroAccentExtension.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final primary = theme.colorScheme.primary;
+    final fg = theme.colorScheme.onPrimary;
+    final topColor = Color.lerp(primary, accent.logoTop, isDark ? 0.35 : 0.25)!;
+    final bottomColor = Color.lerp(
+      primary,
+      accent.logoBottom,
+      isDark ? 0.28 : 0.18,
+    )!;
+
+    return Tooltip(
+      message: 'New',
+      child: Semantics(
+        button: true,
+        label: 'New',
+        child: Container(
+          width: 58,
+          height: 58,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [topColor, primary, bottomColor],
             ),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: isDark ? 0.22 : 0.32),
+              width: 1,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: primary.withValues(alpha: isDark ? 0.38 : 0.3),
+                blurRadius: 18,
+                offset: const Offset(0, 7),
+              ),
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.12),
+                blurRadius: 6,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => _showUploadMenu(controller),
+              splashColor: fg.withValues(alpha: 0.18),
+              highlightColor: fg.withValues(alpha: 0.08),
+              child: Center(
+                child: Icon(Icons.add_rounded, size: 30, color: fg),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1900,219 +2010,223 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
         if (active.isEmpty) return const SizedBox.shrink();
 
-    final current = active.firstWhere(
-      (t) => t.status == TransferStatus.running,
-      orElse: () => active.first,
-    );
-    final isUpload = current.direction == TransferDirection.upload;
-    final isPaused = current.status == TransferStatus.paused;
-    final isConnecting =
-        current.status == TransferStatus.queued ||
-        (current.status == TransferStatus.running &&
-            current.transferredBytes == 0 &&
-            current.totalBytes > 0);
-    final accent = isPaused
-        ? Colors.amber
-        : (isUpload ? theme.colorScheme.primary : theme.colorScheme.secondary);
-    final pct = (current.progress * 100).toStringAsFixed(0);
+        final current = active.firstWhere(
+          (t) => t.status == TransferStatus.running,
+          orElse: () => active.first,
+        );
+        final isUpload = current.direction == TransferDirection.upload;
+        final isPaused = current.status == TransferStatus.paused;
+        final isConnecting =
+            current.status == TransferStatus.queued ||
+            (current.status == TransferStatus.running &&
+                current.transferredBytes == 0 &&
+                current.totalBytes > 0);
+        final accent = isPaused
+            ? Colors.amber
+            : (isUpload
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.secondary);
+        final pct = (current.progress * 100).toStringAsFixed(0);
 
-    final speedText = current.status == TransferStatus.running
-        ? FormatUtils.formatSpeed(current.bytesPerSecond)
-        : '';
-    final etaText = current.status == TransferStatus.running
-        ? FormatUtils.formatEta(
-            current.totalBytes - current.transferredBytes,
-            current.bytesPerSecond,
-          )
-        : '';
-    final sizeText = current.totalBytes > 0
-        ? '${FormatUtils.formatBytes(current.transferredBytes)} / ${FormatUtils.formatBytes(current.totalBytes)}'
-        : (current.transferredBytes > 0
-            ? FormatUtils.formatBytes(current.transferredBytes)
-            : '');
-    final subtitleParts = <String>[
-      if (current.detail != null && current.detail!.isNotEmpty)
-        current.detail!
-      else if (isPaused)
-        'Paused'
-      else if (isUpload)
-        'Uploading…'
-      else
-        'Downloading…',
-      if (sizeText.isNotEmpty) sizeText,
-      if (speedText.isNotEmpty) speedText,
-      if (etaText.isNotEmpty) etaText,
-    ];
+        final speedText = current.status == TransferStatus.running
+            ? FormatUtils.formatSpeed(current.bytesPerSecond)
+            : '';
+        final etaText = current.status == TransferStatus.running
+            ? FormatUtils.formatEta(
+                current.totalBytes - current.transferredBytes,
+                current.bytesPerSecond,
+              )
+            : '';
+        final sizeText = current.totalBytes > 0
+            ? '${FormatUtils.formatBytes(current.transferredBytes)} / ${FormatUtils.formatBytes(current.totalBytes)}'
+            : (current.transferredBytes > 0
+                  ? FormatUtils.formatBytes(current.transferredBytes)
+                  : '');
+        final subtitleParts = <String>[
+          if (current.detail != null && current.detail!.isNotEmpty)
+            current.detail!
+          else if (isPaused)
+            'Paused'
+          else if (isUpload)
+            'Uploading…'
+          else
+            'Downloading…',
+          if (sizeText.isNotEmpty) sizeText,
+          if (speedText.isNotEmpty) speedText,
+          if (etaText.isNotEmpty) etaText,
+        ];
 
-    final heading = active.length == 1
-        ? '${isUpload ? 'Uploading' : 'Downloading'} ${current.fileName}'
-        : '${isUpload ? 'Uploading' : 'Downloading'} ${active.length} files';
+        final heading = active.length == 1
+            ? '${isUpload ? 'Uploading' : 'Downloading'} ${current.fileName}'
+            : '${isUpload ? 'Uploading' : 'Downloading'} ${active.length} files';
 
-    final cardBg = isDark
-        ? Color.alphaBlend(
-            accent.withValues(alpha: 0.08),
-            const Color(0xFF151C28),
-          )
-        : Colors.white;
+        final cardBg = isDark
+            ? Color.alphaBlend(
+                accent.withValues(alpha: 0.08),
+                const Color(0xFF151C28),
+              )
+            : Colors.white;
 
-    return Positioned(
-      right: isWide ? 20 : 12,
-      left: isWide ? null : 12,
-      bottom: isWide
-          ? 20
-          : ((controller.viewingTrash || selectionActive) ? 16 : 84),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: isWide ? 372 : double.infinity),
-        child: Material(
-          color: cardBg,
-          elevation: 12,
-          shadowColor: Colors.black.withValues(alpha: isDark ? 0.55 : 0.16),
-          borderRadius: BorderRadius.circular(18),
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: accent.withValues(alpha: isDark ? 0.42 : 0.34),
-                width: 1.2,
-              ),
+        return Positioned(
+          right: isWide ? 20 : 12,
+          left: isWide ? null : 12,
+          bottom: isWide
+              ? 20
+              : ((controller.viewingTrash || selectionActive) ? 16 : 84),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: isWide ? 372 : double.infinity,
             ),
-            child: InkWell(
+            child: Material(
+              color: cardBg,
+              elevation: 12,
+              shadowColor: Colors.black.withValues(alpha: isDark ? 0.55 : 0.16),
               borderRadius: BorderRadius.circular(18),
-              onTap: _openTransfers,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 11, 8, 12),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Row(
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: accent.withValues(alpha: isDark ? 0.42 : 0.34),
+                    width: 1.2,
+                  ),
+                ),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: _openTransfers,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 11, 8, 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: accent.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(11),
-                          ),
-                          child: Icon(
-                            isPaused
-                                ? Icons.pause_rounded
-                                : (isUpload
-                                    ? Icons.cloud_upload_rounded
-                                    : Icons.cloud_download_rounded),
-                            color: accent,
-                            size: 20,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                heading,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 13.5,
-                                ),
+                        Row(
+                          children: [
+                            Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                color: accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(11),
                               ),
-                              const SizedBox(height: 1),
-                              Text(
-                                subtitleParts.join(' · '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
+                              child: Icon(
+                                isPaused
+                                    ? Icons.pause_rounded
+                                    : (isUpload
+                                          ? Icons.cloud_upload_rounded
+                                          : Icons.cloud_download_rounded),
+                                color: accent,
+                                size: 20,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    heading,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 1),
+                                  Text(
+                                    subtitleParts.join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      fontSize: 12,
+                                      color: theme.colorScheme.onSurface
+                                          .withValues(alpha: 0.64),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '$pct%',
+                                style: TextStyle(
                                   fontSize: 12,
-                                  color: theme.colorScheme.onSurface
-                                      .withValues(alpha: 0.64),
+                                  fontWeight: FontWeight.w800,
+                                  color: accent,
                                 ),
                               ),
-                            ],
-                          ),
+                            ),
+                            IconButton(
+                              tooltip: isPaused ? 'Resume' : 'Pause',
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
+                              icon: Icon(
+                                isPaused
+                                    ? Icons.play_arrow_rounded
+                                    : Icons.pause_rounded,
+                                size: 19,
+                              ),
+                              onPressed: () {
+                                if (isPaused) {
+                                  controller.resumeTransfer(current.id);
+                                } else {
+                                  controller.pauseTransfer(current.id);
+                                }
+                              },
+                            ),
+                            IconButton(
+                              tooltip: 'Cancel',
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                size: 18,
+                                color: Color(0xFFF85149),
+                              ),
+                              onPressed: () =>
+                                  controller.cancelTransfer(current.id),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
-                            color: accent.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Text(
-                            '$pct%',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w800,
+                        const SizedBox(height: 9),
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(6),
+                            child: LinearProgressIndicator(
+                              value: isConnecting ? null : current.progress,
+                              minHeight: 5,
                               color: accent,
+                              backgroundColor: accent.withValues(alpha: 0.16),
                             ),
                           ),
                         ),
-                        IconButton(
-                          tooltip: isPaused ? 'Resume' : 'Pause',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 32,
-                            minHeight: 32,
-                          ),
-                          icon: Icon(
-                            isPaused
-                                ? Icons.play_arrow_rounded
-                                : Icons.pause_rounded,
-                            size: 19,
-                          ),
-                          onPressed: () {
-                            if (isPaused) {
-                              controller.resumeTransfer(current.id);
-                            } else {
-                              controller.pauseTransfer(current.id);
-                            }
-                          },
-                        ),
-                        IconButton(
-                          tooltip: 'Cancel',
-                          visualDensity: VisualDensity.compact,
-                          padding: EdgeInsets.zero,
-                          constraints: const BoxConstraints(
-                            minWidth: 32,
-                            minHeight: 32,
-                          ),
-                          icon: const Icon(
-                            Icons.close_rounded,
-                            size: 18,
-                            color: Color(0xFFF85149),
-                          ),
-                          onPressed: () =>
-                              controller.cancelTransfer(current.id),
-                        ),
                       ],
                     ),
-                    const SizedBox(height: 9),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: LinearProgressIndicator(
-                          value: isConnecting ? null : current.progress,
-                          minHeight: 5,
-                          color: accent,
-                          backgroundColor: accent.withValues(alpha: 0.16),
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      ),
-    );
+        );
       },
     );
   }
@@ -2139,8 +2253,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     color: pillBg,
                     borderRadius: BorderRadius.circular(28),
                     border: Border.all(
-                      color: theme.colorScheme.outline
-                          .withValues(alpha: isDark ? 0.65 : 0.9),
+                      color: theme.colorScheme.outline.withValues(
+                        alpha: isDark ? 0.65 : 0.9,
+                      ),
                     ),
                   ),
                   child: Row(
@@ -2161,8 +2276,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                           decoration: InputDecoration(
                             hintText: 'Search in FerroGram',
                             hintStyle: theme.textTheme.bodyMedium?.copyWith(
-                              color: theme.colorScheme.onSurface
-                                  .withValues(alpha: 0.5),
+                              color: theme.colorScheme.onSurface.withValues(
+                                alpha: 0.5,
+                              ),
                             ),
                             border: InputBorder.none,
                             enabledBorder: InputBorder.none,
@@ -2190,8 +2306,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                           onPressed: controller.syncing
                               ? null
                               : () => controller.syncFromTelegramIfNewer(
-                                    manual: true,
-                                  ),
+                                  manual: true,
+                                ),
                           icon: controller.syncing
                               ? const SizedBox(
                                   width: 19,
@@ -2211,8 +2327,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 color: pillBg,
                 shape: CircleBorder(
                   side: BorderSide(
-                    color: theme.colorScheme.outline
-                        .withValues(alpha: isDark ? 0.65 : 0.9),
+                    color: theme.colorScheme.outline.withValues(
+                      alpha: isDark ? 0.65 : 0.9,
+                    ),
                   ),
                 ),
                 child: IconButton(
@@ -2236,8 +2353,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       decoration: BoxDecoration(
         border: Border(
           top: BorderSide(
-            color: theme.colorScheme.outline
-                .withValues(alpha: isDark ? 0.7 : 0.9),
+            color: theme.colorScheme.outline.withValues(
+              alpha: isDark ? 0.7 : 0.9,
+            ),
           ),
         ),
       ),
@@ -2292,10 +2410,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               isLabelVisible: controller.trashCount > 0,
               backgroundColor: const Color(0xFFCF3535),
               label: Text('${controller.trashCount}'),
-              child: const Icon(
-                Icons.delete_rounded,
-                color: Color(0xFFCF3535),
-              ),
+              child: const Icon(Icons.delete_rounded, color: Color(0xFFCF3535)),
             ),
             label: 'Trash',
           ),
@@ -2325,8 +2440,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       summaryParts.add('$filesCount ${filesCount == 1 ? 'file' : 'files'}');
     }
     if (foldersCount > 0) {
-      summaryParts
-          .add('$foldersCount ${foldersCount == 1 ? 'folder' : 'folders'}');
+      summaryParts.add(
+        '$foldersCount ${foldersCount == 1 ? 'folder' : 'folders'}',
+      );
     }
     if (totalBytes > 0) {
       summaryParts.add(FormatUtils.formatBytes(totalBytes));
@@ -2376,8 +2492,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 Tooltip(
                   message: 'Clear selection (Esc)',
                   child: Material(
-                    color: theme.colorScheme.onSurface
-                        .withValues(alpha: isDark ? 0.08 : 0.06),
+                    color: theme.colorScheme.onSurface.withValues(
+                      alpha: isDark ? 0.08 : 0.06,
+                    ),
                     shape: const CircleBorder(),
                     child: InkWell(
                       customBorder: const CircleBorder(),
@@ -2426,8 +2543,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                               overflow: TextOverflow.ellipsis,
                               style: theme.textTheme.bodySmall?.copyWith(
                                 fontSize: 13,
-                                color: theme.colorScheme.onSurface
-                                    .withValues(alpha: 0.62),
+                                color: theme.colorScheme.onSurface.withValues(
+                                  alpha: 0.62,
+                                ),
                               ),
                             ),
                           ),
@@ -2470,8 +2588,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       ? Icons.deselect_rounded
                       : Icons.select_all_rounded,
                   label: allSelected ? 'Deselect' : 'Select all',
-                  tooltip:
-                      allSelected ? 'Deselect all' : 'Select all (Ctrl+A)',
+                  tooltip: allSelected ? 'Deselect all' : 'Select all (Ctrl+A)',
                   showLabel: isWide,
                   onPressed: () => _selectAll(controller),
                 ),
@@ -2512,9 +2629,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     onPressed: controller.busy
                         ? null
                         : () => _confirmDeleteMultipleForever(
-                              controller,
-                              selectedItems,
-                            ),
+                            controller,
+                            selectedItems,
+                          ),
                   ),
                 ] else ...[
                   if (hasFiles) ...[
@@ -2539,8 +2656,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     showLabel: isWide,
                     onPressed: controller.busy
                         ? null
-                        : () =>
-                            _showMoveMultipleDialog(controller, selectedItems),
+                        : () => _showMoveMultipleDialog(
+                            controller,
+                            selectedItems,
+                          ),
                   ),
                   SizedBox(width: isWide ? 6 : 4),
                   _buildSelectionPillAction(
@@ -2554,9 +2673,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     onPressed: controller.busy
                         ? null
                         : () => _confirmMoveMultipleToTrash(
-                              controller,
-                              selectedItems,
-                            ),
+                            controller,
+                            selectedItems,
+                          ),
                   ),
                 ],
                 const SizedBox(width: 2),
@@ -2672,8 +2791,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.labelSmall?.copyWith(
-                              color: theme.colorScheme.onSurface
-                                  .withValues(alpha: 0.55),
+                              color: theme.colorScheme.onSurface.withValues(
+                                alpha: 0.55,
+                              ),
                             ),
                           ),
                         ],
@@ -2743,7 +2863,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       fontSize: 11.5,
                       letterSpacing: 1.1,
                       fontWeight: FontWeight.w700,
-                      color: theme.colorScheme.onSurface.withValues(alpha: 0.45),
+                      color: theme.colorScheme.onSurface.withValues(
+                        alpha: 0.45,
+                      ),
                     ),
                   ),
                 ),
@@ -2751,7 +2873,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   theme: theme,
                   icon: Icons.folder_copy_rounded,
                   label: 'My Drive',
-                  selected: controller.activeView == DriveView.myDrive &&
+                  selected:
+                      controller.activeView == DriveView.myDrive &&
                       controller.currentFolderId == null,
                   onTap: () {
                     if (!isWide) Navigator.pop(context);
@@ -2844,7 +2967,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                                     ? Icons.shield_rounded
                                     : Icons.cloud_outlined,
                                 size: 17,
-                                color: controller.encryptByDefault &&
+                                color:
+                                    controller.encryptByDefault &&
                                         controller.hasPassphrase
                                     ? theme.colorScheme.secondary
                                     : theme.colorScheme.primary,
@@ -2852,7 +2976,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  FormatUtils.formatBytes(controller.totalBytes),
+                                  FormatUtils.formatBytes(
+                                    controller.totalBytes,
+                                  ),
                                   style: theme.textTheme.bodyMedium?.copyWith(
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -2861,8 +2987,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                               Icon(
                                 Icons.chevron_right_rounded,
                                 size: 18,
-                                color: theme.colorScheme.onSurface
-                                    .withValues(alpha: 0.45),
+                                color: theme.colorScheme.onSurface.withValues(
+                                  alpha: 0.45,
+                                ),
                               ),
                             ],
                           ),
@@ -2874,15 +3001,18 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                               child: breakdown.totalBytes > 0
                                   ? Row(
                                       children: [
-                                        for (final entry in breakdown.categories)
+                                        for (final entry
+                                            in breakdown.categories)
                                           if (entry.bytes > 0)
                                             Expanded(
-                                              flex: (entry.fractionOf(
-                                                        breakdown.totalBytes,
-                                                      ) *
-                                                      1000)
-                                                  .round()
-                                                  .clamp(1, 1000),
+                                              flex:
+                                                  (entry.fractionOf(
+                                                            breakdown
+                                                                .totalBytes,
+                                                          ) *
+                                                          1000)
+                                                      .round()
+                                                      .clamp(1, 1000),
                                               child: Container(
                                                 color: entry.category.color,
                                               ),
@@ -2902,11 +3032,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                                 ? 'AES-256-GCM encryption on'
                                 : '${breakdown.totalFiles} ${breakdown.totalFiles == 1 ? 'file' : 'files'} indexed',
                             style: theme.textTheme.labelSmall?.copyWith(
-                              color: controller.encryptByDefault &&
+                              color:
+                                  controller.encryptByDefault &&
                                       controller.hasPassphrase
                                   ? theme.colorScheme.secondary
-                                  : theme.colorScheme.onSurface
-                                      .withValues(alpha: 0.55),
+                                  : theme.colorScheme.onSurface.withValues(
+                                      alpha: 0.55,
+                                    ),
                             ),
                           ),
                         ],
@@ -3012,19 +3144,21 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     final asc = controller.sortAscending;
     final isDark = theme.brightness == Brightness.dark;
     final accent = theme.colorScheme.primary;
-    final label =
-        activeField == DriveSortField.updatedAt ? 'Date' : activeField.label;
+    final label = activeField == DriveSortField.updatedAt
+        ? 'Date'
+        : activeField.label;
 
     IconData iconFor(DriveSortField field) => switch (field) {
-          DriveSortField.name => Icons.sort_by_alpha_rounded,
-          DriveSortField.updatedAt => Icons.schedule_rounded,
-          DriveSortField.size => Icons.data_usage_rounded,
-          DriveSortField.type => Icons.category_outlined,
-        };
+      DriveSortField.name => Icons.sort_by_alpha_rounded,
+      DriveSortField.updatedAt => Icons.schedule_rounded,
+      DriveSortField.size => Icons.data_usage_rounded,
+      DriveSortField.type => Icons.category_outlined,
+    };
 
     return Builder(
       builder: (btnContext) => Tooltip(
-        message: 'Sort: ${activeField.label} (${asc ? 'Ascending' : 'Descending'})',
+        message:
+            'Sort: ${activeField.label} (${asc ? 'Ascending' : 'Descending'})',
         child: Material(
           color: theme.colorScheme.surfaceContainerHighest,
           borderRadius: BorderRadius.circular(12),
@@ -3155,7 +3289,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           }
           if (index > availableFilters.length) {
             final tag = tags[index - availableFilters.length - 1];
-            final selected = activeTag != null &&
+            final selected =
+                activeTag != null &&
                 activeTag.toLowerCase() == tag.toLowerCase();
             return FilterChip(
               selected: selected,
@@ -3249,8 +3384,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       return const EmptyState(
         icon: Icons.delete_outline_rounded,
         title: 'Trash is empty',
-        subtitle:
-            'Items you move to Trash appear here so you can restore or delete them permanently.',
+        subtitle: 'Items you move to Trash appear here so you can restore or delete them permanently.',
       );
     }
 
@@ -3286,15 +3420,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         return const EmptyState(
           icon: Icons.star_outline_rounded,
           title: 'No starred items',
-          subtitle:
-              'Right-click or tap the menu on any file or folder to add it to Starred.',
+          subtitle: 'Right-click or tap the menu on any file or folder to add it to Starred.',
         );
       case DriveView.offline:
         return const EmptyState(
           icon: Icons.offline_pin_outlined,
           title: 'No offline files',
-          subtitle:
-              'Choose "Make available offline" on any file to keep a persistent local copy.',
+          subtitle: 'Choose "Make available offline" on any file to keep a persistent local copy.',
         );
       case DriveView.myDrive:
       case DriveView.trash:
@@ -3393,17 +3525,20 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       ),
                       child: Text(
                         crumb.name,
-                        style: (isWide
-                                ? theme.textTheme.bodyLarge
-                                : theme.textTheme.bodyMedium)
-                            ?.copyWith(
-                          fontWeight:
-                              isLast ? FontWeight.w700 : FontWeight.w500,
-                          color: isLast
-                              ? theme.colorScheme.onSurface
-                              : theme.colorScheme.onSurface
-                                  .withValues(alpha: 0.58),
-                        ),
+                        style:
+                            (isWide
+                                    ? theme.textTheme.bodyLarge
+                                    : theme.textTheme.bodyMedium)
+                                ?.copyWith(
+                                  fontWeight: isLast
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: isLast
+                                      ? theme.colorScheme.onSurface
+                                      : theme.colorScheme.onSurface.withValues(
+                                          alpha: 0.58,
+                                        ),
+                                ),
                       ),
                     ),
                   ),
@@ -3415,10 +3550,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
             Padding(
               padding: EdgeInsets.only(right: isWide ? 8 : 4),
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 9,
-                  vertical: 4,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
                   color: theme.colorScheme.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(20),
@@ -3490,6 +3622,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           label: 'Templates',
           children: [
             FerroMenuEntry(
+              value: 'new_md',
+              icon: Icons.notes_rounded,
+              label: 'Markdown file',
+            ),
+            FerroMenuEntry(
               value: 'new_docx',
               icon: Icons.article_rounded,
               iconColor: Color(0xFF2B7CD3),
@@ -3541,6 +3678,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _openNewPresentation();
       case 'new_folder':
         await _showNewFolderDialog(controller);
+      case 'new_md':
+        _openNewMarkdownDocument();
       case 'select_all':
         _selectAll(controller);
       case 'toggle_view':
@@ -3592,8 +3731,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     final globalPos = containerBox.localToGlobal(localPos);
 
     for (final item in items) {
-      final box = _itemKeys[item.id]?.currentContext?.findRenderObject()
-          as RenderBox?;
+      final box =
+          _itemKeys[item.id]?.currentContext?.findRenderObject() as RenderBox?;
       if (box == null || !box.hasSize || !box.attached) continue;
       final rect = box.localToGlobal(Offset.zero) & box.size;
       if (rect.contains(globalPos)) return true;
@@ -3713,13 +3852,15 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         final h = box.size.height;
         double delta = 0;
         if (cur.dy < _autoScrollEdgePx) {
-          final intensity =
-              ((_autoScrollEdgePx - cur.dy) / _autoScrollEdgePx).clamp(0.1, 1.5);
+          final intensity = ((_autoScrollEdgePx - cur.dy) / _autoScrollEdgePx)
+              .clamp(0.1, 1.5);
           delta = -14.0 * intensity;
         } else if (cur.dy > h - _autoScrollEdgePx) {
           final intensity =
-              ((cur.dy - (h - _autoScrollEdgePx)) / _autoScrollEdgePx)
-                  .clamp(0.1, 1.5);
+              ((cur.dy - (h - _autoScrollEdgePx)) / _autoScrollEdgePx).clamp(
+                0.1,
+                1.5,
+              );
           delta = 14.0 * intensity;
         }
         if (delta == 0) {
@@ -3728,8 +3869,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         }
 
         final pos = _itemsScrollCtrl.position;
-        final target =
-            (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        final target = (pos.pixels + delta).clamp(
+          pos.minScrollExtent,
+          pos.maxScrollExtent,
+        );
         if (target != pos.pixels) {
           _itemsScrollCtrl.jumpTo(target);
           _updateMarqueeSelection(controller);
@@ -3799,8 +3942,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     _stopMarqueeAutoScroll();
 
     final wasActive = _marqueeActive;
-    final hitItem = !wasActive &&
-        _pointHitsAnyVisibleItem(localPosition, controller.items);
+    final hitItem =
+        !wasActive && _pointHitsAnyVisibleItem(localPosition, controller.items);
     final additive = _marqueeAdditive;
 
     _marqueePointerId = null;
@@ -3907,9 +4050,14 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   void _openNewWordDocument() {
     Navigator.push(
       context,
-      MaterialPageRoute<void>(
-        builder: (_) => const DocxEditorScreen(),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const DocxEditorScreen()),
+    );
+  }
+
+  void _openNewMarkdownDocument() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (_) => const MarkdownEditorScreen()),
     );
   }
 
@@ -3917,10 +4065,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     Navigator.push(
       context,
       MaterialPageRoute<void>(
-        builder: (_) => DocxEditorScreen(
-          existingItem: item,
-          readOnly: readOnly,
-        ),
+        builder: (_) =>
+            DocxEditorScreen(existingItem: item, readOnly: readOnly),
       ),
     );
   }
@@ -3942,9 +4088,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   void _openNewSpreadsheet() {
     Navigator.push(
       context,
-      MaterialPageRoute<void>(
-        builder: (_) => const XlsxEditorScreen(),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const XlsxEditorScreen()),
     );
   }
 
@@ -3952,10 +4096,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     Navigator.push(
       context,
       MaterialPageRoute<void>(
-        builder: (_) => XlsxEditorScreen(
-          existingItem: item,
-          readOnly: readOnly,
-        ),
+        builder: (_) =>
+            XlsxEditorScreen(existingItem: item, readOnly: readOnly),
       ),
     );
   }
@@ -3963,9 +4105,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   void _openNewPresentation() {
     Navigator.push(
       context,
-      MaterialPageRoute<void>(
-        builder: (_) => const PptxEditorScreen(),
-      ),
+      MaterialPageRoute<void>(builder: (_) => const PptxEditorScreen()),
     );
   }
 
@@ -3973,15 +4113,45 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     Navigator.push(
       context,
       MaterialPageRoute<void>(
-        builder: (_) => PptxEditorScreen(
-          existingItem: item,
-          readOnly: readOnly,
-        ),
+        builder: (_) =>
+            PptxEditorScreen(existingItem: item, readOnly: readOnly),
       ),
     );
   }
 
   void _openMediaPreview(DriveController controller, DriveItem item) {
+    if (MediaViewerScreen.isAudio(item)) {
+      final audioItems = controller.items
+          .where(MediaViewerScreen.isAudio)
+          .toList();
+      final startIndex = audioItems.indexWhere((track) => track.id == item.id);
+      if (startIndex < 0) {
+        audioItems.insert(0, item);
+      }
+
+      unawaited(
+        controller.audioPlayback.playQueue(
+          playlist: audioItems,
+          startIndex: startIndex < 0 ? 0 : startIndex,
+          onAbortStream: controller.abortMediaStreamsFor,
+          resolver: (track) async {
+            if (track.chunks.isNotEmpty &&
+                (!track.encrypted || controller.hasPassphrase)) {
+              final uri = await controller.getVideoStreamUri(track);
+              return (streamUri: uri, file: null);
+            }
+            final file = await controller.downloadItemToCache(track);
+            return (streamUri: null, file: file);
+          },
+        ),
+      );
+      MiniAudioPlayer.showExpandedPlayer(
+        context,
+        service: controller.audioPlayback,
+      );
+      return;
+    }
+
     if (MediaViewerScreen.isPdf(item) ||
         MediaViewerScreen.isSpreadsheet(item) ||
         MediaViewerScreen.isTextCode(item) ||
@@ -4001,12 +4171,14 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
 
     final mediaItems = controller.items
-        .where((e) =>
-            MediaViewerScreen.canPreview(e) &&
-            !MediaViewerScreen.isPdf(e) &&
-            !MediaViewerScreen.isSpreadsheet(e) &&
-            !MediaViewerScreen.isTextCode(e) &&
-            !MediaViewerScreen.isZip(e))
+        .where(
+          (e) =>
+              MediaViewerScreen.canPreview(e) &&
+              !MediaViewerScreen.isPdf(e) &&
+              !MediaViewerScreen.isSpreadsheet(e) &&
+              !MediaViewerScreen.isTextCode(e) &&
+              !MediaViewerScreen.isZip(e),
+        )
         .toList();
     final initialIndex = mediaItems.indexWhere((e) => e.id == item.id);
     if (mediaItems.isEmpty || initialIndex == -1) {
@@ -4133,7 +4305,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       builder: (sheetContext) {
         return Consumer<DriveController>(
           builder: (ctx, ctrl, _) {
-            final current = ctrl.items.where((i) => i.id == item.id).firstOrNull ?? item;
+            final current =
+                ctrl.items.where((i) => i.id == item.id).firstOrNull ?? item;
             final revisions = current.revisions;
             final theme = Theme.of(ctx);
             return SafeArea(
@@ -4194,7 +4367,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                               leading: const Icon(Icons.restore_page_outlined),
                               title: Text(
                                 FormatUtils.formatDate(rev.savedAt),
-                                style: const TextStyle(fontWeight: FontWeight.w600),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                               subtitle: Text(
                                 '${FormatUtils.formatBytes(rev.size)}'
@@ -4242,7 +4417,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   ) async {
     if (controller.isVaultFolder(folder.id) &&
         !controller.isVaultUnlocked(folder.id)) {
-      final canBio = controller.biometricUnlockEnabled &&
+      final canBio =
+          controller.biometricUnlockEnabled &&
           await controller.isBiometricAvailable();
       if (!mounted) return;
       final res = await showDialog<String>(
@@ -4253,8 +4429,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           onVerify: (pass) => controller.unlockFolderVault(folder.id, pass),
           onBiometricUnlock: canBio
               ? () => controller.authenticateWithBiometrics(
-                    reason: 'Unlock vault "${folder.name}"',
-                  )
+                  reason: 'Unlock vault "${folder.name}"',
+                )
               : null,
         ),
       );
@@ -4301,10 +4477,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
 
     final pass = await showDialog<String>(
       context: context,
-      builder: (_) => VaultPassphraseDialog(
-        folderName: folder.name,
-        isSetup: true,
-      ),
+      builder: (_) =>
+          VaultPassphraseDialog(folderName: folder.name, isSetup: true),
     );
     if (pass == null || !mounted) return;
     await controller.enableFolderVault(folder.id, pass);
@@ -4402,108 +4576,109 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     return KeyedSubtree(
       key: _keyForItem(item.id),
       child: DriveItemTile(
-      item: item,
-      gridMode: controller.gridView,
-      inTrash: controller.viewingTrash,
-      thumbnailFile: thumb,
-      selected: isSelected,
-      selectionMode: inSelectionMode,
-      onToggleSelect: () => _toggleSelection(
-        item,
-        visibleItems: controller.items,
-        range: HardwareKeyboard.instance.isShiftPressed,
-      ),
-      onLongPress: () {
-        HapticFeedback.selectionClick();
-        _toggleSelection(item, visibleItems: controller.items);
-      },
-      onSecondaryTap: (globalPosition) {
-        if (isSelected && selectedItems.length > 1) {
-          _showBulkContextMenu(controller, selectedItems, globalPosition);
-        } else {
-          showDriveItemContextMenu(
-            context: context,
-            globalPosition: globalPosition,
-            item: item,
-            inTrash: controller.viewingTrash,
-            onAction: (action) => _handleItemAction(controller, item, action),
-          );
-        }
-      },
-      onTap: () {
-        if (_marqueeSuppressTap) return;
-        final ctrlPressed = HardwareKeyboard.instance.isControlPressed ||
-            HardwareKeyboard.instance.isMetaPressed;
-        final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
+        item: item,
+        gridMode: controller.gridView,
+        inTrash: controller.viewingTrash,
+        thumbnailFile: thumb,
+        selected: isSelected,
+        selectionMode: inSelectionMode,
+        onToggleSelect: () => _toggleSelection(
+          item,
+          visibleItems: controller.items,
+          range: HardwareKeyboard.instance.isShiftPressed,
+        ),
+        onLongPress: () {
+          HapticFeedback.selectionClick();
+          _toggleSelection(item, visibleItems: controller.items);
+        },
+        onSecondaryTap: (globalPosition) {
+          if (isSelected && selectedItems.length > 1) {
+            _showBulkContextMenu(controller, selectedItems, globalPosition);
+          } else {
+            showDriveItemContextMenu(
+              context: context,
+              globalPosition: globalPosition,
+              item: item,
+              inTrash: controller.viewingTrash,
+              onAction: (action) => _handleItemAction(controller, item, action),
+            );
+          }
+        },
+        onTap: () {
+          if (_marqueeSuppressTap) return;
+          final ctrlPressed =
+              HardwareKeyboard.instance.isControlPressed ||
+              HardwareKeyboard.instance.isMetaPressed;
+          final shiftPressed = HardwareKeyboard.instance.isShiftPressed;
 
-        if (shiftPressed || ctrlPressed || inSelectionMode) {
-          _toggleSelection(
-            item,
-            visibleItems: controller.items,
-            range: shiftPressed,
-          );
-          return;
-        }
+          if (shiftPressed || ctrlPressed || inSelectionMode) {
+            _toggleSelection(
+              item,
+              visibleItems: controller.items,
+              range: shiftPressed,
+            );
+            return;
+          }
 
-        if (controller.viewingTrash) {
-          if (item.isFile &&
-              DocxCodec.isDocxMimeOrName(
-                mimeType: item.mimeType,
-                fileName: item.name,
-              )) {
-            _openWordDocument(item, readOnly: true);
-          } else if (item.isFile &&
-              XlsxCodec.isSpreadsheetMimeOrName(
-                mimeType: item.mimeType,
-                fileName: item.name,
-              )) {
-            _openSpreadsheet(item, readOnly: true);
-          } else if (item.isFile &&
-              PptxCodec.isPptxMimeOrName(
-                mimeType: item.mimeType,
-                fileName: item.name,
-              )) {
-            _openPresentation(item, readOnly: true);
-          } else if (item.isFile &&
-              MarkdownEditorScreen.isMarkdownMimeOrName(
-                mimeType: item.mimeType,
-                fileName: item.name,
-              )) {
-            _openMarkdownDocument(item, readOnly: true);
+          if (controller.viewingTrash) {
+            if (item.isFile &&
+                DocxCodec.isDocxMimeOrName(
+                  mimeType: item.mimeType,
+                  fileName: item.name,
+                )) {
+              _openWordDocument(item, readOnly: true);
+            } else if (item.isFile &&
+                XlsxCodec.isSpreadsheetMimeOrName(
+                  mimeType: item.mimeType,
+                  fileName: item.name,
+                )) {
+              _openSpreadsheet(item, readOnly: true);
+            } else if (item.isFile &&
+                PptxCodec.isPptxMimeOrName(
+                  mimeType: item.mimeType,
+                  fileName: item.name,
+                )) {
+              _openPresentation(item, readOnly: true);
+            } else if (item.isFile &&
+                MarkdownEditorScreen.isMarkdownMimeOrName(
+                  mimeType: item.mimeType,
+                  fileName: item.name,
+                )) {
+              _openMarkdownDocument(item, readOnly: true);
+            } else {
+              _showDetailsDialog(item);
+            }
+          } else if (item.isFolder) {
+            _clearSelection();
+            unawaited(_openFolderWithVaultCheck(controller, item));
+          } else if (DocxCodec.isDocxMimeOrName(
+            mimeType: item.mimeType,
+            fileName: item.name,
+          )) {
+            _openWordDocument(item);
+          } else if (XlsxCodec.isSpreadsheetMimeOrName(
+            mimeType: item.mimeType,
+            fileName: item.name,
+          )) {
+            _openSpreadsheet(item);
+          } else if (PptxCodec.isPptxMimeOrName(
+            mimeType: item.mimeType,
+            fileName: item.name,
+          )) {
+            _openPresentation(item);
+          } else if (MarkdownEditorScreen.isMarkdownMimeOrName(
+            mimeType: item.mimeType,
+            fileName: item.name,
+          )) {
+            _openMarkdownDocument(item);
+          } else if (MediaViewerScreen.canPreview(item)) {
+            _openMediaPreview(controller, item);
           } else {
             _showDetailsDialog(item);
           }
-        } else if (item.isFolder) {
-          _clearSelection();
-          unawaited(_openFolderWithVaultCheck(controller, item));
-        } else if (DocxCodec.isDocxMimeOrName(
-          mimeType: item.mimeType,
-          fileName: item.name,
-        )) {
-          _openWordDocument(item);
-        } else if (XlsxCodec.isSpreadsheetMimeOrName(
-          mimeType: item.mimeType,
-          fileName: item.name,
-        )) {
-          _openSpreadsheet(item);
-        } else if (PptxCodec.isPptxMimeOrName(
-          mimeType: item.mimeType,
-          fileName: item.name,
-        )) {
-          _openPresentation(item);
-        } else if (MarkdownEditorScreen.isMarkdownMimeOrName(
-          mimeType: item.mimeType,
-          fileName: item.name,
-        )) {
-          _openMarkdownDocument(item);
-        } else if (MediaViewerScreen.canPreview(item)) {
-          _openMediaPreview(controller, item);
-        } else {
-          _showDetailsDialog(item);
-        }
-      },
-      onAction: (action) => _handleItemAction(controller, item, action),
-    ),
+        },
+        onAction: (action) => _handleItemAction(controller, item, action),
+      ),
     );
   }
 }

@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../services/screen_lock_service.dart';
+import '../services/secure_prefs_service.dart';
 import '../state/drive_controller.dart';
 import 'ferrogram_logo.dart';
 
@@ -24,18 +26,41 @@ class AppLockGate extends StatefulWidget {
 }
 
 class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
+  final ScreenLockService _screenLock = ScreenLockService();
   bool _locked = false;
   bool _initialized = false;
   DateTime? _pausedAt;
+
+  bool _usesDeviceScreenLock(DriveController controller) =>
+      controller.appLockTimeoutSeconds ==
+      SecurePrefsService.appLockUntilDeviceLock;
+
+  void _lockNow(DriveController controller) {
+    if (!controller.appLockEnabled || !controller.hasAppLockPin) return;
+    _pausedAt = null;
+    controller.setMcpAccessUnlocked(false);
+    if (mounted && !_locked) {
+      setState(() => _locked = true);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _screenLock.attach(() {
+      if (!mounted) return;
+      final controller = context.read<DriveController>();
+      if (_usesDeviceScreenLock(controller)) {
+        _lockNow(controller);
+        unawaited(_screenLock.clearPending());
+      }
+    });
   }
 
   @override
   void dispose() {
+    _screenLock.detach();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -46,9 +71,8 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
     if (!_initialized) {
       _initialized = true;
       final controller = context.read<DriveController>();
-      if (controller.appLockEnabled && controller.hasAppLockPin) {
-        _locked = true;
-      }
+      _locked = controller.appLockEnabled && controller.hasAppLockPin;
+      controller.setMcpAccessUnlocked(!_locked);
     }
   }
 
@@ -58,14 +82,29 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
     if (!controller.appLockEnabled || !controller.hasAppLockPin) return;
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
-      _pausedAt ??= DateTime.now();
-    } else if (state == AppLifecycleState.resumed && _pausedAt != null) {
-      final elapsed = DateTime.now().difference(_pausedAt!);
-      _pausedAt = null;
-      if (elapsed.inSeconds >= controller.appLockTimeoutSeconds) {
-        if (mounted) setState(() => _locked = true);
+      if (!_usesDeviceScreenLock(controller)) {
+        _pausedAt ??= DateTime.now();
+      }
+    } else if (state == AppLifecycleState.resumed) {
+      if (_usesDeviceScreenLock(controller)) {
+        _pausedAt = null;
+        unawaited(_checkDeviceScreenLocked(controller));
+        return;
+      }
+      if (_pausedAt != null) {
+        final elapsed = DateTime.now().difference(_pausedAt!);
+        _pausedAt = null;
+        if (elapsed.inSeconds >= controller.appLockTimeoutSeconds) {
+          _lockNow(controller);
+        }
       }
     }
+  }
+
+  Future<void> _checkDeviceScreenLocked(DriveController controller) async {
+    final locked = await _screenLock.consumeScreenLocked();
+    if (!mounted || !locked || !_usesDeviceScreenLock(controller)) return;
+    _lockNow(controller);
   }
 
   @override
@@ -73,12 +112,17 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
     final controller = context.watch<DriveController>();
     final shouldShowLock =
         _locked && controller.appLockEnabled && controller.hasAppLockPin;
+    controller.setMcpAccessUnlocked(!shouldShowLock);
     if (!shouldShowLock) {
       return widget.child;
     }
     return AppLockScreen(
       mode: AppLockMode.unlock,
-      onUnlocked: () => setState(() => _locked = false),
+      onUnlocked: () {
+        unawaited(_screenLock.clearPending());
+        controller.setMcpAccessUnlocked(true);
+        setState(() => _locked = false);
+      },
     );
   }
 }

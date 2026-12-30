@@ -12,7 +12,30 @@ enum AudioRepeatMode { off, all, one }
 
 /// Global audio playlist & mini-player state backed by `audioplayers`.
 class AudioPlaybackService extends ChangeNotifier {
+  static final List<Future<void> Function()> _pauseListeners = [];
+
+  /// Registers a callback invoked whenever another audio player starts playing.
+  /// Returns an unregister callback to call from `dispose()`.
+  static VoidCallback registerPauseListener(
+    Future<void> Function() pauseCallback,
+  ) {
+    _pauseListeners.add(pauseCallback);
+    return () => _pauseListeners.remove(pauseCallback);
+  }
+
+  /// Pauses every registered audio player except [exclude].
+  static Future<void> pauseAllExcept(Future<void> Function()? exclude) async {
+    final snapshot = List<Future<void> Function()>.from(_pauseListeners);
+    for (final pause in snapshot) {
+      if (pause == exclude) continue;
+      try {
+        await pause();
+      } catch (_) {}
+    }
+  }
+
   AudioPlaybackService() {
+    _unregisterPauseListener = registerPauseListener(_pauseCallback);
     _subs.add(
       _player.onPlayerStateChanged.listen((s) {
         _state = s;
@@ -44,10 +67,15 @@ class AudioPlaybackService extends ChangeNotifier {
   final AudioPlayer _player = AudioPlayer();
   final List<StreamSubscription<dynamic>> _subs = [];
   final Random _random = Random();
+  late final Future<void> Function() _pauseCallback = pauseIfPlaying;
+  late final VoidCallback _unregisterPauseListener;
+  int _loadGeneration = 0;
 
   List<DriveItem> _queue = const [];
   int _currentIndex = -1;
   Future<({Uri? streamUri, File? file})> Function(DriveItem item)? _resolver;
+  void Function(String itemId)? _onAbortStream;
+  String? _activeStreamItemId;
 
   PlayerState _state = PlayerState.stopped;
   Duration _position = Duration.zero;
@@ -93,10 +121,12 @@ class AudioPlaybackService extends ChangeNotifier {
     Uri? initialStreamUri,
     File? initialFile,
     Future<({Uri? streamUri, File? file})> Function(DriveItem item)? resolver,
+    void Function(String itemId)? onAbortStream,
   }) async {
     _queue = List<DriveItem>.from(playlist);
     _currentIndex = startIndex.clamp(0, _queue.length - 1);
     _resolver = resolver;
+    _onAbortStream = onAbortStream;
     await _loadCurrent(
       initialPosition: initialPosition,
       streamUri: initialStreamUri,
@@ -112,6 +142,7 @@ class AudioPlaybackService extends ChangeNotifier {
     final item = currentItem;
     if (item == null) return;
 
+    final gen = ++_loadGeneration;
     _loading = true;
     _error = null;
     _position = Duration.zero;
@@ -119,16 +150,31 @@ class AudioPlaybackService extends ChangeNotifier {
     notifyListeners();
 
     try {
+      await pauseAllExcept(_pauseCallback);
+      final prevStreamId = _activeStreamItemId;
+      _activeStreamItemId = null;
+      if (prevStreamId != null) {
+        _onAbortStream?.call(prevStreamId);
+      }
+      if (_state == PlayerState.playing) {
+        try {
+          await _player.pause();
+        } catch (_) {}
+      }
+      if (gen != _loadGeneration) return;
+
       var uri = streamUri;
       var localFile = file;
       var sourceStarted = false;
       if (uri == null && localFile == null && _resolver != null) {
         final resolved = await _resolver!(item);
+        if (gen != _loadGeneration) return;
         uri = resolved.streamUri;
         localFile = resolved.file;
       }
 
       if (uri != null) {
+        _activeStreamItemId = item.id;
         await _player.play(
           UrlSource(uri.toString(), mimeType: item.mimeType),
           position: initialPosition > Duration.zero ? initialPosition : null,
@@ -143,20 +189,42 @@ class AudioPlaybackService extends ChangeNotifier {
       } else {
         _error = 'No audio source available for ${item.name}.';
       }
+      if (gen != _loadGeneration) return;
       if (_muted) {
-        await _player.setVolume(0.0);
+        try {
+          await _player.setVolume(0.0);
+        } catch (_) {}
       }
       if (_rate != 1.0) {
-        await _player.setPlaybackRate(_rate);
+        try {
+          await _player.setPlaybackRate(_rate);
+        } catch (_) {}
       }
       if (sourceStarted && initialPosition > Duration.zero) {
         _position = initialPosition;
       }
     } catch (e) {
-      _error = 'Audio playback failed: $e';
+      if (gen == _loadGeneration) {
+        _error = 'Audio playback failed: $e';
+      }
     } finally {
+      if (gen == _loadGeneration) {
+        _loading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Pauses playback if this player is currently playing (used when another
+  /// audio/video player takes over audio focus).
+  Future<void> pauseIfPlaying() async {
+    if (_loading) {
+      _loadGeneration++;
       _loading = false;
       notifyListeners();
+    }
+    if (_state == PlayerState.playing) {
+      await _player.pause();
     }
   }
 
@@ -202,6 +270,7 @@ class AudioPlaybackService extends ChangeNotifier {
     if (_state == PlayerState.playing) {
       await _player.pause();
     } else {
+      await pauseAllExcept(_pauseCallback);
       if (_state == PlayerState.completed ||
           (_duration > Duration.zero && _position >= _duration)) {
         await _player.seek(Duration.zero);
@@ -294,7 +363,16 @@ class AudioPlaybackService extends ChangeNotifier {
   }
 
   Future<void> stopAndClear() async {
-    await _player.stop();
+    _loadGeneration++;
+    _loading = false;
+    final prevStreamId = _activeStreamItemId;
+    _activeStreamItemId = null;
+    if (prevStreamId != null) {
+      _onAbortStream?.call(prevStreamId);
+    }
+    try {
+      await _player.stop();
+    } catch (_) {}
     await MediaSessionService.instance.clear(_mediaSessionOwner);
     _queue = const [];
     _currentIndex = -1;
@@ -306,6 +384,8 @@ class AudioPlaybackService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _loadGeneration++;
+    _unregisterPauseListener();
     for (final s in _subs) {
       unawaited(s.cancel());
     }

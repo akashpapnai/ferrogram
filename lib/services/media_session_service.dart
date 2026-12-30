@@ -51,14 +51,16 @@ class MediaSessionService {
     _playing = playing;
     _lastUpdate = now;
     _installHandler();
-    await _channel.invokeMethod<void>('update', {
-      'title': title,
-      'positionMs': position.inMilliseconds,
-      'durationMs': duration.inMilliseconds,
-      'playing': playing,
-      'hasPrevious': onPrevious != null,
-      'hasNext': onNext != null,
-    });
+    try {
+      await _channel.invokeMethod<void>('update', {
+        'title': title,
+        'positionMs': position.inMilliseconds,
+        'durationMs': duration.inMilliseconds,
+        'playing': playing,
+        'hasPrevious': onPrevious != null,
+        'hasNext': onNext != null,
+      });
+    } catch (_) {}
   }
 
   Future<void> clear(String owner) async {
@@ -71,7 +73,9 @@ class MediaSessionService {
     _onNext = null;
     _onPrevious = null;
     _onSeek = null;
-    await _channel.invokeMethod<void>('clear');
+    try {
+      await _channel.invokeMethod<void>('clear');
+    } catch (_) {}
   }
 
   void _installHandler() {

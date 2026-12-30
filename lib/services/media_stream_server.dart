@@ -107,8 +107,31 @@ class MediaStreamServer {
   final LinkedHashMap<String, _DecryptedChunkEntry> _decryptedChunkCache =
       LinkedHashMap<String, _DecryptedChunkEntry>();
   final Map<String, Future<_DecryptedChunkEntry>> _decryptedInFlight = {};
+  final Map<String, Set<void Function()>> _activeAbortHooks = {};
   int _activeStreams = 0;
   DateTime? _lastStreamActivity;
+
+  /// Immediately aborts any open HTTP stream responses for [itemId] by closing
+  /// their underlying sockets. Crucial before tearing down GStreamer/mpv players
+  /// on Linux where `GST_STATE_NULL` blocks the GTK/Dart main thread waiting for
+  /// `souphttpsrc` to observe EOF/RST.
+  void abortStreamsFor(String itemId) {
+    final hooks = _activeAbortHooks.remove(itemId);
+    if (hooks == null || hooks.isEmpty) return;
+    for (final abort in List<void Function()>.from(hooks)) {
+      try {
+        abort();
+      } catch (_) {}
+    }
+  }
+
+  /// Aborts every currently active stream response across all items.
+  void abortAllStreams() {
+    final ids = List<String>.from(_activeAbortHooks.keys);
+    for (final id in ids) {
+      abortStreamsFor(id);
+    }
+  }
 
   /// Returns `true` while a media stream request is open or recently active,
   /// allowing background sync polls to avoid interrupting MTProto throughput.
@@ -188,6 +211,8 @@ class MediaStreamServer {
   Future<void> _handleRequest(HttpRequest request) async {
     var headersSent = false;
     var countedActive = false;
+    String? activeItemId;
+    void Function()? abortHook;
     try {
       final segments = request.uri.pathSegments;
       if (segments.length < 2 || segments[0] != 'stream') {
@@ -275,14 +300,31 @@ class MediaStreamServer {
       countedActive = true;
       _lastStreamActivity = DateTime.now();
 
+      var clientClosed = false;
+      activeItemId = item.id;
+      abortHook = () {
+        clientClosed = true;
+        try {
+          unawaited(
+            request.response
+                .detachSocket(writeHeaders: false)
+                .then((socket) => socket.destroy())
+                .catchError((Object _) {}),
+          );
+        } catch (_) {}
+      };
+      _activeAbortHooks.putIfAbsent(item.id, () => <void Function()>{}).add(
+        abortHook,
+      );
+
       // Connect before committing response headers so failures can return 503.
       await _ensureConnected();
+      if (clientClosed || _disposed) return;
 
       // Deliver each block immediately as it completes with socket backpressure.
       request.response.bufferOutput = false;
       headersSent = true;
 
-      var clientClosed = false;
       unawaited(
         request.response.done.then(
           (_) => clientClosed = true,
@@ -422,6 +464,13 @@ class MediaStreamServer {
         await request.response.close();
       } catch (_) {}
     } finally {
+      if (activeItemId != null && abortHook != null) {
+        final hooks = _activeAbortHooks[activeItemId];
+        hooks?.remove(abortHook);
+        if (hooks != null && hooks.isEmpty) {
+          _activeAbortHooks.remove(activeItemId);
+        }
+      }
       if (countedActive) {
         _activeStreams = max(0, _activeStreams - 1);
         _lastStreamActivity = DateTime.now();
