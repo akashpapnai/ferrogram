@@ -66,6 +66,29 @@ class DesktopVideoController extends ChangeNotifier {
     return openUri(Uri.file(file.path));
   }
 
+  static Future<bool> captureThumbnail(Uri uri, String outputPath) async {
+    final controller = await openUri(uri);
+    try {
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
+      while ((controller.videoWidth == 0 || controller.videoHeight == 0) &&
+          controller.error == null &&
+          DateTime.now().isBefore(deadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await controller._pollState();
+      }
+      if (controller.videoWidth == 0 || controller.videoHeight == 0) {
+        return false;
+      }
+      return await _channel.invokeMethod<bool>('saveThumbnail', {
+            'playerId': controller.playerId,
+            'path': outputPath,
+          }) ??
+          false;
+    } finally {
+      controller.dispose();
+    }
+  }
+
   void _startPolling() {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(

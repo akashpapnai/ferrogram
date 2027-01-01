@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -10,7 +11,7 @@ import '../models/drive_item.dart';
 /// Cross-platform SQLite metadata index for FerroGram.
 /// Uses `sqflite_common_ffi` on Windows/Linux/macOS and native `sqflite` on Android/iOS.
 class DatabaseService {
-  static const int _schemaVersion = 6;
+  static const int _schemaVersion = 7;
   static const String _dbFileName = 'ferrogram_index.db';
   static const String _table = 'drive_items';
   static const String _tombstonesTable = 'index_tombstones';
@@ -75,7 +76,10 @@ class DatabaseService {
             revisions_json TEXT NOT NULL DEFAULT '[]',
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
-            deleted_at INTEGER
+            deleted_at INTEGER,
+            playback_position_ms INTEGER NOT NULL DEFAULT 0,
+            playback_duration_ms INTEGER NOT NULL DEFAULT 0,
+            last_watched_at_ms INTEGER NOT NULL DEFAULT 0
           )
         ''');
         await db.execute('''
@@ -113,6 +117,9 @@ class DatabaseService {
         );
         await db.execute(
           'CREATE INDEX idx_drive_items_encrypted ON $_table(encrypted, type, deleted_at)',
+        );
+        await db.execute(
+          'CREATE INDEX idx_drive_items_continue_watching ON $_table(last_watched_at_ms DESC) WHERE playback_position_ms > 0 AND deleted_at IS NULL',
         );
       },
       onUpgrade: (db, oldVersion, newVersion) async {
@@ -174,7 +181,37 @@ class DatabaseService {
             'ALTER TABLE $_table ADD COLUMN color_hex TEXT',
           );
         }
+        if (oldVersion < 7) {
+          await ensurePlaybackColumns(db);
+        }
       },
+    );
+  }
+
+  @visibleForTesting
+  static Future<void> ensurePlaybackColumns(Database db) async {
+    final columns = (await db.rawQuery('PRAGMA table_info($_table)'))
+        .map((row) => row['name'])
+        .whereType<String>()
+        .toSet();
+
+    if (!columns.contains('playback_position_ms')) {
+      await db.execute(
+        'ALTER TABLE $_table ADD COLUMN playback_position_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!columns.contains('playback_duration_ms')) {
+      await db.execute(
+        'ALTER TABLE $_table ADD COLUMN playback_duration_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    if (!columns.contains('last_watched_at_ms')) {
+      await db.execute(
+        'ALTER TABLE $_table ADD COLUMN last_watched_at_ms INTEGER NOT NULL DEFAULT 0',
+      );
+    }
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_drive_items_continue_watching ON $_table(last_watched_at_ms DESC) WHERE playback_position_ms > 0 AND deleted_at IS NULL',
     );
   }
 
@@ -205,7 +242,10 @@ class DatabaseService {
               revisions_json TEXT NOT NULL DEFAULT '[]',
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL,
-              deleted_at INTEGER
+              deleted_at INTEGER,
+              playback_position_ms INTEGER NOT NULL DEFAULT 0,
+              playback_duration_ms INTEGER NOT NULL DEFAULT 0,
+              last_watched_at_ms INTEGER NOT NULL DEFAULT 0
             )
           ''');
           await db.execute('''
@@ -214,6 +254,9 @@ class DatabaseService {
               deleted_at INTEGER NOT NULL
             )
           ''');
+          await db.execute(
+            'CREATE INDEX idx_drive_items_continue_watching ON $_table(last_watched_at_ms DESC) WHERE playback_position_ms > 0 AND deleted_at IS NULL',
+          );
         },
       ),
     );
@@ -279,6 +322,17 @@ class DatabaseService {
         limit: limit,
       );
     }
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  Future<List<DriveItem>> listContinueWatching({int limit = 10}) async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      where: "type = 'file' AND deleted_at IS NULL AND playback_position_ms > 0",
+      orderBy: 'last_watched_at_ms DESC',
+      limit: limit,
+    );
     return rows.map(DriveItem.fromDbMap).toList();
   }
 

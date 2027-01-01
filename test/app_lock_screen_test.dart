@@ -109,13 +109,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Cold start is locked.
-      expect(find.byType(AppLockScreen), findsOneWidget);
-      expect(find.text('UNLOCKED_HOME'), findsNothing);
-
-      // Unlock via PIN callback.
-      tester.widget<AppLockScreen>(find.byType(AppLockScreen)).onUnlocked!();
-      await tester.pumpAndSettle();
+      // Reopening without a device screen lock stays unlocked.
       expect(find.text('UNLOCKED_HOME'), findsOneWidget);
 
       // Background and resume WITHOUT locking device screen -> stays unlocked.
@@ -146,6 +140,43 @@ void main() {
             (_) {},
           );
       await tester.pumpAndSettle();
+      expect(find.byType(AppLockScreen), findsOneWidget);
+      expect(find.text('UNLOCKED_HOME'), findsNothing);
+    });
+
+    testWidgets('AppLockGate locks on cold start when the device is locked', (tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(screenLockChannel, (call) async {
+            if (call.method == 'consumeScreenLocked') return true;
+            return null;
+          });
+
+      final controller = DriveController(
+        initialPrefs: const PreloadedPrefs(
+          themeMode: ThemeMode.dark,
+          accentTheme: AppAccentTheme.amber,
+          gridView: false,
+          maxConcurrentTransfers: 2,
+          encryptByDefault: false,
+          passphrase: null,
+          appLockEnabled: true,
+          hasAppLockPin: true,
+          appLockTimeoutSeconds: SecurePrefsService.appLockUntilDeviceLock,
+        ),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider.value(
+          value: controller,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const AppLockGate(child: Text('UNLOCKED_HOME')),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
       expect(find.byType(AppLockScreen), findsOneWidget);
       expect(find.text('UNLOCKED_HOME'), findsNothing);
     });

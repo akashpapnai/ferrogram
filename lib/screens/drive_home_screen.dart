@@ -1831,7 +1831,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                                       controller,
                                       details.globalPosition,
                                     ),
-                              child: controller.items.isEmpty
+                              child:
+                                  controller.items.isEmpty &&
+                                      !_shouldShowContinueWatching(controller)
                                   ? _buildEmptyView(controller)
                                   : _buildItemsView(controller),
                             ),
@@ -3977,41 +3979,63 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     _syncItemKeys(items);
     final selectedItems = _selectedItems(controller);
     final isWide = MediaQuery.of(context).size.width >= 820;
-    final view = controller.gridView
-        ? GridView.builder(
-            controller: _itemsScrollCtrl,
-            physics: const AlwaysScrollableScrollPhysics(),
-            addAutomaticKeepAlives: false,
-            padding: EdgeInsets.fromLTRB(
-              isWide ? 16 : 14,
-              isWide ? 16 : 8,
-              isWide ? 16 : 14,
-              isWide ? 24 : 104,
-            ),
+    final continueWatching = _shouldShowContinueWatching(controller);
+    final slivers = <Widget>[
+      if (continueWatching)
+        SliverToBoxAdapter(
+          child: _buildContinueWatchingSection(controller, isWide: isWide),
+        ),
+      if (items.isEmpty)
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: _buildEmptyView(controller),
+        )
+      else if (controller.gridView)
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(
+            isWide ? 16 : 14,
+            isWide ? 16 : 8,
+            isWide ? 16 : 14,
+            isWide ? 24 : 104,
+          ),
+          sliver: SliverGrid(
             gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
               maxCrossAxisExtent: isWide ? 230 : 200,
               mainAxisSpacing: 12,
               crossAxisSpacing: 12,
               childAspectRatio: isWide ? 1.08 : 0.94,
             ),
-            itemCount: items.length,
-            itemBuilder: (context, index) =>
-                _buildTile(controller, items[index], selectedItems),
-          )
-        : ListView.builder(
-            controller: _itemsScrollCtrl,
-            physics: const AlwaysScrollableScrollPhysics(),
-            addAutomaticKeepAlives: false,
-            padding: EdgeInsets.fromLTRB(
-              isWide ? 16 : 14,
-              isWide ? 10 : 6,
-              isWide ? 16 : 14,
-              isWide ? 88 : 104,
+            delegate: SliverChildBuilderDelegate(
+              (context, index) =>
+                  _buildTile(controller, items[index], selectedItems),
+              childCount: items.length,
+              addAutomaticKeepAlives: false,
             ),
-            itemCount: items.length,
-            itemBuilder: (context, index) =>
-                _buildTile(controller, items[index], selectedItems),
-          );
+          ),
+        )
+      else
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(
+            isWide ? 16 : 14,
+            isWide ? 10 : 6,
+            isWide ? 16 : 14,
+            isWide ? 88 : 104,
+          ),
+          sliver: SliverList(
+            delegate: SliverChildBuilderDelegate(
+              (context, index) =>
+                  _buildTile(controller, items[index], selectedItems),
+              childCount: items.length,
+              addAutomaticKeepAlives: false,
+            ),
+          ),
+        ),
+    ];
+    final view = CustomScrollView(
+      controller: _itemsScrollCtrl,
+      physics: const AlwaysScrollableScrollPhysics(),
+      slivers: slivers,
+    );
 
     final primary = Theme.of(context).colorScheme.primary;
     return Listener(
@@ -4043,6 +4067,246 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  bool _shouldShowContinueWatching(DriveController controller) =>
+      controller.activeView == DriveView.myDrive &&
+      controller.currentFolderId == null &&
+      controller.searchQuery.isEmpty &&
+      controller.activeFilter == DriveFilter.all &&
+      controller.activeTag == null &&
+      !_selectionMode &&
+      controller.continueWatchingItems.isNotEmpty;
+
+  Widget _buildContinueWatchingSection(
+    DriveController controller, {
+    required bool isWide,
+  }) {
+    final theme = Theme.of(context);
+    final items = controller.continueWatchingItems.take(10).toList();
+    return Padding(
+      padding: EdgeInsets.fromLTRB(isWide ? 16 : 14, 14, 0, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(right: 14, bottom: 12),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.play_circle_outline_rounded,
+                  color: theme.colorScheme.primary,
+                  size: 22,
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Continue Watching',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 190,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: EdgeInsets.only(right: isWide ? 16 : 14),
+              itemCount: items.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 12),
+              itemBuilder: (context, index) {
+                final item = items[index];
+                final thumbnail = controller.getCachedThumbnail(item);
+                if (thumbnail == null && !controller.isThumbnailChecked(item)) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) {
+                      controller.ensureThumbnail(
+                        item,
+                        allowOffscreenFolder: true,
+                      );
+                    }
+                  });
+                }
+                final progress = item.playbackDurationMs > 0
+                    ? (item.playbackPositionMs / item.playbackDurationMs).clamp(
+                        0.0,
+                        1.0,
+                      )
+                    : 0.0;
+                return SizedBox(
+                  width: isWide ? 190 : 164,
+                  child: Material(
+                    color: theme.colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(14),
+                    clipBehavior: Clip.antiAlias,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        InkWell(
+                          onTap: () => _openContinueWatchingVideo(item),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    if (thumbnail != null)
+                                      Image.file(thumbnail, fit: BoxFit.cover)
+                                    else
+                                      ColoredBox(
+                                        color: theme.colorScheme.surface,
+                                        child: Icon(
+                                          Icons.movie_outlined,
+                                          color: theme.colorScheme.primary,
+                                          size: 34,
+                                        ),
+                                      ),
+                                    Center(
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(
+                                            alpha: 0.55,
+                                          ),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: const Padding(
+                                          padding: EdgeInsets.all(7),
+                                          child: Icon(
+                                            Icons.play_arrow_rounded,
+                                            color: Colors.white,
+                                            size: 24,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  10,
+                                  8,
+                                  10,
+                                  4,
+                                ),
+                                child: Text(
+                                  item.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  10,
+                                  0,
+                                  10,
+                                  8,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(4),
+                                      child: LinearProgressIndicator(
+                                        value: progress,
+                                        minHeight: 4,
+                                        backgroundColor: theme
+                                            .colorScheme
+                                            .onSurface
+                                            .withValues(alpha: 0.12),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '${(progress * 100).round()}% watched',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                            color: theme.colorScheme.onSurface
+                                                .withValues(alpha: 0.65),
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: IconButton(
+                            tooltip: 'Remove from Continue Watching',
+                            onPressed: () async {
+                              final confirmed = await showDialog<bool>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: Text(
+                                    'Remove "${item.name}" from Continue Watching?',
+                                  ),
+                                  content: const Text(
+                                    'The video file will not be deleted.',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(ctx, false),
+                                      child: const Text('Cancel'),
+                                    ),
+                                    FilledButton(
+                                      onPressed: () => Navigator.pop(ctx, true),
+                                      child: const Text('Remove'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (confirmed != true || !context.mounted) return;
+                              unawaited(
+                                controller.removeFromContinueWatching(item.id),
+                              );
+                            },
+                            style: IconButton.styleFrom(
+                              backgroundColor: Colors.black.withValues(
+                                alpha: 0.62,
+                              ),
+                              foregroundColor: Colors.white,
+                              minimumSize: const Size(36, 36),
+                              maximumSize: const Size(36, 36),
+                              padding: EdgeInsets.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            icon: const Icon(Icons.close_rounded, size: 18),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openContinueWatchingVideo(DriveItem item) {
+    final controller = context.read<DriveController>();
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MediaViewerScreen(
+          items: [item],
+          initialIndex: 0,
+          onDownload: (current) => _handleDownload(controller, current),
+          onShowDetails: _showDetailsDialog,
+        ),
       ),
     );
   }

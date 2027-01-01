@@ -189,6 +189,9 @@ class DriveItem {
     this.chunks = const [],
     this.revisions = const [],
     this.deletedAt,
+    this.playbackPositionMs = 0,
+    this.playbackDurationMs = 0,
+    this.lastWatchedAtMs = 0,
   });
 
   static const int maxRevisions = 10;
@@ -213,6 +216,9 @@ class DriveItem {
   final DateTime createdAt;
   final DateTime updatedAt;
   final DateTime? deletedAt;
+  final int playbackPositionMs;
+  final int playbackDurationMs;
+  final int lastWatchedAtMs;
 
   bool get isFolder => type == DriveItemType.folder;
   bool get isFile => type == DriveItemType.file;
@@ -254,6 +260,9 @@ class DriveItem {
     DateTime? updatedAt,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
+    int? playbackPositionMs,
+    int? playbackDurationMs,
+    int? lastWatchedAtMs,
   }) {
     return DriveItem(
       id: id ?? this.id,
@@ -273,6 +282,9 @@ class DriveItem {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+      playbackPositionMs: playbackPositionMs ?? this.playbackPositionMs,
+      playbackDurationMs: playbackDurationMs ?? this.playbackDurationMs,
+      lastWatchedAtMs: lastWatchedAtMs ?? this.lastWatchedAtMs,
     );
   }
 
@@ -294,6 +306,9 @@ class DriveItem {
         'created_at': createdAt.toUtc().millisecondsSinceEpoch,
         'updated_at': updatedAt.toUtc().millisecondsSinceEpoch,
         'deleted_at': deletedAt?.toUtc().millisecondsSinceEpoch,
+        'playback_position_ms': playbackPositionMs,
+        'playback_duration_ms': playbackDurationMs,
+        'last_watched_at_ms': lastWatchedAtMs,
       };
 
   factory DriveItem.fromDbMap(Map<String, Object?> map) {
@@ -373,6 +388,11 @@ class DriveItem {
       deletedAt: deletedMs == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(deletedMs, isUtc: true),
+      playbackPositionMs:
+          (map['playback_position_ms'] as num?)?.toInt() ?? 0,
+      playbackDurationMs:
+          (map['playback_duration_ms'] as num?)?.toInt() ?? 0,
+      lastWatchedAtMs: (map['last_watched_at_ms'] as num?)?.toInt() ?? 0,
     );
   }
 
@@ -394,6 +414,9 @@ class DriveItem {
         'createdAt': createdAt.toUtc().toIso8601String(),
         'updatedAt': updatedAt.toUtc().toIso8601String(),
         if (deletedAt != null) 'deletedAt': deletedAt!.toUtc().toIso8601String(),
+        if (playbackPositionMs > 0) 'playbackPositionMs': playbackPositionMs,
+        if (playbackDurationMs > 0) 'playbackDurationMs': playbackDurationMs,
+        if (lastWatchedAtMs > 0) 'lastWatchedAtMs': lastWatchedAtMs,
       };
 
   factory DriveItem.fromJson(Map<String, dynamic> json) {
@@ -449,6 +472,11 @@ class DriveItem {
       createdAt: createdAt,
       updatedAt: updatedAt,
       deletedAt: deletedAt,
+      playbackPositionMs:
+          (json['playbackPositionMs'] as num?)?.toInt() ?? 0,
+      playbackDurationMs:
+          (json['playbackDurationMs'] as num?)?.toInt() ?? 0,
+      lastWatchedAtMs: (json['lastWatchedAtMs'] as num?)?.toInt() ?? 0,
     );
   }
 }

@@ -24,10 +24,12 @@ import '../services/bandwidth_limiter.dart';
 import '../services/biometric_service.dart';
 import '../services/crypto_service.dart';
 import '../services/database_service.dart';
+import '../services/desktop_video_controller.dart';
 import '../services/desktop_notify_service.dart';
 import '../services/format_utils.dart';
 import '../services/index_merge_service.dart';
 import '../services/media_stream_server.dart';
+import '../services/playback_position_service.dart';
 import '../services/mcp_server_service.dart';
 import '../services/secure_prefs_service.dart';
 import '../services/telegram_service.dart';
@@ -79,6 +81,7 @@ class DriveController extends ChangeNotifier {
       );
       _vaultService.loadFromJson(initialPrefs.vaultFoldersJson);
     }
+
     _telegram.onRemoteIndexUpdated = (hintMessageId) {
       _handleRealtimeIndexUpdate(hintMessageId);
     };
@@ -115,11 +118,14 @@ class DriveController extends ChangeNotifier {
   bool _busy = false;
   bool _syncing = false;
   static const Duration _autoPushMaxWait = Duration(seconds: 5);
+  static const Duration _playbackSyncInterval = Duration(seconds: 30);
+  static const Duration _playbackSaveInterval = Duration(seconds: 20);
   bool _pendingAutoPush = false;
   DateTime? _autoPushFirstPendingAt;
   int _localMutationVersion = 0;
   int _autoPushRetries = 0;
   Timer? _autoPushTimer;
+  Timer? _playbackSyncTimer;
   Timer? _periodicSyncTimer;
   Timer? _searchDebounce;
   Timer? _reloadDebounce;
@@ -165,6 +171,7 @@ class DriveController extends ChangeNotifier {
     BreadcrumbEntry(id: null, name: 'My Drive'),
   ];
   List<DriveItem> _items = const [];
+  List<DriveItem> _continueWatchingItems = const [];
   String _searchQuery = '';
   int _totalBytes = 0;
   StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
@@ -231,7 +238,8 @@ class DriveController extends ChangeNotifier {
   // Thumbnail cache (in-memory lookup + disk cache for images and video thumbs).
   final Map<String, File?> _thumbnailCache = {};
   final Set<String> _thumbnailChecked = {};
-  final List<DriveItem> _thumbnailQueue = [];
+  final List<({DriveItem item, bool allowOffscreenFolder})> _thumbnailQueue =
+      [];
   int _activeThumbFetches = 0;
   static final int _maxConcurrentThumbs = Platform.isAndroid ? 1 : 2;
   static final int _maxAutoImageThumbBytes =
@@ -256,7 +264,7 @@ class DriveController extends ChangeNotifier {
   void _clearPendingThumbnailQueue() {
     if (_thumbnailQueue.isEmpty) return;
     for (final queued in _thumbnailQueue) {
-      _thumbnailChecked.remove(queued.id);
+      _thumbnailChecked.remove(queued.item.id);
     }
     _thumbnailQueue.clear();
   }
@@ -310,6 +318,7 @@ class DriveController extends ChangeNotifier {
   int get offlineCount => _offlineCount;
   List<BreadcrumbEntry> get breadcrumbs => _breadcrumbs;
   List<DriveItem> get items => _items;
+  List<DriveItem> get continueWatchingItems => _continueWatchingItems;
   String get searchQuery => _searchQuery;
   int get totalBytes => _totalBytes;
   StorageBreakdown get storageBreakdown => _storageBreakdown;
@@ -975,6 +984,101 @@ class DriveController extends ChangeNotifier {
     }
   }
 
+  Future<void> savePlaybackPosition({
+    required String itemId,
+    required Duration position,
+    required Duration duration,
+    bool syncNow = false,
+  }) async {
+    if (_disposed) return;
+
+    try {
+      final item = await _db.getById(itemId);
+      if (item == null || item.isTrashed) return;
+
+      final completed =
+          duration > Duration.zero &&
+          position >= duration - PlaybackPositionService.endClearThreshold;
+      final positionMs = completed ? 0 : position.inMilliseconds;
+      final durationMs = duration.inMilliseconds;
+      final hasPosition =
+          completed || position >= PlaybackPositionService.minResumePosition;
+      var changed = false;
+
+      if (hasPosition &&
+          (item.playbackPositionMs != positionMs ||
+              item.playbackDurationMs != durationMs)) {
+        final deltaMs = positionMs - item.playbackPositionMs;
+        final recentSave =
+            item.lastWatchedAtMs > 0 &&
+            deltaMs >= 0 &&
+            deltaMs < _playbackSaveInterval.inMilliseconds &&
+            !completed &&
+            !syncNow;
+        if (!recentSave) {
+          final updated = item.copyWith(
+            playbackPositionMs: positionMs,
+            playbackDurationMs: durationMs,
+            lastWatchedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+          );
+          await _db.upsert(updated);
+          _continueWatchingItems = await _db.listContinueWatching();
+          changed = true;
+        }
+      }
+
+      if (syncNow) {
+        final hadPendingPlaybackSync = _playbackSyncTimer?.isActive ?? false;
+        _playbackSyncTimer?.cancel();
+        _playbackSyncTimer = null;
+        if (changed || hadPendingPlaybackSync) {
+          _scheduleAutoPush();
+        }
+      } else if (changed) {
+        _schedulePlaybackSync();
+      }
+      if (changed) notifyListeners();
+    } catch (error) {
+      _error = 'Could not save video progress: $error';
+      notifyListeners();
+    }
+  }
+
+  Future<void> removeFromContinueWatching(String itemId) async {
+    if (_disposed) return;
+
+    try {
+      final item = await _db.getById(itemId);
+      if (item == null || item.isTrashed || item.playbackPositionMs <= 0) {
+        return;
+      }
+
+      final updated = item.copyWith(
+        playbackPositionMs: 0,
+        lastWatchedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+      );
+      await _db.upsert(updated);
+      _continueWatchingItems = await _db.listContinueWatching();
+      _playbackSyncTimer?.cancel();
+      _playbackSyncTimer = null;
+      _scheduleAutoPush();
+      notifyListeners();
+    } catch (error) {
+      _error = 'Could not remove video from Continue Watching: $error';
+      notifyListeners();
+    }
+  }
+
+  void _schedulePlaybackSync() {
+    if (_disposed || _session?.channel == null || _playbackSyncTimer != null) {
+      return;
+    }
+    _playbackSyncTimer = Timer(_playbackSyncInterval, () {
+      _playbackSyncTimer = null;
+      _scheduleAutoPush();
+    });
+  }
+
   Future<void> _ensureConnected() async {
     if (_telegram.isConnected) return;
     final existing = _connectingFuture;
@@ -1552,6 +1656,8 @@ class DriveController extends ChangeNotifier {
           );
     if (_disposed || gen != _reloadGeneration) return;
     _items = nextItems;
+    _continueWatchingItems = await _db.listContinueWatching();
+    if (_disposed || gen != _reloadGeneration) return;
     if (refreshStats) {
       final activeFiles = await _db.listActiveFilesForStats();
       final nextTrashCount = await _db.trashCount();
@@ -4078,10 +4184,10 @@ class DriveController extends ChangeNotifier {
   /// Lazily resolves a thumbnail for an image or video item in the background.
   /// - Checks local media/thumbnail cache first (instant, zero network).
   /// - For uncached images, downloads & caches the image.
-  /// - For uncached videos, fetches ONLY Telegram's server-generated thumbnail
-  ///   (never downloads the full video).
+  /// - For uncached videos, fetches Telegram's server thumbnail or decodes a
+  ///   frame from the stream on Linux (never downloads the full video).
   /// - PDFs intentionally skip thumbnail generation to keep large folders fast.
-  void ensureThumbnail(DriveItem item) {
+  void ensureThumbnail(DriveItem item, {bool allowOffscreenFolder = false}) {
     if (!item.isFile || _thumbnailChecked.contains(item.id)) return;
     final cat = StorageCategory.classify(
       mimeType: item.mimeType,
@@ -4093,7 +4199,10 @@ class DriveController extends ChangeNotifier {
     if (item.chunks.isEmpty) return;
 
     _thumbnailChecked.add(item.id);
-    _thumbnailQueue.add(item);
+    _thumbnailQueue.add((
+      item: item,
+      allowOffscreenFolder: allowOffscreenFolder,
+    ));
     _drainThumbnailQueue();
   }
 
@@ -4103,9 +4212,12 @@ class DriveController extends ChangeNotifier {
         _thumbnailQueue.isNotEmpty &&
         _viewerActiveCount == 0 &&
         !_disposed) {
-      final item = _thumbnailQueue.removeAt(0);
+      final queued = _thumbnailQueue.removeAt(0);
       _activeThumbFetches++;
-      _fetchThumbnailFor(item).whenComplete(() {
+      _fetchThumbnailFor(
+        queued.item,
+        allowOffscreenFolder: queued.allowOffscreenFolder,
+      ).whenComplete(() {
         _activeThumbFetches--;
         if (!_disposed && _viewerActiveCount == 0) {
           _drainThumbnailQueue();
@@ -4114,7 +4226,10 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  Future<void> _fetchThumbnailFor(DriveItem item) async {
+  Future<void> _fetchThumbnailFor(
+    DriveItem item, {
+    bool allowOffscreenFolder = false,
+  }) async {
     try {
       if (_disposed || _viewerActiveCount > 0) {
         _thumbnailChecked.remove(item.id);
@@ -4158,7 +4273,9 @@ class DriveController extends ChangeNotifier {
       }
 
       // Skip network download if the user already navigated out of this folder.
-      if (_searchQuery.trim().isEmpty && item.parentId != _currentFolderId) {
+      if (!allowOffscreenFolder &&
+          _searchQuery.trim().isEmpty &&
+          item.parentId != _currentFolderId) {
         _thumbnailChecked.remove(item.id);
         return;
       }
@@ -4193,12 +4310,28 @@ class DriveController extends ChangeNotifier {
           channel: channel,
           messageId: item.chunks.first.messageId,
         );
-        if (bytes == null || bytes.isEmpty) {
+        if (_disposed || gen != _sessionGeneration) return;
+        await thumbDir.create(recursive: true);
+        if (bytes != null && bytes.isNotEmpty) {
+          await thumbFile.writeAsBytes(bytes, flush: true);
+        } else if (Platform.isLinux) {
+          if (_viewerActiveCount > 0 || activeTransferCount > 0) {
+            _thumbnailChecked.remove(item.id);
+            return;
+          }
+          final streamUri = await getVideoStreamUri(item);
+          final captured = await DesktopVideoController.captureThumbnail(
+            streamUri,
+            thumbFile.path,
+          );
+          if (!captured) {
+            _thumbnailCache[item.id] = null;
+            return;
+          }
+        } else {
           _thumbnailCache[item.id] = null;
           return;
         }
-        await thumbDir.create(recursive: true);
-        await thumbFile.writeAsBytes(bytes, flush: true);
         if (_disposed || gen != _sessionGeneration) return;
         _thumbnailCache[item.id] = thumbFile;
         notifyListeners();
@@ -4745,6 +4878,7 @@ class DriveController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _autoPushTimer?.cancel();
+    _playbackSyncTimer?.cancel();
     _periodicSyncTimer?.cancel();
     _searchDebounce?.cancel();
     _reloadDebounce?.cancel();

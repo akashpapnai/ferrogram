@@ -7,8 +7,8 @@ import 'package:path_provider/path_provider.dart';
 /// Persists per-video resume timestamps locally so users can continue watching
 /// long videos/lectures right where they left off.
 ///
-/// Stored locally (never synced into the Telegram index snapshot) and capped at
-/// [maxEntries] most-recently-updated videos.
+/// This local fallback copy is capped at [maxEntries] videos. Cross-device
+/// resume state lives in the drive-item metadata sent in the Telegram index.
 class PlaybackPositionService {
   PlaybackPositionService({File? storageFileOverride})
       : _fileOverride = storageFileOverride;

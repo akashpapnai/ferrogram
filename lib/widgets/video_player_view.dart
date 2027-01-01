@@ -185,6 +185,7 @@ class VideoPlayerView extends StatefulWidget {
     this.onControlsVisibilityChanged,
     this.onOpenExternal,
     this.positionService,
+    this.onPlaybackPositionChanged,
     this.subtitles = const [],
     this.onLoadSubtitle,
     this.onNextVideo,
@@ -199,6 +200,12 @@ class VideoPlayerView extends StatefulWidget {
   final ValueChanged<bool>? onControlsVisibilityChanged;
   final VoidCallback? onOpenExternal;
   final PlaybackPositionService? positionService;
+  final Future<void> Function(
+    String itemId,
+    Duration position,
+    Duration duration,
+    bool syncNow,
+  )? onPlaybackPositionChanged;
   final List<SubtitleCue> subtitles;
   final VoidCallback? onLoadSubtitle;
   final VoidCallback? onNextVideo;
@@ -258,7 +265,12 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   Future<void> _maybeRestorePosition() async {
     if (_resumeChecked) return;
-    final saved = await _positions.getPosition(widget.item.id);
+    final syncedPosition = widget.item.playbackPositionMs;
+    final saved = widget.item.lastWatchedAtMs > 0
+        ? (syncedPosition > 0
+              ? Duration(milliseconds: syncedPosition)
+              : null)
+        : await _positions.getPosition(widget.item.id);
     if (!mounted || saved == null) {
       _resumeChecked = true;
       return;
@@ -285,13 +297,19 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
-  void _persistPosition() {
-    unawaited(
-      _positions.savePosition(
-        itemId: widget.item.id,
-        position: _b.position,
-        duration: _b.duration,
-      ),
+  Future<void> _persistPosition({bool syncNow = false}) async {
+    final position = _b.position;
+    final duration = _b.duration;
+    await _positions.savePosition(
+      itemId: widget.item.id,
+      position: position,
+      duration: duration,
+    );
+    await widget.onPlaybackPositionChanged?.call(
+      widget.item.id,
+      position,
+      duration,
+      syncNow,
     );
   }
 
@@ -366,7 +384,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _revealControls();
     if (_b.isPlaying) {
       await _b.pause();
-      _persistPosition();
+      unawaited(_persistPosition(syncNow: true));
     } else {
       if (_b.isCompleted ||
           (_b.duration > Duration.zero && _b.position >= _b.duration)) {
@@ -760,7 +778,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   @override
   void dispose() {
-    _persistPosition();
+    unawaited(_persistPosition(syncNow: true));
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     _toastTimer?.cancel();

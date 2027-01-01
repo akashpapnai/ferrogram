@@ -29,6 +29,7 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
   final ScreenLockService _screenLock = ScreenLockService();
   bool _locked = false;
   bool _initialized = false;
+  bool _checkingInitialDeviceLock = false;
   DateTime? _pausedAt;
 
   bool _usesDeviceScreenLock(DriveController controller) =>
@@ -38,9 +39,13 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
   void _lockNow(DriveController controller) {
     if (!controller.appLockEnabled || !controller.hasAppLockPin) return;
     _pausedAt = null;
+    final wasCheckingInitialDeviceLock = _checkingInitialDeviceLock;
+    _checkingInitialDeviceLock = false;
     controller.setMcpAccessUnlocked(false);
-    if (mounted && !_locked) {
-      setState(() => _locked = true);
+    if (mounted && (!_locked || wasCheckingInitialDeviceLock)) {
+      setState(() {
+        _locked = true;
+      });
     }
   }
 
@@ -71,9 +76,32 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
     if (!_initialized) {
       _initialized = true;
       final controller = context.read<DriveController>();
-      _locked = controller.appLockEnabled && controller.hasAppLockPin;
-      controller.setMcpAccessUnlocked(!_locked);
+      final shouldUseAppLock =
+          controller.appLockEnabled && controller.hasAppLockPin;
+      if (shouldUseAppLock && _usesDeviceScreenLock(controller)) {
+        _checkingInitialDeviceLock = true;
+        controller.setMcpAccessUnlocked(false);
+        unawaited(_initializeDeviceScreenLock(controller));
+      } else {
+        _locked = shouldUseAppLock;
+        controller.setMcpAccessUnlocked(!_locked);
+      }
     }
+  }
+
+  Future<void> _initializeDeviceScreenLock(DriveController controller) async {
+    final screenLocked = await _screenLock.consumeScreenLocked();
+    if (!mounted || !_checkingInitialDeviceLock) return;
+    final shouldLock =
+        screenLocked &&
+        controller.appLockEnabled &&
+        controller.hasAppLockPin &&
+        _usesDeviceScreenLock(controller);
+    controller.setMcpAccessUnlocked(!shouldLock);
+    setState(() {
+      _locked = shouldLock;
+      _checkingInitialDeviceLock = false;
+    });
   }
 
   @override
@@ -110,6 +138,10 @@ class _AppLockGateState extends State<AppLockGate> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final controller = context.watch<DriveController>();
+    if (_checkingInitialDeviceLock) {
+      controller.setMcpAccessUnlocked(false);
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     final shouldShowLock =
         _locked && controller.appLockEnabled && controller.hasAppLockPin;
     controller.setMcpAccessUnlocked(!shouldShowLock);

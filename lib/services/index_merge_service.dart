@@ -26,6 +26,17 @@ class IndexMergeResult {
 class IndexMergeService {
   static const Duration tombstoneRetention = Duration(days: 90);
 
+  static DriveItem _mergePlayback(DriveItem item, DriveItem other) {
+    final playback = other.lastWatchedAtMs > item.lastWatchedAtMs
+        ? other
+        : item;
+    return item.copyWith(
+      playbackPositionMs: playback.playbackPositionMs,
+      playbackDurationMs: playback.playbackDurationMs,
+      lastWatchedAtMs: playback.lastWatchedAtMs,
+    );
+  }
+
   static IndexMergeResult merge({
     required List<DriveItem> localItems,
     required List<DriveItem> remoteItems,
@@ -113,23 +124,29 @@ class IndexMergeService {
         }
 
         final combinedRevs = mergeRevisions(local.revisions, remote.revisions);
+        final localPlaybackIsNewer =
+            local.lastWatchedAtMs > remote.lastWatchedAtMs ||
+            (local.lastWatchedAtMs == remote.lastWatchedAtMs &&
+                (local.playbackPositionMs != remote.playbackPositionMs ||
+                    local.playbackDurationMs != remote.playbackDurationMs));
         if (remote.updatedAt.isAfter(local.updatedAt)) {
-          merged.add(
+          merged.add(_mergePlayback(
             remote.copyWith(
               pinnedOffline: local.pinnedOffline,
               revisions: combinedRevs,
             ),
-          );
+            local,
+          ));
           updatedFromRemote++;
+          if (localPlaybackIsNewer) localHasNewerChanges = true;
         } else if (local.updatedAt.isAfter(remote.updatedAt)) {
-          merged.add(
-            local.copyWith(
-              revisions: combinedRevs,
-            ),
-          );
+          merged.add(_mergePlayback(local.copyWith(revisions: combinedRevs), remote));
           localHasNewerChanges = true;
         } else {
-          final mergedItem = local.copyWith(revisions: combinedRevs);
+          final mergedItem = _mergePlayback(
+            local.copyWith(revisions: combinedRevs),
+            remote,
+          );
           merged.add(mergedItem);
           if (mergedItem.revisions.length > remote.revisions.length) {
             localHasNewerChanges = true;
@@ -137,6 +154,7 @@ class IndexMergeService {
           if (mergedItem.revisions.length > local.revisions.length) {
             updatedFromRemote++;
           }
+          if (localPlaybackIsNewer) localHasNewerChanges = true;
         }
       }
     }

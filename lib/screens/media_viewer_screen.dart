@@ -191,6 +191,22 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool get _isSpreadsheet => MediaViewerScreen.isSpreadsheet(_item);
   bool get _isTextCode => MediaViewerScreen.isTextCode(_item);
   bool get _isZip => MediaViewerScreen.isZip(_item);
+
+  Future<void> _savePlaybackPosition(
+    String itemId,
+    Duration position,
+    Duration duration,
+    bool syncNow,
+  ) async {
+    final controller = _driveController;
+    if (controller == null) return;
+    await controller.savePlaybackPosition(
+      itemId: itemId,
+      position: position,
+      duration: duration,
+      syncNow: syncNow,
+    );
+  }
   bool get _isStandaloneDoc =>
       _isPdf || _isSpreadsheet || _isTextCode || _isZip;
   bool get _supportsMobileVideo =>
@@ -1630,6 +1646,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         isStreaming: _isStreaming,
         isFullscreen: _isFullscreen,
         onToggleFullscreen: _toggleFullscreen,
+        onPlaybackPositionChanged: _savePlaybackPosition,
         subtitles: _videoSubtitles,
         onLoadSubtitle: _loadSubtitleFromPicker,
         onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,
@@ -1649,6 +1666,7 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         isStreaming: _isStreaming,
         isFullscreen: _isFullscreen,
         onToggleFullscreen: _toggleFullscreen,
+        onPlaybackPositionChanged: _savePlaybackPosition,
         subtitles: _videoSubtitles,
         onLoadSubtitle: _loadSubtitleFromPicker,
         onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,

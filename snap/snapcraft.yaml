@@ -1,6 +1,6 @@
 name: ferrogram
 title: FerroGram
-version: '1.2.3'
+version: '1.2.4'
 summary: Serverless personal cloud drive backed by Telegram
 description: |
   FerroGram is a personal cloud drive backed by your own private Telegram

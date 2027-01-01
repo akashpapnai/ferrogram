@@ -1,9 +1,11 @@
 #include "desktop_video_player.h"
 
+#include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace {
@@ -505,6 +507,93 @@ static void handle_method_call(FlMethodChannel* channel,
         result, "textureId",
         fl_value_new_int(fl_texture_get_id(FL_TEXTURE(state->texture))));
     fl_method_call_respond_success(method_call, result, nullptr);
+    return;
+  }
+
+  if (g_strcmp0(method, "saveThumbnail") == 0) {
+    VideoPlayerState* state = lookup_player(ctx, args);
+    FlValue* path_val =
+        args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+            ? fl_value_lookup_string(args, "path")
+            : nullptr;
+    if (state == nullptr || path_val == nullptr ||
+        fl_value_get_type(path_val) != FL_VALUE_TYPE_STRING) {
+      fl_method_call_respond_error(method_call, "BAD_ARGS",
+                                   "Expected playerId and output path.",
+                                   nullptr, nullptr);
+      return;
+    }
+
+    uint8_t* pixels = nullptr;
+    guint32 width = 0;
+    guint32 height = 0;
+    g_mutex_lock(&state->state_lock);
+    FerroVideoTexture* texture = state->texture;
+    if (!state->disposed && texture != nullptr) {
+      g_mutex_lock(&texture->lock);
+      const PixelBufferSlot& slot = texture->slots[texture->read_idx];
+      if (slot.data != nullptr && slot.width > 1 && slot.height > 1) {
+        width = slot.width;
+        height = slot.height;
+        const gsize byte_count = static_cast<gsize>(width) * height * 4;
+        pixels = static_cast<uint8_t*>(g_malloc(byte_count));
+        std::memcpy(pixels, slot.data, byte_count);
+      }
+      g_mutex_unlock(&texture->lock);
+    }
+    g_mutex_unlock(&state->state_lock);
+
+    if (pixels == nullptr) {
+      fl_method_call_respond_error(method_call, "NO_VIDEO_FRAME",
+                                   "No decoded video frame is available.",
+                                   nullptr, nullptr);
+      return;
+    }
+
+    GdkPixbuf* image =
+        gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
+    if (image == nullptr) {
+      g_free(pixels);
+      fl_method_call_respond_error(method_call, "THUMBNAIL_FAILED",
+                                   "Could not allocate thumbnail image.",
+                                   nullptr, nullptr);
+      return;
+    }
+    const gint rowstride = gdk_pixbuf_get_rowstride(image);
+    guchar* image_pixels = gdk_pixbuf_get_pixels(image);
+    for (guint32 y = 0; y < height; ++y) {
+      std::memcpy(image_pixels + static_cast<gsize>(y) * rowstride,
+                  pixels + static_cast<gsize>(y) * width * 4,
+                  static_cast<gsize>(width) * 4);
+    }
+    g_free(pixels);
+
+    const gdouble scale =
+        std::min(1.0, 320.0 / std::max(width, height));
+    if (scale < 1.0) {
+      const gint scaled_width = std::max(1, static_cast<gint>(width * scale));
+      const gint scaled_height = std::max(1, static_cast<gint>(height * scale));
+      GdkPixbuf* scaled = gdk_pixbuf_scale_simple(
+          image, scaled_width, scaled_height, GDK_INTERP_BILINEAR);
+      g_object_unref(image);
+      image = scaled;
+    }
+
+    g_autoptr(GError) save_error = nullptr;
+    const gboolean saved = image != nullptr && gdk_pixbuf_save(
+        image, fl_value_get_string(path_val), "jpeg", &save_error, "quality",
+        "85", nullptr);
+    g_clear_object(&image);
+    if (!saved) {
+      fl_method_call_respond_error(
+          method_call, "THUMBNAIL_FAILED",
+          save_error != nullptr ? save_error->message
+                                : "Could not encode thumbnail.",
+          nullptr, nullptr);
+      return;
+    }
+    fl_method_call_respond_success(method_call, fl_value_new_bool(TRUE),
+                                   nullptr);
     return;
   }
 

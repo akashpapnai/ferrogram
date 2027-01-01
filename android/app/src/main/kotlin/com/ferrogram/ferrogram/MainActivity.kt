@@ -1,5 +1,6 @@
 package com.ferrogram.ferrogram
 
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -334,7 +335,10 @@ class MainActivity : FlutterActivity() {
             lockChannel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "consumeScreenLocked" -> {
-                        val locked = screenLockedSinceClear
+                        val keyguardManager =
+                            getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                        val locked = screenLockedSinceClear ||
+                            keyguardManager?.isKeyguardLocked == true
                         screenLockedSinceClear = false
                         result.success(locked)
                     }

@@ -75,6 +75,11 @@ flutter build apk --release
 flutter build ios --release
 ```
 
+On Linux Debian package installs, the GNOME launcher icon follows the selected
+accent theme through a user-local desktop-entry override. Other Linux package
+formats keep their bundled launcher icon; the running window icon can still
+follow the accent theme.
+
 ## Project Structure
 
 ```text

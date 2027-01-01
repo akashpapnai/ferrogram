@@ -123,10 +123,29 @@ class AudioPlaybackService extends ChangeNotifier {
     Future<({Uri? streamUri, File? file})> Function(DriveItem item)? resolver,
     void Function(String itemId)? onAbortStream,
   }) async {
+    final nextIndex = startIndex.clamp(0, playlist.length - 1);
+    final wasSameLoadedTrack =
+        currentItem?.id == playlist[nextIndex].id &&
+        !_loading &&
+        _duration > Duration.zero &&
+        initialPosition == Duration.zero &&
+        initialStreamUri == null &&
+        initialFile == null &&
+        _state != PlayerState.stopped;
     _queue = List<DriveItem>.from(playlist);
-    _currentIndex = startIndex.clamp(0, _queue.length - 1);
+    _currentIndex = nextIndex;
     _resolver = resolver;
     _onAbortStream = onAbortStream;
+    if (wasSameLoadedTrack) {
+      await _player.seek(Duration.zero);
+      _position = Duration.zero;
+      if (_state != PlayerState.playing) {
+        await _player.resume();
+      }
+      unawaited(_syncMediaSession());
+      notifyListeners();
+      return;
+    }
     await _loadCurrent(
       initialPosition: initialPosition,
       streamUri: initialStreamUri,
