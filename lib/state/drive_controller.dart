@@ -4027,9 +4027,38 @@ class DriveController extends ChangeNotifier {
     }
   }
 
-  /// Returns a local loopback HTTP Range-streaming URL for video or audio
-  /// (both unencrypted and AES-256-GCM encrypted) so playback and seeking start
-  /// without downloading the full multi-GB file upfront.
+  /// Returns an existing complete local offline or cached file for [item]
+  /// without performing any network download, or `null` if not cached yet.
+  Future<File?> getLocalCachedFile(DriveItem item) async {
+    try {
+      final offlineFile = await _offlineFileFor(item);
+      if (await offlineFile.exists()) {
+        final offlineLen = await offlineFile.length();
+        if (item.size == 0 || offlineLen == item.size) {
+          return offlineFile;
+        }
+      }
+
+      final tempDir = await getTemporaryDirectory();
+      final safeName = item.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final cacheFile = File(
+        p.join(tempDir.path, 'ferrogram_media_cache', '${item.id}_$safeName'),
+      );
+      if (await cacheFile.exists()) {
+        final cachedLen = await cacheFile.length();
+        if (item.size == 0 || cachedLen == item.size) {
+          return cacheFile;
+        }
+      }
+    } catch (e) {
+      debugPrint('[FerroGram] Local cache lookup failed for "${item.name}": $e');
+    }
+    return null;
+  }
+
+  /// Returns a local loopback HTTP Range-streaming URL for video, audio, or PDF
+  /// (both unencrypted and AES-256-GCM encrypted) so viewing/playback and
+  /// seeking start without downloading the full multi-GB file upfront.
   Future<Uri> getVideoStreamUri(DriveItem item) async {
     await _ensureConnected();
     return _streamServer.registerAndGetStreamUri(item);

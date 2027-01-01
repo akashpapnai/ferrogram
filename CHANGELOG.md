@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 1.2.7 - 2027-01-01
+
+### Added
+
+- Added on-demand HTTP Range streaming for remote PDFs (both unencrypted and
+  AES-256-GCM encrypted) via `MediaStreamServer` and `PdfViewer.uri` with
+  progressive loading, removing the 25 MB preview cap for streamable PDFs while
+  keeping instant `PdfViewer.file` playback for offline/cached copies.
+
+### Fixed
+
+- Fixed Android crashing with a TDLib `SIGABRT` when sharing files from apps
+  like Telegram while FerroGram is already open by routing `ACTION_SEND` and
+  `ACTION_SEND_MULTIPLE` through a zero-UI `ShareReceiverActivity` trampoline
+  that strips `FLAG_ACTIVITY_MULTIPLE_TASK` / `FLAG_ACTIVITY_NEW_DOCUMENT` and
+  forwards cleanly into the single `MainActivity` task with URI permissions
+  preserved.
+
+### Packaging
+
+- Updated application, Snap, and MSIX versions to 1.2.7.
+
 ## 1.2.6 - 2027-01-01
 
 ### Added

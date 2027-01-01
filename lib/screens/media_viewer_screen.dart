@@ -212,6 +212,12 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool get _supportsMobileVideo =>
       Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
   bool get _supportsDesktopVideo => DesktopVideoController.isSupported;
+  bool get _canStreamPdf {
+    if (!_isPdf || _item.chunks.isEmpty) return false;
+    if (!_item.encrypted) return true;
+    return _driveController?.hasPassphrase ?? false;
+  }
+
   bool get _canStreamDirectly {
     if ((!_isVideo && !_isAudio) || _item.chunks.isEmpty) return false;
     if (!_item.encrypted) return true;
@@ -355,13 +361,45 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     });
 
     try {
-      // Fail fast for oversized spreadsheets, PDFs, and ZIP archives.
+      // Fail fast for oversized spreadsheets, ZIP archives, and non-streamable PDFs.
       if (_isSpreadsheet) {
         SpreadsheetParser.checkSizeLimit(currentItem.name, currentItem.size);
-      } else if (_isPdf) {
+      } else if (_isPdf && !_canStreamPdf) {
         MediaViewerScreen.checkPdfSizeLimit(currentItem);
       } else if (_isZip) {
         ZipService.checkPreviewSizeLimit(currentItem.size);
+      }
+
+      // Stream PDFs on demand via HTTP Range requests (unencrypted AND encrypted),
+      // while using the instant local file fast path whenever already cached/offline.
+      if (_isPdf) {
+        final localFile = await controller.getLocalCachedFile(currentItem);
+        if (!mounted || token != _loadToken) return;
+        if (localFile != null) {
+          setState(() {
+            _cachedFile = localFile;
+            _streamUri = null;
+            _isStreaming = false;
+            _loading = false;
+          });
+          return;
+        }
+        if (_canStreamPdf) {
+          setState(
+            () => _stage = currentItem.encrypted
+                ? 'Preparing encrypted PDF stream…'
+                : 'Opening PDF stream…',
+          );
+          final uri = await controller.getVideoStreamUri(currentItem);
+          if (!mounted || token != _loadToken) return;
+          setState(() {
+            _cachedFile = null;
+            _streamUri = uri;
+            _isStreaming = true;
+            _loading = false;
+          });
+          return;
+        }
       }
 
       // Large text/code files (> 5 MB) fetch ONLY the first 256 KB via Range
@@ -1416,7 +1454,8 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
 
     if (_isPdf) {
       final file = _cachedFile;
-      if (file == null) {
+      final streamUri = _streamUri;
+      if (file == null && streamUri == null) {
         return const Center(
           child: Text(
             'No PDF loaded.',
@@ -1424,30 +1463,60 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           ),
         );
       }
+      final pdfParams = PdfViewerParams(
+        backgroundColor: const Color(0xFF141923),
+        pagePaintCallbacks: [_pdfSearcher.pageTextMatchPaintCallback],
+        loadingBannerBuilder: (context, bytesDownloaded, totalBytes) {
+          final hasTotal = totalBytes != null && totalBytes > 0;
+          final pct = hasTotal
+              ? ' (${((bytesDownloaded / totalBytes) * 100).clamp(0, 100).toStringAsFixed(0)}%)'
+              : '';
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(color: Colors.white),
+                const SizedBox(height: 12),
+                Text(
+                  _isStreaming ? 'Streaming PDF…$pct' : 'Loading PDF…$pct',
+                  style: const TextStyle(color: Colors.white70, fontSize: 13.5),
+                ),
+              ],
+            ),
+          );
+        },
+        onViewerReady: (doc, _) {
+          if (mounted) {
+            setState(() {
+              _pdfPageCount = doc.pages.length;
+              _pdfPage = 1;
+            });
+          }
+        },
+        onPageChanged: (pageNumber) {
+          if (mounted && pageNumber != null) {
+            setState(() => _pdfPage = pageNumber);
+          }
+        },
+      );
       return Stack(
         children: [
-          PdfViewer.file(
-            file.path,
-            key: ValueKey(file.path),
-            controller: _pdfCtrl,
-            params: PdfViewerParams(
-              backgroundColor: const Color(0xFF141923),
-              pagePaintCallbacks: [_pdfSearcher.pageTextMatchPaintCallback],
-              onViewerReady: (doc, _) {
-                if (mounted) {
-                  setState(() {
-                    _pdfPageCount = doc.pages.length;
-                    _pdfPage = 1;
-                  });
-                }
-              },
-              onPageChanged: (pageNumber) {
-                if (mounted && pageNumber != null) {
-                  setState(() => _pdfPage = pageNumber);
-                }
-              },
+          if (file != null)
+            PdfViewer.file(
+              file.path,
+              key: ValueKey(file.path),
+              controller: _pdfCtrl,
+              params: pdfParams,
+            )
+          else
+            PdfViewer.uri(
+              streamUri!,
+              key: ValueKey(streamUri.toString()),
+              controller: _pdfCtrl,
+              preferRangeAccess: true,
+              useProgressiveLoading: true,
+              params: pdfParams,
             ),
-          ),
           if (_showPdfSearch)
             Positioned(
               top: 0,
@@ -1517,7 +1586,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                       border: Border.all(color: Colors.white24),
                     ),
                     child: Text(
-                      'Page $_pdfPage / $_pdfPageCount',
+                      _isStreaming
+                          ? 'Page $_pdfPage / $_pdfPageCount · Streaming'
+                          : 'Page $_pdfPage / $_pdfPageCount',
                       style: const TextStyle(
                         color: Colors.white,
                         fontSize: 13.5,
