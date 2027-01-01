@@ -6,10 +6,14 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
@@ -45,9 +49,13 @@ class MainActivity : FlutterActivity() {
         private const val MEDIA_CHANNEL = "com.ferrogram.ferrogram/media_session"
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
         private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
+        private const val APP_ICON_CHANNEL = "com.ferrogram.ferrogram/app_icon"
         private const val SCREEN_LOCK_CHANNEL = "com.ferrogram.ferrogram/screen_lock"
+        private const val SHORTCUT_CHANNEL = "com.ferrogram.ferrogram/launcher_shortcuts"
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
         private const val TRANSFER_NOTIFICATION_ID = 4102
+        private const val TRANSFER_COMPLETE_CHANNEL_ID = "ferrogram_transfer_complete"
+        private const val TRANSFER_COMPLETE_NOTIFICATION_ID = 4104
         private const val MEDIA_CHANNEL_ID = "ferrogram_media"
         private const val MEDIA_NOTIFICATION_ID = 4103
 
@@ -64,6 +72,9 @@ class MainActivity : FlutterActivity() {
     private var mediaSession: MediaSessionCompat? = null
     private var mediaChannel: MethodChannel? = null
     private var screenLockChannel: MethodChannel? = null
+    private var shortcutChannel: MethodChannel? = null
+    private var shortcutChannelReady = false
+    private var pendingShortcut: Map<String, String>? = null
     private var screenLockedSinceClear = false
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -78,6 +89,29 @@ class MainActivity : FlutterActivity() {
     private val activeDragViews = mutableSetOf<Int>()
     private val activeEnteredViews = mutableSetOf<Int>()
     private var handledDropForCurrentDrag = false
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val shortcut = shortcutFromIntent(intent) ?: return
+        if (shortcutChannelReady) {
+            runOnUiThread { shortcutChannel?.invokeMethod("openShortcut", shortcut) }
+        } else {
+            pendingShortcut = shortcut
+        }
+    }
+
+    private fun shortcutFromIntent(intent: Intent): Map<String, String>? {
+        val action = intent.getStringExtra("ferrogram_shortcut_action") ?: return null
+        return when (action) {
+            "upload" -> mapOf("action" to "upload")
+            "open_transfers" -> mapOf("action" to "open_transfers")
+            "open_folder" -> intent.getStringExtra("ferrogram_folder_id")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("action" to "open_folder", "folderId" to it) }
+            else -> null
+        }
+    }
 
     private val dropListener = View.OnDragListener { view, event ->
         val viewId = System.identityHashCode(view)
@@ -292,6 +326,69 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+        shortcutChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SHORTCUT_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getPendingShortcut" -> {
+                        shortcutChannelReady = true
+                        val shortcut = pendingShortcut ?: shortcutFromIntent(intent)
+                        pendingShortcut = null
+                        intent.removeExtra("ferrogram_shortcut_action")
+                        intent.removeExtra("ferrogram_folder_id")
+                        result.success(shortcut)
+                    }
+                    "updateShortcuts" -> updateLauncherShortcuts(call, result)
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, APP_ICON_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "setAccentIcon" -> {
+                        val accent = call.argument<String>("accent")
+                        val accents = listOf(
+                            "amber",
+                            "ocean",
+                            "emerald",
+                            "violet",
+                            "rose",
+                            "teal"
+                        )
+                        if (accent !in accents) {
+                            result.error("BAD_ACCENT", "Unknown accent theme", null)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            accents.forEach { name ->
+                                val alias = ComponentName(
+                                    this,
+                                    "$packageName.MainActivity${name.replaceFirstChar { it.uppercase() }}"
+                                )
+                                packageManager.setComponentEnabledSetting(
+                                    alias,
+                                    if (name == accent) {
+                                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                    } else {
+                                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                                    },
+                                    PackageManager.DONT_KILL_APP
+                                )
+                            }
+                            result.success(null)
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Could not update launcher icon for accent $accent", e)
+                            result.error("ICON_UPDATE_FAILED", e.message, null)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, NOTIF_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -302,6 +399,17 @@ class MainActivity : FlutterActivity() {
                         val indeterminate = call.argument<Boolean>("indeterminate") ?: false
                         showProgressNotification(title, text, progress, indeterminate)
                         result.success(null)
+                    }
+                    "notifyCompleted" -> {
+                        val title = call.argument<String>("title") ?: "Transfer complete"
+                        val text = call.argument<String>("text") ?: ""
+                        try {
+                            showCompletionNotification(title, text)
+                            result.success(null)
+                        } catch (e: SecurityException) {
+                            Log.w(TAG, "Unable to show transfer completion notification", e)
+                            result.error("NOTIFICATION_DENIED", e.message, null)
+                        }
                     }
                     else -> result.notImplemented()
                 }
@@ -351,6 +459,55 @@ class MainActivity : FlutterActivity() {
             }
         }
         registerScreenOffReceiver()
+    }
+
+    private fun updateLauncherShortcuts(call: MethodCall, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) {
+            result.success(false)
+            return
+        }
+
+        try {
+            val shortcutManager = getSystemService(ShortcutManager::class.java)
+            val shortcuts = mutableListOf<ShortcutInfo>()
+            shortcuts += ShortcutInfo.Builder(this, "ferrogram-upload")
+                .setShortLabel("Upload")
+                .setLongLabel("Upload a file")
+                .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(
+                    Intent(this, MainActivity::class.java).apply {
+                        action = "$packageName.SHORTCUT_UPLOAD"
+                        putExtra("ferrogram_shortcut_action", "upload")
+                    }
+                )
+                .build()
+
+            val folders = call.argument<List<Map<String, String>>>("folders")
+                .orEmpty()
+                .take(3)
+            for (folder in folders) {
+                val id = folder["id"]?.takeIf { it.isNotBlank() } ?: continue
+                val title = folder["title"]?.takeIf { it.isNotBlank() } ?: "Folder"
+                shortcuts += ShortcutInfo.Builder(this, "ferrogram-folder-$id")
+                    .setShortLabel(title.take(10))
+                    .setLongLabel(title)
+                    .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                    .setIntent(
+                        Intent(this, MainActivity::class.java).apply {
+                            action = "$packageName.SHORTCUT_FOLDER"
+                            putExtra("ferrogram_shortcut_action", "open_folder")
+                            putExtra("ferrogram_folder_id", id)
+                        }
+                    )
+                    .build()
+            }
+
+            shortcutManager.setDynamicShortcuts(shortcuts)
+            result.success(true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not update launcher shortcuts", e)
+            result.error("SHORTCUT_UPDATE_FAILED", e.message, null)
+        }
     }
 
     private fun registerScreenOffReceiver() {
@@ -725,12 +882,17 @@ class MainActivity : FlutterActivity() {
             val launchIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             } else {
                 PendingIntent.FLAG_UPDATE_CURRENT
             }
-            val pendingIntent = PendingIntent.getActivity(this, 0, launchIntent, flags)
+            val pendingIntent = PendingIntent.getActivity(
+                this,
+                0,
+                launchIntent,
+                pendingIntentFlags
+            )
 
             val notification = NotificationCompat.Builder(this, TRANSFER_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
@@ -747,6 +909,73 @@ class MainActivity : FlutterActivity() {
             nm.notify(TRANSFER_NOTIFICATION_ID, notification)
         } catch (_: Exception) {
         }
+    }
+
+    private fun showCompletionNotification(title: String, text: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                android.app.NotificationChannel(
+                    TRANSFER_COMPLETE_CHANNEL_ID,
+                    "Transfer completion",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Completed upload and download notifications"
+                }
+            )
+        }
+
+        val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val openTransfersIntent = Intent(this, MainActivity::class.java).apply {
+            action = "$packageName.OPEN_TRANSFERS"
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("ferrogram_shortcut_action", "open_transfers")
+        }
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            TRANSFER_COMPLETE_NOTIFICATION_ID,
+            openTransfersIntent,
+            pendingIntentFlags
+        )
+        val dismissIntent = Intent(this, TransferNotificationReceiver::class.java).apply {
+            action = TransferNotificationReceiver.ACTION_DISMISS
+        }
+        val dismissPendingIntent = PendingIntent.getBroadcast(
+            this,
+            TRANSFER_COMPLETE_NOTIFICATION_ID,
+            dismissIntent,
+            pendingIntentFlags
+        )
+
+        val notification = NotificationCompat.Builder(this, TRANSFER_COMPLETE_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setAutoCancel(true)
+            .setContentIntent(contentIntent)
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_menu_view,
+                    "Open transfers",
+                    contentIntent
+                ).build()
+            )
+            .addAction(
+                NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Dismiss",
+                    dismissPendingIntent
+                ).build()
+            )
+            .build()
+        manager.notify(TRANSFER_COMPLETE_NOTIFICATION_ID, notification)
     }
 
     private fun copyUriToCache(uri: Uri, dropDir: File): String? {

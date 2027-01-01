@@ -8,8 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import '../theme/app_theme.dart';
 import '../widgets/ferrogram_logo.dart';
 
-/// Updates the running desktop icon and supported Linux launcher entries to
-/// match the active [AppAccentTheme].
+/// Updates the app icon and launcher entries supported by each platform.
 class AppIconService {
   static const MethodChannel _channel = MethodChannel(
     'com.ferrogram.ferrogram/app_icon',
@@ -22,6 +21,18 @@ class AppIconService {
   static bool get _supported => Platform.isLinux || Platform.isMacOS;
 
   static Future<void> applyAccentTheme(AppAccentTheme accent) async {
+    if (Platform.isAndroid) {
+      try {
+        await _channel.invokeMethod<void>('setAccentIcon', {
+          'accent': accent.name,
+        });
+      } on MissingPluginException {
+        // The Android runner may not expose dynamic launcher icons.
+      } catch (error) {
+        debugPrint('Could not update FerroGram Android launcher icon: $error');
+      }
+      return;
+    }
     if (!_supported) return;
     try {
       final supportDir = await getApplicationSupportDirectory();

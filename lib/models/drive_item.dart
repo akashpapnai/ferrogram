@@ -9,11 +9,11 @@ enum DriveSortField {
   type;
 
   String get label => switch (this) {
-        DriveSortField.name => 'Name',
-        DriveSortField.updatedAt => 'Date modified',
-        DriveSortField.size => 'Size',
-        DriveSortField.type => 'Type',
-      };
+    DriveSortField.name => 'Name',
+    DriveSortField.updatedAt => 'Date modified',
+    DriveSortField.size => 'Size',
+    DriveSortField.type => 'Type',
+  };
 
   static DriveSortField fromName(String? raw) {
     for (final value in DriveSortField.values) {
@@ -34,15 +34,15 @@ enum DriveFilter {
   offline;
 
   String get label => switch (this) {
-        DriveFilter.all => 'All',
-        DriveFilter.images => 'Images',
-        DriveFilter.videos => 'Videos',
-        DriveFilter.audio => 'Audio',
-        DriveFilter.documents => 'Documents',
-        DriveFilter.archives => 'Archives',
-        DriveFilter.encrypted => 'Encrypted',
-        DriveFilter.offline => 'Offline',
-      };
+    DriveFilter.all => 'All',
+    DriveFilter.images => 'Images',
+    DriveFilter.videos => 'Videos',
+    DriveFilter.audio => 'Audio',
+    DriveFilter.documents => 'Documents',
+    DriveFilter.archives => 'Archives',
+    DriveFilter.encrypted => 'Encrypted',
+    DriveFilter.offline => 'Offline',
+  };
 }
 
 enum DriveView { myDrive, recent, starred, offline, trash }
@@ -62,18 +62,18 @@ class FileChunk {
   final bool encrypted;
 
   Map<String, dynamic> toJson() => {
-        'index': index,
-        'messageId': messageId,
-        'size': size,
-        'encrypted': encrypted,
-      };
+    'index': index,
+    'messageId': messageId,
+    'size': size,
+    'encrypted': encrypted,
+  };
 
   factory FileChunk.fromJson(Map<String, dynamic> json) => FileChunk(
-        index: (json['index'] as num?)?.toInt() ?? 0,
-        messageId: (json['messageId'] as num?)?.toInt() ?? 0,
-        size: (json['size'] as num?)?.toInt() ?? 0,
-        encrypted: (json['encrypted'] as bool?) ?? false,
-      );
+    index: (json['index'] as num?)?.toInt() ?? 0,
+    messageId: (json['messageId'] as num?)?.toInt() ?? 0,
+    size: (json['size'] as num?)?.toInt() ?? 0,
+    encrypted: (json['encrypted'] as bool?) ?? false,
+  );
 }
 
 /// Saved snapshot of a previous version of a [DriveItem]'s file content.
@@ -97,14 +97,14 @@ class FileRevision {
   final DateTime savedAt;
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'size': size,
-        'sha256': sha256,
-        'encrypted': encrypted,
-        'chunks': chunks.map((c) => c.toJson()).toList(),
-        'savedAt': savedAt.toUtc().toIso8601String(),
-      };
+    'id': id,
+    'name': name,
+    'size': size,
+    'sha256': sha256,
+    'encrypted': encrypted,
+    'chunks': chunks.map((c) => c.toJson()).toList(),
+    'savedAt': savedAt.toUtc().toIso8601String(),
+  };
 
   factory FileRevision.fromJson(Map<String, dynamic> json) {
     final rawChunks = (json['chunks'] as List<dynamic>?) ?? const [];
@@ -123,7 +123,8 @@ class FileRevision {
       sha256: json['sha256'] as String?,
       encrypted: (json['encrypted'] as bool?) ?? false,
       chunks: parsedChunks,
-      savedAt: (savedRaw == null ? null : DateTime.tryParse(savedRaw))?.toUtc() ??
+      savedAt:
+          (savedRaw == null ? null : DateTime.tryParse(savedRaw))?.toUtc() ??
           DateTime.now().toUtc(),
     );
   }
@@ -132,40 +133,74 @@ class FileRevision {
 /// Records permanent deletion of a [DriveItem] so offline devices do not
 /// resurrect it during multi-device index merges.
 class IndexTombstone {
-  const IndexTombstone({
-    required this.id,
-    required this.deletedAt,
-  });
+  const IndexTombstone({required this.id, required this.deletedAt});
 
   final String id;
   final DateTime deletedAt;
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'deletedAt': deletedAt.toUtc().toIso8601String(),
-      };
+    'id': id,
+    'deletedAt': deletedAt.toUtc().toIso8601String(),
+  };
 
   factory IndexTombstone.fromJson(Map<String, dynamic> json) {
     final raw = json['deletedAt'] as String?;
     return IndexTombstone(
       id: (json['id'] as String?) ?? '',
-      deletedAt: (raw == null ? null : DateTime.tryParse(raw))?.toUtc() ??
+      deletedAt:
+          (raw == null ? null : DateTime.tryParse(raw))?.toUtc() ??
           DateTime.now().toUtc(),
     );
   }
 
   Map<String, Object?> toDbMap() => {
-        'id': id,
-        'deleted_at': deletedAt.toUtc().millisecondsSinceEpoch,
-      };
+    'id': id,
+    'deleted_at': deletedAt.toUtc().millisecondsSinceEpoch,
+  };
 
   factory IndexTombstone.fromDbMap(Map<String, Object?> map) => IndexTombstone(
-        id: (map['id'] as String?) ?? '',
-        deletedAt: DateTime.fromMillisecondsSinceEpoch(
-          (map['deleted_at'] as num?)?.toInt() ?? 0,
-          isUtc: true,
-        ),
-      );
+    id: (map['id'] as String?) ?? '',
+    deletedAt: DateTime.fromMillisecondsSinceEpoch(
+      (map['deleted_at'] as num?)?.toInt() ?? 0,
+      isUtc: true,
+    ),
+  );
+}
+
+enum SyncConflictResolution { keepLocal, useRemote, keepBoth }
+
+class SyncConflict {
+  const SyncConflict({
+    required this.localItem,
+    required this.remoteItem,
+    required this.detectedAt,
+  });
+
+  final DriveItem localItem;
+  final DriveItem remoteItem;
+  final DateTime detectedAt;
+
+  String get itemId => localItem.id;
+
+  Map<String, Object?> toDbMap() => {
+    'item_id': itemId,
+    'local_json': jsonEncode(localItem.toJson()),
+    'remote_json': jsonEncode(remoteItem.toJson()),
+    'detected_at': detectedAt.toUtc().millisecondsSinceEpoch,
+  };
+
+  factory SyncConflict.fromDbMap(Map<String, Object?> map) => SyncConflict(
+    localItem: DriveItem.fromJson(
+      jsonDecode(map['local_json']! as String) as Map<String, dynamic>,
+    ),
+    remoteItem: DriveItem.fromJson(
+      jsonDecode(map['remote_json']! as String) as Map<String, dynamic>,
+    ),
+    detectedAt: DateTime.fromMillisecondsSinceEpoch(
+      (map['detected_at'] as num?)?.toInt() ?? 0,
+      isUtc: true,
+    ),
+  );
 }
 
 /// Virtual filesystem node (folder or file) stored in the local SQLite index
@@ -206,9 +241,11 @@ class DriveItem {
   final String? sha256;
   final bool encrypted;
   final bool starred;
+
   /// Device-local flag indicating this file is stored persistently for offline access.
   final bool pinnedOffline;
   final List<String> tags;
+
   /// Optional hex color override for folders (e.g. `#3FB950`).
   final String? colorHex;
   final List<FileChunk> chunks;
@@ -289,27 +326,27 @@ class DriveItem {
   }
 
   Map<String, Object?> toDbMap() => {
-        'id': id,
-        'parent_id': parentId,
-        'name': name,
-        'type': type.name,
-        'size': size,
-        'mime_type': mimeType,
-        'sha256': sha256,
-        'encrypted': encrypted ? 1 : 0,
-        'starred': starred ? 1 : 0,
-        'pinned_offline': pinnedOffline ? 1 : 0,
-        'tags_json': jsonEncode(tags),
-        'color_hex': colorHex,
-        'chunks_json': jsonEncode(chunks.map((c) => c.toJson()).toList()),
-        'revisions_json': jsonEncode(revisions.map((r) => r.toJson()).toList()),
-        'created_at': createdAt.toUtc().millisecondsSinceEpoch,
-        'updated_at': updatedAt.toUtc().millisecondsSinceEpoch,
-        'deleted_at': deletedAt?.toUtc().millisecondsSinceEpoch,
-        'playback_position_ms': playbackPositionMs,
-        'playback_duration_ms': playbackDurationMs,
-        'last_watched_at_ms': lastWatchedAtMs,
-      };
+    'id': id,
+    'parent_id': parentId,
+    'name': name,
+    'type': type.name,
+    'size': size,
+    'mime_type': mimeType,
+    'sha256': sha256,
+    'encrypted': encrypted ? 1 : 0,
+    'starred': starred ? 1 : 0,
+    'pinned_offline': pinnedOffline ? 1 : 0,
+    'tags_json': jsonEncode(tags),
+    'color_hex': colorHex,
+    'chunks_json': jsonEncode(chunks.map((c) => c.toJson()).toList()),
+    'revisions_json': jsonEncode(revisions.map((r) => r.toJson()).toList()),
+    'created_at': createdAt.toUtc().millisecondsSinceEpoch,
+    'updated_at': updatedAt.toUtc().millisecondsSinceEpoch,
+    'deleted_at': deletedAt?.toUtc().millisecondsSinceEpoch,
+    'playback_position_ms': playbackPositionMs,
+    'playback_duration_ms': playbackDurationMs,
+    'last_watched_at_ms': lastWatchedAtMs,
+  };
 
   factory DriveItem.fromDbMap(Map<String, Object?> map) {
     final rawChunks = map['chunks_json'] as String?;
@@ -388,36 +425,34 @@ class DriveItem {
       deletedAt: deletedMs == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(deletedMs, isUtc: true),
-      playbackPositionMs:
-          (map['playback_position_ms'] as num?)?.toInt() ?? 0,
-      playbackDurationMs:
-          (map['playback_duration_ms'] as num?)?.toInt() ?? 0,
+      playbackPositionMs: (map['playback_position_ms'] as num?)?.toInt() ?? 0,
+      playbackDurationMs: (map['playback_duration_ms'] as num?)?.toInt() ?? 0,
       lastWatchedAtMs: (map['last_watched_at_ms'] as num?)?.toInt() ?? 0,
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        if (parentId != null) 'parentId': parentId,
-        'name': name,
-        'type': type.name,
-        if (size != 0) 'size': size,
-        if (mimeType != null) 'mimeType': mimeType,
-        if (sha256 != null) 'sha256': sha256,
-        if (encrypted) 'encrypted': encrypted,
-        if (starred) 'starred': starred,
-        if (tags.isNotEmpty) 'tags': tags,
-        if (colorHex != null) 'colorHex': colorHex,
-        if (chunks.isNotEmpty) 'chunks': chunks.map((c) => c.toJson()).toList(),
-        if (revisions.isNotEmpty)
-          'revisions': revisions.map((r) => r.toJson()).toList(),
-        'createdAt': createdAt.toUtc().toIso8601String(),
-        'updatedAt': updatedAt.toUtc().toIso8601String(),
-        if (deletedAt != null) 'deletedAt': deletedAt!.toUtc().toIso8601String(),
-        if (playbackPositionMs > 0) 'playbackPositionMs': playbackPositionMs,
-        if (playbackDurationMs > 0) 'playbackDurationMs': playbackDurationMs,
-        if (lastWatchedAtMs > 0) 'lastWatchedAtMs': lastWatchedAtMs,
-      };
+    'id': id,
+    if (parentId != null) 'parentId': parentId,
+    'name': name,
+    'type': type.name,
+    if (size != 0) 'size': size,
+    if (mimeType != null) 'mimeType': mimeType,
+    if (sha256 != null) 'sha256': sha256,
+    if (encrypted) 'encrypted': encrypted,
+    if (starred) 'starred': starred,
+    if (tags.isNotEmpty) 'tags': tags,
+    if (colorHex != null) 'colorHex': colorHex,
+    if (chunks.isNotEmpty) 'chunks': chunks.map((c) => c.toJson()).toList(),
+    if (revisions.isNotEmpty)
+      'revisions': revisions.map((r) => r.toJson()).toList(),
+    'createdAt': createdAt.toUtc().toIso8601String(),
+    'updatedAt': updatedAt.toUtc().toIso8601String(),
+    if (deletedAt != null) 'deletedAt': deletedAt!.toUtc().toIso8601String(),
+    if (playbackPositionMs > 0) 'playbackPositionMs': playbackPositionMs,
+    if (playbackDurationMs > 0) 'playbackDurationMs': playbackDurationMs,
+    if (lastWatchedAtMs > 0) 'lastWatchedAtMs': lastWatchedAtMs,
+  };
 
   factory DriveItem.fromJson(Map<String, dynamic> json) {
     final chunksJson = (json['chunks'] as List<dynamic>?) ?? const [];
@@ -430,10 +465,10 @@ class DriveItem {
     final nowUtc = DateTime.now().toUtc();
     final createdAt =
         (createdRaw == null ? null : DateTime.tryParse(createdRaw))?.toUtc() ??
-            nowUtc;
+        nowUtc;
     final updatedAt =
         (updatedRaw == null ? null : DateTime.tryParse(updatedRaw))?.toUtc() ??
-            createdAt;
+        createdAt;
     final deletedAt =
         (deletedRaw == null ? null : DateTime.tryParse(deletedRaw))?.toUtc();
 
@@ -472,10 +507,8 @@ class DriveItem {
       createdAt: createdAt,
       updatedAt: updatedAt,
       deletedAt: deletedAt,
-      playbackPositionMs:
-          (json['playbackPositionMs'] as num?)?.toInt() ?? 0,
-      playbackDurationMs:
-          (json['playbackDurationMs'] as num?)?.toInt() ?? 0,
+      playbackPositionMs: (json['playbackPositionMs'] as num?)?.toInt() ?? 0,
+      playbackDurationMs: (json['playbackDurationMs'] as num?)?.toInt() ?? 0,
       lastWatchedAtMs: (json['lastWatchedAtMs'] as num?)?.toInt() ?? 0,
     );
   }

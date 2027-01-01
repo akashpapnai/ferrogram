@@ -49,6 +49,7 @@ android/.gradle/
 android/.cxx/
 android/local.properties
 android/key.properties
+packages/receive_sharing_intent/android/.gradle/
 *.keystore
 *.jks
 

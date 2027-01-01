@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## 1.2.5 - 2027-01-01
+
+### Added
+
+- Added review and resolution choices for conflicting offline file edits.
+- Added opt-in full-text search across cached files without downloading
+  uncached content, plus a date-grouped Photos & videos timeline.
+- Added Android launcher shortcuts for uploading a file and opening starred
+  folders, and completion notifications with Open transfers and Dismiss actions.
+
+### Fixed
+
+- Prevented Android from creating duplicate FerroGram tasks when reopening the
+  app or receiving another share intent.
+- Made the Android launcher icon follow the selected accent theme.
+- Fixed Android file sharing crashing on scoped-storage content URIs by copying
+  shared files into the app cache and safely handling unreadable video metadata.
+
+### Packaging
+
+- Updated application, Snap, and MSIX versions to 1.2.5.
+
 ## 1.2.4 - 2027-01-01
 
 ### Added

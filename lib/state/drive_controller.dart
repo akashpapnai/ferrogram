@@ -22,6 +22,7 @@ import '../services/audio_playback_service.dart';
 import '../services/background_transfer_service.dart';
 import '../services/bandwidth_limiter.dart';
 import '../services/biometric_service.dart';
+import '../services/cached_content_search_service.dart';
 import '../services/crypto_service.dart';
 import '../services/database_service.dart';
 import '../services/desktop_video_controller.dart';
@@ -113,6 +114,8 @@ class DriveController extends ChangeNotifier {
     canAccessDrive: () => _mcpAccessUnlocked && isReady,
   );
   final Uuid _uuid = const Uuid();
+  final CachedContentSearchService _cachedContentSearch =
+      CachedContentSearchService();
 
   bool _initializing = true;
   bool _busy = false;
@@ -135,6 +138,8 @@ class DriveController extends ChangeNotifier {
   ThemeMode _themeMode = ThemeMode.dark;
   AppAccentTheme _accentTheme = AppAccentTheme.amber;
   bool _gridView = false;
+  bool _contentSearchEnabled = false;
+  bool _contentIndexRefreshing = false;
   bool _encryptByDefault = false;
   String? _passphrase;
   String? _error;
@@ -172,6 +177,7 @@ class DriveController extends ChangeNotifier {
   ];
   List<DriveItem> _items = const [];
   List<DriveItem> _continueWatchingItems = const [];
+  List<SyncConflict> _syncConflicts = const [];
   String _searchQuery = '';
   int _totalBytes = 0;
   StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
@@ -190,6 +196,8 @@ class DriveController extends ChangeNotifier {
   int _runningTransfers = 0;
   final Queue<Completer<void>> _transferWaiters = Queue<Completer<void>>();
   Future<void>? _connectingFuture;
+  Future<void>? _contentIndexRefreshFuture;
+  DateTime? _lastContentIndexRefresh;
 
   // Bound peak memory when encrypting/decrypting large multi-file batches.
   static const int _maxConcurrentEncryptedChunks = 2;
@@ -320,6 +328,9 @@ class DriveController extends ChangeNotifier {
   List<DriveItem> get items => _items;
   List<DriveItem> get continueWatchingItems => _continueWatchingItems;
   String get searchQuery => _searchQuery;
+  bool get contentSearchEnabled => _contentSearchEnabled;
+  bool get contentIndexRefreshing => _contentIndexRefreshing;
+  List<SyncConflict> get syncConflicts => _syncConflicts;
   int get totalBytes => _totalBytes;
   StorageBreakdown get storageBreakdown => _storageBreakdown;
 
@@ -515,6 +526,7 @@ class DriveController extends ChangeNotifier {
           }
         }
       }
+      _syncConflicts = await _db.listSyncConflicts();
       notifyListeners();
     }
   }
@@ -940,6 +952,7 @@ class DriveController extends ChangeNotifier {
             localTombstones: localTombstones,
             remoteTombstones: snapshot.tombstones,
           );
+          await _db.replaceSyncConflicts(merged.conflicts);
           await _db.replaceAll(merged.items, preserveOfflinePins: true);
           await _db.replaceTombstones(merged.tombstones);
           final current = _session;
@@ -953,7 +966,10 @@ class DriveController extends ChangeNotifier {
             _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
           }
           await _reloadItems();
-          if (merged.localHasNewerChanges) {
+          if (merged.conflicts.isNotEmpty) {
+            _statusMessage =
+                '${merged.conflicts.length} sync conflict(s) need review before syncing.';
+          } else if (merged.localHasNewerChanges) {
             _scheduleAutoPush(delay: const Duration(seconds: 2));
             _statusMessage = 'Merged remote changes with local edits.';
           }
@@ -1574,6 +1590,14 @@ class DriveController extends ChangeNotifier {
     });
   }
 
+  void _notifyTransferCompleted(TransferTask task) {
+    if (_disposed) return;
+    final title = task.direction == TransferDirection.upload
+        ? 'Upload complete'
+        : 'Download complete';
+    unawaited(_background.notifyCompleted(title: title, text: task.fileName));
+  }
+
   /// Synchronous check used by tiles so rebuilds don't queue duplicate
   /// post-frame thumbnail callbacks for items already checked or queued.
   bool isThumbnailChecked(DriveItem item) =>
@@ -1608,7 +1632,17 @@ class DriveController extends ChangeNotifier {
         if (_activeTag != null && _activeTag!.isNotEmpty) {
           rawItems = await _db.listByTag(_activeTag!);
         } else if (_searchQuery.trim().isNotEmpty) {
-          rawItems = await _db.search(_searchQuery);
+          final matches = await _db.search(_searchQuery);
+          if (_contentSearchEnabled) {
+            await _refreshCachedContentIndex();
+            final byId = {for (final item in matches) item.id: item};
+            for (final item in await _db.searchCachedContent(_searchQuery)) {
+              byId.putIfAbsent(item.id, () => item);
+            }
+            rawItems = byId.values.toList();
+          } else {
+            rawItems = matches;
+          }
         } else if (_activeFilter != DriveFilter.all) {
           // SQL-filtered and capped so drives with 10k–50k+ files stay instant.
           rawItems = await _db.listActiveFilesFiltered(
@@ -1961,7 +1995,70 @@ class DriveController extends ChangeNotifier {
     });
   }
 
+  Future<void> setContentSearchEnabled(bool enabled) async {
+    if (_contentSearchEnabled == enabled) return;
+    _contentSearchEnabled = enabled;
+    if (enabled) {
+      _lastContentIndexRefresh = null;
+      _contentIndexRefreshing = true;
+      notifyListeners();
+      try {
+        await _refreshCachedContentIndex(force: true);
+      } catch (error) {
+        _error = 'Could not index cached file contents: $error';
+      } finally {
+        _contentIndexRefreshing = false;
+      }
+    }
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> refreshCachedContentIndex() async {
+    _contentIndexRefreshing = true;
+    notifyListeners();
+    try {
+      _lastContentIndexRefresh = null;
+      await _refreshCachedContentIndex(force: true);
+      _statusMessage = 'Updated the cached content search index.';
+    } catch (error) {
+      _error = 'Could not index cached file contents: $error';
+    } finally {
+      _contentIndexRefreshing = false;
+    }
+    await _reloadItems(refreshStats: false);
+  }
+
+  Future<void> _refreshCachedContentIndex({bool force = false}) async {
+    final inFlight = _contentIndexRefreshFuture;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
+    final lastRefresh = _lastContentIndexRefresh;
+    if (!force &&
+        lastRefresh != null &&
+        DateTime.now().difference(lastRefresh) < const Duration(seconds: 30)) {
+      return;
+    }
+    final future = _cachedContentSearch.refresh(
+      database: _db,
+      items: await _db.listAll(),
+    );
+    _contentIndexRefreshFuture = future;
+    try {
+      await future;
+      _lastContentIndexRefresh = DateTime.now();
+    } finally {
+      if (identical(_contentIndexRefreshFuture, future)) {
+        _contentIndexRefreshFuture = null;
+      }
+    }
+  }
+
   Future<List<DriveItem>> listAllFolders() => _db.listFolders();
+  Future<List<DriveItem>> listStarredFolders() async =>
+      (await _db.listStarred()).where((item) => item.isFolder).toList();
+  Future<List<DriveItem>> loadGalleryItems() => _db.listGalleryMedia();
 
   Future<DriveItem?> createFolder(
     String name, {
@@ -2585,6 +2682,7 @@ class DriveController extends ChangeNotifier {
           task.status = TransferStatus.completed;
           task.transferredBytes = fileSize;
           task.detail = 'Deduplicated (reused existing upload)';
+          _notifyTransferCompleted(task);
           _scheduleAutoPush();
           if (coalesceReload) {
             _scheduleReloadItems();
@@ -2901,6 +2999,7 @@ class DriveController extends ChangeNotifier {
       task.detail = itemToReplace != null
           ? 'Replaced existing file'
           : (shouldEncrypt ? 'Uploaded (encrypted)' : 'Uploaded');
+      _notifyTransferCompleted(task);
       if (emitStatus) {
         _statusMessage = itemToReplace != null
             ? 'Replaced "$effectiveName"'
@@ -3178,6 +3277,7 @@ class DriveController extends ChangeNotifier {
       task.status = TransferStatus.completed;
       task.transferredBytes = fileSize;
       task.detail = existingItem != null ? 'Saved changes' : 'Created document';
+      _notifyTransferCompleted(task);
       _statusMessage = existingItem != null
           ? 'Saved "$effectiveName"'
           : 'Created "$effectiveName"';
@@ -3532,6 +3632,7 @@ class DriveController extends ChangeNotifier {
 
       task.status = TransferStatus.completed;
       task.detail = 'Saved to $savePath';
+      _notifyTransferCompleted(task);
       if (emitStatus) {
         _statusMessage = 'Downloaded "${item.name}"';
       }
@@ -4131,6 +4232,7 @@ class DriveController extends ChangeNotifier {
 
       task.status = TransferStatus.completed;
       task.detail = 'Saved to $savePath';
+      _notifyTransferCompleted(task);
       _statusMessage = 'Saved "${folder.name}.zip" (${entries.length} files)';
       _syncBackgroundService(force: true);
       notifyListeners();
@@ -4465,6 +4567,7 @@ class DriveController extends ChangeNotifier {
       task.status = TransferStatus.completed;
       task.transferredBytes = item.size;
       task.detail = 'Available offline';
+      _notifyTransferCompleted(task);
       _statusMessage = '"${item.name}" is now available offline';
       await _reloadItems();
     } on TransferCancelledException {
@@ -4670,6 +4773,92 @@ class DriveController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> resolveSyncConflict(
+    SyncConflict conflict,
+    SyncConflictResolution resolution,
+  ) async {
+    final local = await _db.getById(conflict.itemId) ?? conflict.localItem;
+    final remote = conflict.remoteItem;
+    final resolvedAt = DateTime.now().toUtc();
+
+    DriveItem keepVersion(DriveItem selected, DriveItem other) {
+      final revisions = [...selected.revisions];
+      if (other.sha256 != null &&
+          other.sha256 != selected.sha256 &&
+          !revisions.any((revision) => revision.sha256 == other.sha256)) {
+        revisions.add(
+          FileRevision(
+            id: _uuid.v4(),
+            name: other.name,
+            size: other.size,
+            sha256: other.sha256,
+            encrypted: other.encrypted,
+            chunks: other.chunks,
+            savedAt: resolvedAt,
+          ),
+        );
+      }
+      revisions.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+      return selected.copyWith(
+        revisions: revisions.take(DriveItem.maxRevisions).toList(),
+        updatedAt: resolvedAt,
+      );
+    }
+
+    switch (resolution) {
+      case SyncConflictResolution.keepLocal:
+        await _db.upsert(keepVersion(local, remote));
+      case SyncConflictResolution.useRemote:
+        _thumbnailCache.remove(local.id);
+        _thumbnailChecked.remove(local.id);
+        final tempDir = await getTemporaryDirectory();
+        final safeName = local.name.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+        for (final cachePath in [
+          p.join(
+            tempDir.path,
+            'ferrogram_media_cache',
+            '${local.id}_$safeName',
+          ),
+          p.join(tempDir.path, 'ferrogram_thumb_cache', '${local.id}.jpg'),
+        ]) {
+          final cacheFile = File(cachePath);
+          if (await cacheFile.exists()) await cacheFile.delete();
+        }
+        final offlineFile = await _offlineFileFor(local);
+        if (await offlineFile.exists()) await offlineFile.delete();
+        await _db.upsert(
+          keepVersion(remote, local).copyWith(pinnedOffline: false),
+        );
+      case SyncConflictResolution.keepBoth:
+        final desiredName = '${remote.name} (conflict copy)';
+        final name = await _db.generateUniqueName(
+          remote.parentId,
+          desiredName,
+          isFolder: false,
+        );
+        await _db.upsert(keepVersion(local, remote));
+        await _db.upsert(
+          keepVersion(
+            remote,
+            local,
+          ).copyWith(id: _uuid.v4(), name: name, pinnedOffline: false),
+        );
+    }
+
+    await _db.removeSyncConflict(conflict.itemId);
+    _statusMessage = switch (resolution) {
+      SyncConflictResolution.keepLocal =>
+        'Kept this device’s version of "${local.name}".',
+      SyncConflictResolution.useRemote =>
+        'Used the other device’s version of "${remote.name}".'
+            '${local.pinnedOffline ? ' Removed the old offline copy.' : ''}',
+      SyncConflictResolution.keepBoth =>
+        'Kept both versions of "${local.name}".',
+    };
+    _scheduleAutoPush();
+    await _reloadItems();
+  }
+
   // -------------------- LOCAL INDEX EXPORT / IMPORT --------------------
 
   Future<Uint8List> buildIndexBackupBytes({bool encrypt = false}) async {
@@ -4737,12 +4926,14 @@ class DriveController extends ChangeNotifier {
       localTombstones: localTombstones,
       remoteTombstones: importedTombstones,
     );
+    await _db.replaceSyncConflicts(merged.conflicts);
     await _db.replaceAll(merged.items, preserveOfflinePins: true);
     await _db.replaceTombstones(merged.tombstones);
     await _reloadItems();
-    _scheduleAutoPush();
-    _statusMessage =
-        'Imported backup (+${merged.addedFromRemote} added, ${merged.updatedFromRemote} updated).';
+    if (merged.conflicts.isEmpty) _scheduleAutoPush();
+    _statusMessage = merged.conflicts.isEmpty
+        ? 'Imported backup (+${merged.addedFromRemote} added, ${merged.updatedFromRemote} updated).'
+        : 'Imported backup with ${merged.conflicts.length} sync conflict(s) to review.';
     notifyListeners();
     return merged;
   }
@@ -4753,6 +4944,12 @@ class DriveController extends ChangeNotifier {
     final session = _session;
     final channel = session?.channel;
     if (session == null || channel == null) return;
+
+    if ((await _db.listSyncConflicts()).isNotEmpty) {
+      _statusMessage = 'Review sync conflicts before syncing changes.';
+      notifyListeners();
+      return;
+    }
 
     if (_syncing) {
       _scheduleAutoPush(delay: const Duration(seconds: 1));
@@ -4846,6 +5043,7 @@ class DriveController extends ChangeNotifier {
           localTombstones: localTombstones,
           remoteTombstones: snapshot.tombstones,
         );
+        await _db.replaceSyncConflicts(merged.conflicts);
         await _db.replaceAll(merged.items, preserveOfflinePins: true);
         await _db.replaceTombstones(merged.tombstones);
         final current = _session;
@@ -4856,7 +5054,10 @@ class DriveController extends ChangeNotifier {
         _currentFolderId = null;
         _breadcrumbs = const [BreadcrumbEntry(id: null, name: 'My Drive')];
         await _reloadItems();
-        if (merged.localHasNewerChanges) {
+        if (merged.conflicts.isNotEmpty) {
+          _statusMessage =
+              '${merged.conflicts.length} sync conflict(s) need review before syncing.';
+        } else if (merged.localHasNewerChanges) {
           _scheduleAutoPush(delay: const Duration(seconds: 2));
           _statusMessage =
               'Merged ${merged.items.length} items (local edits preserved and queued to sync).';

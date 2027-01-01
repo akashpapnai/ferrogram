@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.2.4+7
+version: 1.2.5+8
 
 environment:
   sdk: ^3.13.5
@@ -48,7 +48,8 @@ dependencies:
   cryptography: ^2.9.0
   url_launcher: ^6.3.3
   desktop_drop: ^0.8.0
-  receive_sharing_intent: ^1.9.0
+  receive_sharing_intent:
+    path: packages/receive_sharing_intent
   flutter_foreground_task: ^11.0.3
   video_player: ^2.14.1
   audioplayers: ^6.8.1
@@ -98,7 +99,7 @@ msix_config:
   publisher_display_name: YOUR_PUBLISHER_DISPLAY_NAME
   identity_name: YOUR_IDENTITY_NAME
   publisher: CN=YOUR_PUBLISHER_GUID
-  msix_version: 1.2.4.0
+  msix_version: 1.2.5.0
   logo_path: assets/images/ferrogram_logo.png
   capabilities: internetClient
   architecture: x64

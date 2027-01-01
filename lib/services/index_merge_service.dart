@@ -8,6 +8,7 @@ class IndexMergeResult {
     required this.updatedFromRemote,
     required this.deletedByTombstone,
     required this.localHasNewerChanges,
+    this.conflicts = const [],
   });
 
   final List<DriveItem> items;
@@ -16,6 +17,7 @@ class IndexMergeResult {
   final int updatedFromRemote;
   final int deletedByTombstone;
   final bool localHasNewerChanges;
+  final List<SyncConflict> conflicts;
 
   bool get changedLocal =>
       addedFromRemote > 0 || updatedFromRemote > 0 || deletedByTombstone > 0;
@@ -72,6 +74,7 @@ class IndexMergeService {
     var updatedFromRemote = 0;
     var deletedByTombstone = 0;
     var localHasNewerChanges = false;
+    final conflicts = <SyncConflict>[];
 
     List<FileRevision> mergeRevisions(
       List<FileRevision> a,
@@ -99,14 +102,16 @@ class IndexMergeService {
       final tombstone = tombstonesById[id];
 
       if (local != null && remote == null) {
-        if (tombstone != null && !local.updatedAt.isAfter(tombstone.deletedAt)) {
+        if (tombstone != null &&
+            !local.updatedAt.isAfter(tombstone.deletedAt)) {
           deletedByTombstone++;
           continue;
         }
         merged.add(local);
         localHasNewerChanges = true;
       } else if (local == null && remote != null) {
-        if (tombstone != null && !remote.updatedAt.isAfter(tombstone.deletedAt)) {
+        if (tombstone != null &&
+            !remote.updatedAt.isAfter(tombstone.deletedAt)) {
           if (localTombstones.any((t) => t.id == id)) {
             localHasNewerChanges = true;
           }
@@ -124,23 +129,51 @@ class IndexMergeService {
         }
 
         final combinedRevs = mergeRevisions(local.revisions, remote.revisions);
+        final hasDivergentContent =
+            local.isFile &&
+            remote.isFile &&
+            local.sha256 != null &&
+            remote.sha256 != null &&
+            local.sha256 != remote.sha256 &&
+            !local.revisions.any(
+              (revision) => revision.sha256 == remote.sha256,
+            ) &&
+            !remote.revisions.any(
+              (revision) => revision.sha256 == local.sha256,
+            );
+        if (hasDivergentContent) {
+          conflicts.add(
+            SyncConflict(
+              localItem: local.copyWith(revisions: combinedRevs),
+              remoteItem: remote.copyWith(revisions: combinedRevs),
+              detectedAt: now,
+            ),
+          );
+          merged.add(local.copyWith(revisions: combinedRevs));
+          continue;
+        }
+
         final localPlaybackIsNewer =
             local.lastWatchedAtMs > remote.lastWatchedAtMs ||
             (local.lastWatchedAtMs == remote.lastWatchedAtMs &&
                 (local.playbackPositionMs != remote.playbackPositionMs ||
                     local.playbackDurationMs != remote.playbackDurationMs));
         if (remote.updatedAt.isAfter(local.updatedAt)) {
-          merged.add(_mergePlayback(
-            remote.copyWith(
-              pinnedOffline: local.pinnedOffline,
-              revisions: combinedRevs,
+          merged.add(
+            _mergePlayback(
+              remote.copyWith(
+                pinnedOffline: local.pinnedOffline,
+                revisions: combinedRevs,
+              ),
+              local,
             ),
-            local,
-          ));
+          );
           updatedFromRemote++;
           if (localPlaybackIsNewer) localHasNewerChanges = true;
         } else if (local.updatedAt.isAfter(remote.updatedAt)) {
-          merged.add(_mergePlayback(local.copyWith(revisions: combinedRevs), remote));
+          merged.add(
+            _mergePlayback(local.copyWith(revisions: combinedRevs), remote),
+          );
           localHasNewerChanges = true;
         } else {
           final mergedItem = _mergePlayback(
@@ -182,6 +215,7 @@ class IndexMergeService {
       updatedFromRemote: updatedFromRemote,
       deletedByTombstone: deletedByTombstone,
       localHasNewerChanges: localHasNewerChanges,
+      conflicts: conflicts,
     );
   }
 }

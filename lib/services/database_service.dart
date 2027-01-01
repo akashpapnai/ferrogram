@@ -11,10 +11,13 @@ import '../models/drive_item.dart';
 /// Cross-platform SQLite metadata index for FerroGram.
 /// Uses `sqflite_common_ffi` on Windows/Linux/macOS and native `sqflite` on Android/iOS.
 class DatabaseService {
-  static const int _schemaVersion = 7;
+  static const int _schemaVersion = 8;
   static const String _dbFileName = 'ferrogram_index.db';
   static const String _table = 'drive_items';
   static const String _tombstonesTable = 'index_tombstones';
+  static const String _conflictsTable = 'sync_conflicts';
+  static const String _cachedContentTable = 'cached_content_index';
+  static const int maxCachedContentIndexBytes = 100 * 1024 * 1024;
 
   Database? _db;
   Future<Database>? _openFuture;
@@ -88,12 +91,27 @@ class DatabaseService {
             deleted_at INTEGER NOT NULL
           )
         ''');
+        await db.execute('''
+          CREATE TABLE $_conflictsTable (
+            item_id TEXT PRIMARY KEY,
+            local_json TEXT NOT NULL,
+            remote_json TEXT NOT NULL,
+            detected_at INTEGER NOT NULL
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE $_cachedContentTable (
+            item_id TEXT PRIMARY KEY,
+            updated_at INTEGER NOT NULL,
+            modified_at INTEGER NOT NULL,
+            cache_path TEXT NOT NULL,
+            content TEXT NOT NULL
+          )
+        ''');
         await db.execute(
           'CREATE INDEX idx_drive_items_parent ON $_table(parent_id)',
         );
-        await db.execute(
-          'CREATE INDEX idx_drive_items_name ON $_table(name)',
-        );
+        await db.execute('CREATE INDEX idx_drive_items_name ON $_table(name)');
         await db.execute(
           'CREATE INDEX idx_drive_items_deleted_at ON $_table(deleted_at)',
         );
@@ -124,9 +142,7 @@ class DatabaseService {
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
-          await db.execute(
-            'ALTER TABLE $_table ADD COLUMN deleted_at INTEGER',
-          );
+          await db.execute('ALTER TABLE $_table ADD COLUMN deleted_at INTEGER');
           await db.execute(
             'CREATE INDEX IF NOT EXISTS idx_drive_items_deleted_at ON $_table(deleted_at)',
           );
@@ -177,12 +193,29 @@ class DatabaseService {
           await db.execute(
             "ALTER TABLE $_table ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
           );
-          await db.execute(
-            'ALTER TABLE $_table ADD COLUMN color_hex TEXT',
-          );
+          await db.execute('ALTER TABLE $_table ADD COLUMN color_hex TEXT');
         }
         if (oldVersion < 7) {
           await ensurePlaybackColumns(db);
+        }
+        if (oldVersion < 8) {
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS $_conflictsTable (
+              item_id TEXT PRIMARY KEY,
+              local_json TEXT NOT NULL,
+              remote_json TEXT NOT NULL,
+              detected_at INTEGER NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS $_cachedContentTable (
+              item_id TEXT PRIMARY KEY,
+              updated_at INTEGER NOT NULL,
+              modified_at INTEGER NOT NULL,
+              cache_path TEXT NOT NULL,
+              content TEXT NOT NULL
+            )
+          ''');
         }
       },
     );
@@ -254,6 +287,23 @@ class DatabaseService {
               deleted_at INTEGER NOT NULL
             )
           ''');
+          await db.execute('''
+            CREATE TABLE $_conflictsTable (
+              item_id TEXT PRIMARY KEY,
+              local_json TEXT NOT NULL,
+              remote_json TEXT NOT NULL,
+              detected_at INTEGER NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE $_cachedContentTable (
+              item_id TEXT PRIMARY KEY,
+              updated_at INTEGER NOT NULL,
+              modified_at INTEGER NOT NULL,
+              cache_path TEXT NOT NULL,
+              content TEXT NOT NULL
+            )
+          ''');
           await db.execute(
             'CREATE INDEX idx_drive_items_continue_watching ON $_table(last_watched_at_ms DESC) WHERE playback_position_ms > 0 AND deleted_at IS NULL',
           );
@@ -268,13 +318,15 @@ class DatabaseService {
         ? await db.query(
             _table,
             where: 'parent_id IS NULL AND deleted_at IS NULL',
-            orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
+            orderBy:
+                "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
           )
         : await db.query(
             _table,
             where: 'parent_id = ? AND deleted_at IS NULL',
             whereArgs: [parentId],
-            orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
+            orderBy:
+                "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
           );
     return rows.map(DriveItem.fromDbMap).toList();
   }
@@ -325,11 +377,52 @@ class DatabaseService {
     return rows.map(DriveItem.fromDbMap).toList();
   }
 
+  Future<List<DriveItem>> listGalleryMedia({int limit = 2000}) async {
+    final db = await _database();
+    final rows = await db.query(
+      _table,
+      where: '''
+        type = 'file'
+        AND deleted_at IS NULL
+        AND (
+          LOWER(COALESCE(mime_type, '')) LIKE 'image/%'
+          OR LOWER(COALESCE(mime_type, '')) LIKE 'video/%'
+          OR LOWER(name) LIKE '%.jpg'
+          OR LOWER(name) LIKE '%.jpeg'
+          OR LOWER(name) LIKE '%.png'
+          OR LOWER(name) LIKE '%.gif'
+          OR LOWER(name) LIKE '%.webp'
+          OR LOWER(name) LIKE '%.bmp'
+          OR LOWER(name) LIKE '%.heic'
+          OR LOWER(name) LIKE '%.heif'
+          OR LOWER(name) LIKE '%.avif'
+          OR LOWER(name) LIKE '%.tif'
+          OR LOWER(name) LIKE '%.tiff'
+          OR LOWER(name) LIKE '%.mp4'
+          OR LOWER(name) LIKE '%.mkv'
+          OR LOWER(name) LIKE '%.mov'
+          OR LOWER(name) LIKE '%.webm'
+          OR LOWER(name) LIKE '%.avi'
+          OR LOWER(name) LIKE '%.m4v'
+          OR LOWER(name) LIKE '%.3gp'
+          OR LOWER(name) LIKE '%.mpeg'
+          OR LOWER(name) LIKE '%.mpg'
+          OR LOWER(name) LIKE '%.wmv'
+          OR LOWER(name) LIKE '%.flv'
+        )
+      ''',
+      orderBy: 'created_at DESC, LOWER(name) ASC',
+      limit: limit,
+    );
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
   Future<List<DriveItem>> listContinueWatching({int limit = 10}) async {
     final db = await _database();
     final rows = await db.query(
       _table,
-      where: "type = 'file' AND deleted_at IS NULL AND playback_position_ms > 0",
+      where:
+          "type = 'file' AND deleted_at IS NULL AND playback_position_ms > 0",
       orderBy: 'last_watched_at_ms DESC',
       limit: limit,
     );
@@ -380,11 +473,7 @@ class DatabaseService {
 
   Future<void> clearAllOfflinePins() async {
     final db = await _database();
-    await db.update(
-      _table,
-      {'pinned_offline': 0},
-      where: 'pinned_offline = 1',
-    );
+    await db.update(_table, {'pinned_offline': 0}, where: 'pinned_offline = 1');
   }
 
   Future<DriveItem?> findActiveBySha256(
@@ -468,7 +557,15 @@ class DatabaseService {
         whereParts.add('pinned_offline = 1');
       case DriveFilter.images:
         final clauses = <String>["LOWER(mime_type) LIKE 'image/%'"];
-        for (final ext in const ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'heic']) {
+        for (final ext in const [
+          'jpg',
+          'jpeg',
+          'png',
+          'gif',
+          'webp',
+          'svg',
+          'heic',
+        ]) {
           clauses.add('LOWER(name) LIKE ?');
           args.add('%.$ext');
         }
@@ -517,7 +614,15 @@ class DatabaseService {
           "LOWER(mime_type) LIKE '%csv%'",
         ];
         for (final ext in const [
-          'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'
+          'pdf',
+          'doc',
+          'docx',
+          'xls',
+          'xlsx',
+          'ppt',
+          'pptx',
+          'txt',
+          'md',
         ]) {
           clauses.add('LOWER(name) LIKE ?');
           args.add('%.$ext');
@@ -530,7 +635,8 @@ class DatabaseService {
       DriveSortField.name => 'LOWER(name) $dir',
       DriveSortField.updatedAt => 'updated_at $dir, LOWER(name) ASC',
       DriveSortField.size => 'size $dir, LOWER(name) ASC',
-      DriveSortField.type => 'LOWER(COALESCE(mime_type, \'\')) $dir, LOWER(name) ASC',
+      DriveSortField.type =>
+        'LOWER(COALESCE(mime_type, \'\')) $dir, LOWER(name) ASC',
     };
 
     final rows = await db.query(
@@ -609,11 +715,10 @@ class DatabaseService {
     final ms = (deletedAt ?? DateTime.now()).toUtc().millisecondsSinceEpoch;
     final batch = db.batch();
     for (final id in ids) {
-      batch.insert(
-        _tombstonesTable,
-        {'id': id, 'deleted_at': ms},
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      batch.insert(_tombstonesTable, {
+        'id': id,
+        'deleted_at': ms,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
     }
     await batch.commit(noResult: true);
   }
@@ -644,6 +749,33 @@ class DatabaseService {
     await batch.commit(noResult: true);
   }
 
+  Future<void> replaceSyncConflicts(List<SyncConflict> conflicts) async {
+    final db = await _database();
+    await db.transaction((txn) async {
+      await txn.delete(_conflictsTable);
+      final batch = txn.batch();
+      for (final conflict in conflicts) {
+        batch.insert(
+          _conflictsTable,
+          conflict.toDbMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<List<SyncConflict>> listSyncConflicts() async {
+    final db = await _database();
+    final rows = await db.query(_conflictsTable, orderBy: 'detected_at DESC');
+    return rows.map(SyncConflict.fromDbMap).toList();
+  }
+
+  Future<void> removeSyncConflict(String itemId) async {
+    final db = await _database();
+    await db.delete(_conflictsTable, where: 'item_id = ?', whereArgs: [itemId]);
+  }
+
   Future<List<DriveItem>> listExpiredTrashed(DateTime cutoffUtc) async {
     final db = await _database();
     final rows = await db.query(
@@ -669,11 +801,116 @@ class DatabaseService {
     final escaped = _escapeLike(query);
     final rows = await db.query(
       _table,
-      where:
-          r"deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\' OR LOWER(tags_json) LIKE ? ESCAPE '\')",
+      where: r"deleted_at IS NULL AND (LOWER(name) LIKE ? ESCAPE '\' OR LOWER(tags_json) LIKE ? ESCAPE '\')",
       whereArgs: ['%$escaped%', '%$escaped%'],
       orderBy: "CASE WHEN type = 'folder' THEN 0 ELSE 1 END, LOWER(name) ASC",
     );
+    return rows.map(DriveItem.fromDbMap).toList();
+  }
+
+  Future<Map<String, ({int updatedAt, int modifiedAt, String cachePath})>>
+  cachedContentIndexState() async {
+    final db = await _database();
+    final rows = await db.query(
+      _cachedContentTable,
+      columns: const ['item_id', 'updated_at', 'modified_at', 'cache_path'],
+    );
+    return {
+      for (final row in rows)
+        row['item_id']! as String: (
+          updatedAt: (row['updated_at'] as num).toInt(),
+          modifiedAt: (row['modified_at'] as num).toInt(),
+          cachePath: row['cache_path']! as String,
+        ),
+    };
+  }
+
+  Future<bool> upsertCachedContentIndex({
+    required String itemId,
+    required int updatedAt,
+    required int modifiedAt,
+    required String cachePath,
+    required String content,
+  }) async {
+    final db = await _database();
+    return db.transaction((txn) async {
+      final previous = await txn.query(
+        _cachedContentTable,
+        columns: const ['content'],
+        where: 'item_id = ?',
+        whereArgs: [itemId],
+        limit: 1,
+      );
+      final previousBytes = previous.isEmpty
+          ? 0
+          : (await txn
+                .rawQuery(
+                  'SELECT LENGTH(CAST(content AS BLOB)) AS bytes FROM $_cachedContentTable WHERE item_id = ?',
+                  [itemId],
+                )
+                .then((rows) => (rows.first['bytes'] as num?)?.toInt() ?? 0));
+      final totalBytes = await txn.rawQuery(
+        'SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM $_cachedContentTable',
+      );
+      final total = (totalBytes.first['bytes'] as num?)?.toInt() ?? 0;
+      final contentBytes = utf8.encode(content).length;
+      if (total - previousBytes + contentBytes > maxCachedContentIndexBytes) {
+        return false;
+      }
+
+      await txn.insert(_cachedContentTable, {
+        'item_id': itemId,
+        'updated_at': updatedAt,
+        'modified_at': modifiedAt,
+        'cache_path': cachePath,
+        'content': content,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      return true;
+    });
+  }
+
+  Future<void> pruneCachedContentIndex(Set<String> retainedItemIds) async {
+    final db = await _database();
+    final rows = await db.query(
+      _cachedContentTable,
+      columns: const ['item_id'],
+    );
+    final staleIds = rows
+        .map((row) => row['item_id'] as String)
+        .where((id) => !retainedItemIds.contains(id));
+    final batch = db.batch();
+    for (final id in staleIds) {
+      batch.delete(_cachedContentTable, where: 'item_id = ?', whereArgs: [id]);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<List<DriveItem>> searchCachedContent(String query) async {
+    final terms = query
+        .trim()
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((term) => term.isNotEmpty)
+        .map(_escapeLike)
+        .toList();
+    if (terms.isEmpty) return const [];
+
+    final db = await _database();
+    final conditions = List.filled(
+      terms.length,
+      r"LOWER(c.content) LIKE ? ESCAPE '\'",
+    ).join(' AND ');
+    final rows = await db.rawQuery('''
+      SELECT d.*
+      FROM $_table d
+      INNER JOIN $_cachedContentTable c ON c.item_id = d.id
+      WHERE d.type = 'file'
+        AND d.deleted_at IS NULL
+        AND c.updated_at = d.updated_at
+        AND $conditions
+      ORDER BY d.updated_at DESC, LOWER(d.name) ASC
+      LIMIT 1000
+      ''', terms.map((term) => '%$term%').toList());
     return rows.map(DriveItem.fromDbMap).toList();
   }
 
@@ -777,10 +1014,7 @@ class DatabaseService {
 
   Future<List<DriveItem>> listAll() async {
     final db = await _database();
-    final rows = await db.query(
-      _table,
-      orderBy: 'created_at ASC',
-    );
+    final rows = await db.query(_table, orderBy: 'created_at ASC');
     return rows.map(DriveItem.fromDbMap).toList();
   }
 
@@ -803,7 +1037,8 @@ class DatabaseService {
     final rows = parentId == null
         ? await db.query(
             _table,
-            where: 'parent_id IS NULL AND deleted_at IS NULL AND LOWER(name) = ?',
+            where:
+                'parent_id IS NULL AND deleted_at IS NULL AND LOWER(name) = ?',
             whereArgs: [lower],
             limit: 1,
           )
@@ -890,12 +1125,7 @@ class DatabaseService {
       if (clearRootParent && id == rootId) {
         values['parent_id'] = null;
       }
-      batch.update(
-        _table,
-        values,
-        where: 'id = ?',
-        whereArgs: [id],
-      );
+      batch.update(_table, values, where: 'id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
   }
@@ -915,6 +1145,8 @@ class DatabaseService {
     final batch = db.batch();
     for (final id in ids) {
       batch.delete(_table, where: 'id = ?', whereArgs: [id]);
+      batch.delete(_cachedContentTable, where: 'item_id = ?', whereArgs: [id]);
+      batch.delete(_conflictsTable, where: 'item_id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
   }
@@ -970,11 +1202,7 @@ class DatabaseService {
         if (preserveOfflinePins && pinnedIds.contains(item.id)) {
           map['pinned_offline'] = 1;
         }
-        batch.insert(
-          _table,
-          map,
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        batch.insert(_table, map, conflictAlgorithm: ConflictAlgorithm.replace);
       }
       await batch.commit(noResult: true);
     });
@@ -984,6 +1212,8 @@ class DatabaseService {
     final db = await _database();
     await db.delete(_table);
     await db.delete(_tombstonesTable);
+    await db.delete(_conflictsTable);
+    await db.delete(_cachedContentTable);
   }
 
   /// Lightweight projection for storage breakdown calculations — skips

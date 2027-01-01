@@ -32,6 +32,7 @@ import '../widgets/vault_unlock_dialog.dart';
 import 'docx_editor_screen.dart';
 import 'markdown_editor_screen.dart';
 import 'media_viewer_screen.dart';
+import 'media_timeline_screen.dart';
 import 'pptx_editor_screen.dart';
 import 'settings_screen.dart';
 import 'storage_screen.dart';
@@ -53,6 +54,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   static const MethodChannel _appRetainChannel = MethodChannel(
     'com.ferrogram.ferrogram/app_retain',
   );
+  static const MethodChannel _shortcutChannel = MethodChannel(
+    'com.ferrogram.ferrogram/launcher_shortcuts',
+  );
 
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
@@ -64,6 +68,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   String? _selectionAnchorId;
   bool _isDragging = false;
   bool _handlingShare = false;
+  DriveController? _shortcutController;
+  int? _publishedShortcutStarCount;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
 
   // Rubber-band (marquee) mouse selection state (Windows Explorer / Google Drive style).
@@ -202,9 +208,93 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
     if (Platform.isAndroid) {
       _androidDropChannel.setMethodCallHandler(_handleAndroidDropCall);
+      _shortcutChannel.setMethodCallHandler(_handleAndroidShortcutCall);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_drainPendingAndroidDrops());
+        unawaited(_initializeAndroidShortcuts());
       });
+    }
+  }
+
+  Future<void> _initializeAndroidShortcuts() async {
+    if (!mounted) return;
+    final controller = context.read<DriveController>();
+    _shortcutController = controller;
+    controller.addListener(_onShortcutControllerChanged);
+    await _publishAndroidShortcuts();
+
+    final pending = await _shortcutChannel.invokeMapMethod<String, dynamic>(
+      'getPendingShortcut',
+    );
+    if (pending != null) {
+      await _handleAndroidShortcut(Map<String, dynamic>.from(pending));
+    }
+  }
+
+  void _onShortcutControllerChanged() {
+    final controller = _shortcutController;
+    if (controller == null ||
+        controller.starredCount == _publishedShortcutStarCount) {
+      return;
+    }
+    unawaited(_publishAndroidShortcuts());
+  }
+
+  Future<void> _publishAndroidShortcuts() async {
+    final controller = _shortcutController;
+    if (!mounted || controller == null) return;
+
+    final starredCount = controller.starredCount;
+    if (starredCount == _publishedShortcutStarCount) return;
+    _publishedShortcutStarCount = starredCount;
+
+    final folders = await controller.listStarredFolders();
+    if (!mounted) return;
+    await _shortcutChannel.invokeMethod<void>('updateShortcuts', {
+      'folders': [
+        for (final folder in folders.take(3))
+          {'id': folder.id, 'title': folder.name},
+      ],
+    });
+  }
+
+  Future<void> _handleAndroidShortcutCall(MethodCall call) async {
+    if (!mounted || call.method != 'openShortcut' || call.arguments is! Map) {
+      return;
+    }
+    await _handleAndroidShortcut(
+      Map<String, dynamic>.from(call.arguments as Map),
+    );
+  }
+
+  Future<void> _handleAndroidShortcut(Map<String, dynamic> shortcut) async {
+    final controller = _shortcutController ?? context.read<DriveController>();
+    while (mounted && controller.initializing) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+    if (!mounted) return;
+
+    switch (shortcut['action']) {
+      case 'upload':
+        await _handleUpload(controller);
+      case 'open_folder':
+        final folderId = shortcut['folderId'];
+        if (folderId is! String || folderId.isEmpty) return;
+        final folders = await controller.listAllFolders();
+        final matchingFolders = folders.where((item) => item.id == folderId);
+        final folder = matchingFolders.isEmpty ? null : matchingFolders.first;
+        if (!mounted) return;
+        if (folder == null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('That folder is no longer available.'),
+            ),
+          );
+        } else {
+          await controller.openFolder(folder);
+        }
+      case 'open_transfers':
+        _openTransfers();
     }
   }
 
@@ -499,6 +589,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     if (Platform.isAndroid) {
+      _shortcutController?.removeListener(_onShortcutControllerChanged);
+      _shortcutChannel.setMethodCallHandler(null);
       unawaited(
         _androidDropChannel
             .invokeMethod<void>('detach')
@@ -1508,6 +1600,15 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
+  void _openSyncConflicts(DriveController controller) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 720),
+      builder: (_) => _SyncConflictReviewSheet(controller: controller),
+    );
+  }
+
   void _openSettings() {
     Navigator.push(
       context,
@@ -1623,15 +1724,20 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       decoration: InputDecoration(
                         hintText: 'Search files & folders…',
                         prefixIcon: const Icon(Icons.search_rounded, size: 21),
-                        suffixIcon: controller.searchQuery.isNotEmpty
-                            ? IconButton(
+                        suffixIcon: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _buildContentSearchButton(controller, theme),
+                            if (controller.searchQuery.isNotEmpty)
+                              IconButton(
                                 icon: const Icon(Icons.close_rounded, size: 19),
                                 onPressed: () {
                                   _searchCtrl.clear();
                                   controller.setSearchQuery('');
                                 },
-                              )
-                            : null,
+                              ),
+                          ],
+                        ),
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 14,
                           vertical: 12,
@@ -2276,7 +2382,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                           onChanged: controller.setSearchQuery,
                           style: theme.textTheme.bodyMedium,
                           decoration: InputDecoration(
-                            hintText: 'Search in FerroGram',
+                            hintText: controller.contentSearchEnabled
+                                ? 'Search names and cached contents'
+                                : 'Search in FerroGram',
                             hintStyle: theme.textTheme.bodyMedium?.copyWith(
                               color: theme.colorScheme.onSurface.withValues(
                                 alpha: 0.5,
@@ -2293,6 +2401,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                           ),
                         ),
                       ),
+                      _buildContentSearchButton(controller, theme),
                       if (controller.searchQuery.isNotEmpty)
                         IconButton(
                           tooltip: 'Clear search',
@@ -2344,6 +2453,35 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildContentSearchButton(
+    DriveController controller,
+    ThemeData theme,
+  ) {
+    return IconButton(
+      tooltip: controller.contentSearchEnabled
+          ? 'Searching cached text only · tap to turn off'
+          : 'Search cached file contents',
+      onPressed: controller.contentIndexRefreshing
+          ? null
+          : () => controller.setContentSearchEnabled(
+              !controller.contentSearchEnabled,
+            ),
+      icon: controller.contentIndexRefreshing
+          ? const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              Icons.manage_search_rounded,
+              size: 21,
+              color: controller.contentSearchEnabled
+                  ? theme.colorScheme.primary
+                  : null,
+            ),
     );
   }
 
@@ -2893,6 +3031,25 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                     if (!isWide) Navigator.pop(context);
                     _clearSelection();
                     controller.openRecent();
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.photo_library_rounded,
+                  label: 'Photos & videos',
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _openMediaTimeline(controller);
+                  },
+                ),
+                _buildNavItem(
+                  theme: theme,
+                  icon: Icons.sync_problem_rounded,
+                  label: 'Sync conflicts',
+                  badgeCount: controller.syncConflicts.length,
+                  onTap: () {
+                    if (!isWide) Navigator.pop(context);
+                    _openSyncConflicts(controller);
                   },
                 ),
                 _buildNavItem(
@@ -4311,6 +4468,29 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
+  void _openMediaTimeline(DriveController controller) {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MediaTimelineScreen(
+          onOpenMedia: (items, index) {
+            Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => MediaViewerScreen(
+                  items: items,
+                  initialIndex: index,
+                  onDownload: (item) => _handleDownload(controller, item),
+                  onShowDetails: _showDetailsDialog,
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   void _openNewWordDocument() {
     Navigator.push(
       context,
@@ -4943,6 +5123,137 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         },
         onAction: (action) => _handleItemAction(controller, item, action),
       ),
+    );
+  }
+}
+
+class _SyncConflictReviewSheet extends StatelessWidget {
+  const _SyncConflictReviewSheet({required this.controller});
+
+  final DriveController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final conflicts = controller.syncConflicts;
+        return SafeArea(
+          child: SizedBox(
+            height: maxHeight,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.sync_problem_rounded),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Review sync conflicts',
+                          style: theme.textTheme.titleLarge,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Close',
+                        onPressed: () => Navigator.pop(context),
+                        icon: const Icon(Icons.close_rounded),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: Text(
+                    'Both devices changed these files independently. Choose a version, or keep both. Sync pauses until every conflict is resolved.',
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: conflicts.isEmpty
+                      ? const Center(
+                          child: Text('There are no sync conflicts to review.'),
+                        )
+                      : ListView(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                          children: [
+                            for (final conflict in conflicts)
+                              Card(
+                                margin: const EdgeInsets.only(bottom: 12),
+                                child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        conflict.localItem.name,
+                                        style: theme.textTheme.titleMedium
+                                            ?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        'This device · ${FormatUtils.formatDate(conflict.localItem.updatedAt)} · ${FormatUtils.formatBytes(conflict.localItem.size)}',
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        'Other device · ${FormatUtils.formatDate(conflict.remoteItem.updatedAt)} · ${FormatUtils.formatBytes(conflict.remoteItem.size)}',
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Wrap(
+                                        alignment: WrapAlignment.end,
+                                        spacing: 8,
+                                        runSpacing: 4,
+                                        children: [
+                                          TextButton(
+                                            onPressed: () => unawaited(
+                                              controller.resolveSyncConflict(
+                                                conflict,
+                                                SyncConflictResolution
+                                                    .keepLocal,
+                                              ),
+                                            ),
+                                            child: const Text('Keep this copy'),
+                                          ),
+                                          TextButton(
+                                            onPressed: () => unawaited(
+                                              controller.resolveSyncConflict(
+                                                conflict,
+                                                SyncConflictResolution
+                                                    .useRemote,
+                                              ),
+                                            ),
+                                            child: const Text('Use other copy'),
+                                          ),
+                                          FilledButton.tonal(
+                                            onPressed: () => unawaited(
+                                              controller.resolveSyncConflict(
+                                                conflict,
+                                                SyncConflictResolution.keepBoth,
+                                              ),
+                                            ),
+                                            child: const Text('Keep both'),
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
@@ -26,8 +27,9 @@ class _NoOpTransferTaskHandler extends TaskHandler {
 /// Safe no-op on desktop and iOS platforms.
 class BackgroundTransferService {
   static const int _serviceId = 4102;
-  static const MethodChannel _notifChannel =
-      MethodChannel('com.ferrogram.ferrogram/transfer_notification');
+  static const MethodChannel _notifChannel = MethodChannel(
+    'com.ferrogram.ferrogram/transfer_notification',
+  );
   static bool _initialized = false;
   static bool _permissionAsked = false;
   static DateTime _lastUpdate = DateTime.fromMillisecondsSinceEpoch(0);
@@ -137,7 +139,8 @@ class BackgroundTransferService {
     }
 
     final resolvedTitle = title ?? 'FerroGram Transfer';
-    final resolvedText = text ??
+    final resolvedText =
+        text ??
         (activeCount == 1
             ? '1 transfer in progress'
             : '$activeCount transfers in progress');
@@ -173,7 +176,8 @@ class BackgroundTransferService {
       return;
     }
 
-    if (!force && now.difference(_lastUpdate) < const Duration(milliseconds: 500)) {
+    if (!force &&
+        now.difference(_lastUpdate) < const Duration(milliseconds: 500)) {
       return;
     }
     _lastUpdate = now;
@@ -190,6 +194,21 @@ class BackgroundTransferService {
     final next = _opQueue.then((_) => _stopInternal());
     _opQueue = next.catchError((Object _) {});
     return next;
+  }
+
+  Future<void> notifyCompleted({
+    required String title,
+    required String text,
+  }) async {
+    if (!_supported) return;
+    try {
+      await _notifChannel.invokeMethod<void>('notifyCompleted', {
+        'title': title,
+        'text': text,
+      });
+    } on PlatformException catch (error) {
+      debugPrint('Could not show transfer completion notification: $error');
+    }
   }
 
   Future<void> _stopInternal() async {
