@@ -13,9 +13,11 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -36,9 +38,12 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.HashMap
 import java.util.LinkedHashSet
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
@@ -50,8 +55,17 @@ class MainActivity : FlutterActivity() {
         private const val NOTIF_CHANNEL = "com.ferrogram.ferrogram/transfer_notification"
         private const val APP_RETAIN_CHANNEL = "com.ferrogram.ferrogram/app_retain"
         private const val APP_ICON_CHANNEL = "com.ferrogram.ferrogram/app_icon"
+        private const val MEDIA_THUMB_CHANNEL = "com.ferrogram.ferrogram/media_thumbnail"
         private const val SCREEN_LOCK_CHANNEL = "com.ferrogram.ferrogram/screen_lock"
         private const val SHORTCUT_CHANNEL = "com.ferrogram.ferrogram/launcher_shortcuts"
+        private val ACCENT_NAMES = listOf(
+            "amber",
+            "ocean",
+            "emerald",
+            "violet",
+            "rose",
+            "teal"
+        )
         private const val TRANSFER_CHANNEL_ID = "ferrogram_transfers"
         private const val TRANSFER_NOTIFICATION_ID = 4102
         private const val TRANSFER_COMPLETE_CHANNEL_ID = "ferrogram_transfer_complete"
@@ -75,6 +89,8 @@ class MainActivity : FlutterActivity() {
     private var shortcutChannel: MethodChannel? = null
     private var shortcutChannelReady = false
     private var pendingShortcut: Map<String, String>? = null
+    private var pendingAccentIcon: String? = null
+    private val thumbnailExecutor = Executors.newFixedThreadPool(2)
     private var screenLockedSinceClear = false
     private var screenOffReceiverRegistered = false
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -351,38 +367,55 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     "setAccentIcon" -> {
                         val accent = call.argument<String>("accent")
-                        val accents = listOf(
-                            "amber",
-                            "ocean",
-                            "emerald",
-                            "violet",
-                            "rose",
-                            "teal"
-                        )
-                        if (accent !in accents) {
+                        if (accent == null || accent !in ACCENT_NAMES) {
                             result.error("BAD_ACCENT", "Unknown accent theme", null)
                             return@setMethodCallHandler
                         }
-                        try {
-                            accents.forEach { name ->
-                                val alias = ComponentName(
-                                    this,
-                                    "$packageName.MainActivity${name.replaceFirstChar { it.uppercase() }}"
-                                )
-                                packageManager.setComponentEnabledSetting(
-                                    alias,
-                                    if (name == accent) {
-                                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-                                    } else {
-                                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-                                    },
-                                    PackageManager.DONT_KILL_APP
-                                )
+                        if (isAccentIconAlreadyActive(accent)) {
+                            pendingAccentIcon = null
+                        } else {
+                            // Defer activity-alias toggling until onStop() so disabling
+                            // the active launcher alias never kills the foreground app.
+                            pendingAccentIcon = accent
+                        }
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MEDIA_THUMB_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "captureVideoThumbnail" -> {
+                        val source = call.argument<String>("source")
+                        val outputPath = call.argument<String>("outputPath")
+                        val maxSize = (call.argument<Int>("maxSize") ?: 320).coerceIn(64, 1024)
+                        val maxBytes = (call.argument<Int>("maxBytes") ?: (190 * 1024))
+                            .coerceAtLeast(16 * 1024)
+                        if (source.isNullOrBlank() || outputPath.isNullOrBlank()) {
+                            result.error("BAD_ARGS", "Missing source or outputPath", null)
+                            return@setMethodCallHandler
+                        }
+                        thumbnailExecutor.execute {
+                            val dims = extractVideoThumbnailToFile(
+                                source = source,
+                                outputPath = outputPath,
+                                maxSize = maxSize,
+                                maxBytes = maxBytes
+                            )
+                            runOnUiThread {
+                                if (dims != null) {
+                                    result.success(
+                                        mapOf(
+                                            "width" to dims.first,
+                                            "height" to dims.second
+                                        )
+                                    )
+                                } else {
+                                    result.success(null)
+                                }
                             }
-                            result.success(null)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Could not update launcher icon for accent $accent", e)
-                            result.error("ICON_UPDATE_FAILED", e.message, null)
                         }
                     }
                     else -> result.notImplemented()
@@ -709,7 +742,18 @@ class MainActivity : FlutterActivity() {
         manager?.cancel(MEDIA_NOTIFICATION_ID)
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            applyPendingAccentIcon()
+        }
+    }
+
     override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            applyPendingAccentIcon()
+        }
+        thumbnailExecutor.shutdown()
         unregisterScreenOffReceiver()
         screenLockChannel = null
         clearMediaSession()
@@ -718,6 +762,168 @@ class MainActivity : FlutterActivity() {
         mediaChannel = null
         mediaControlHandler = null
         super.onDestroy()
+    }
+
+    private fun accentAliasComponent(name: String): ComponentName =
+        ComponentName(
+            this,
+            "$packageName.MainActivity${name.replaceFirstChar { it.uppercase() }}"
+        )
+
+    private fun isAliasEnabled(name: String): Boolean {
+        return try {
+            val state = packageManager.getComponentEnabledSetting(accentAliasComponent(name))
+            state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                (state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && name == "amber")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isAccentIconAlreadyActive(targetAccent: String): Boolean {
+        return ACCENT_NAMES.all { name ->
+            if (name == targetAccent) isAliasEnabled(name) else !isAliasEnabled(name)
+        }
+    }
+
+    private fun applyPendingAccentIcon() {
+        val targetAccent = pendingAccentIcon ?: return
+        pendingAccentIcon = null
+        if (isAccentIconAlreadyActive(targetAccent)) return
+        try {
+            // Enable the new alias FIRST so the app always has an active launcher component.
+            val targetAlias = accentAliasComponent(targetAccent)
+            val targetState = packageManager.getComponentEnabledSetting(targetAlias)
+            if (targetState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                packageManager.setComponentEnabledSetting(
+                    targetAlias,
+                    PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                    PackageManager.DONT_KILL_APP
+                )
+            }
+            for (name in ACCENT_NAMES) {
+                if (name == targetAccent) continue
+                val alias = accentAliasComponent(name)
+                val state = packageManager.getComponentEnabledSetting(alias)
+                if (state != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+                    packageManager.setComponentEnabledSetting(
+                        alias,
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "Could not update launcher icon for accent $targetAccent", e)
+        }
+    }
+
+    private fun extractVideoThumbnailToFile(
+        source: String,
+        outputPath: String,
+        maxSize: Int,
+        maxBytes: Int
+    ): Pair<Int, Int>? {
+        val retriever = MediaMetadataRetriever()
+        var bitmap: Bitmap? = null
+        var tempFile: File? = null
+        return try {
+            when {
+                source.startsWith("http://", ignoreCase = true) ||
+                    source.startsWith("https://", ignoreCase = true) -> {
+                    retriever.setDataSource(source, HashMap<String, String>())
+                }
+                source.startsWith("content://", ignoreCase = true) -> {
+                    retriever.setDataSource(this, Uri.parse(source))
+                }
+                source.startsWith("file://", ignoreCase = true) -> {
+                    val filePath = Uri.parse(source).path ?: return null
+                    retriever.setDataSource(filePath)
+                }
+                else -> {
+                    retriever.setDataSource(source)
+                }
+            }
+
+            // Try ~1s first to skip black intro frames, then fall back to any sync frame.
+            val candidateTimesUs = longArrayOf(1_000_000L, -1L)
+            for (timeUs in candidateTimesUs) {
+                bitmap = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            maxSize,
+                            maxSize
+                        )
+                    } else {
+                        retriever.getFrameAtTime(
+                            timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        )
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                if (bitmap != null) break
+            }
+
+            val raw = bitmap ?: return null
+            val longest = maxOf(raw.width, raw.height)
+            val scaled = if (longest > maxSize && longest > 0) {
+                val scale = maxSize.toFloat() / longest.toFloat()
+                val targetW = maxOf(1, (raw.width * scale).toInt())
+                val targetH = maxOf(1, (raw.height * scale).toInt())
+                Bitmap.createScaledBitmap(raw, targetW, targetH, true).also {
+                    if (it !== raw) raw.recycle()
+                }
+            } else {
+                raw
+            }
+            bitmap = scaled
+
+            val outFile = File(outputPath)
+            outFile.parentFile?.mkdirs()
+            val qualities = intArrayOf(80, 62, 45, 30)
+            var jpegBytes: ByteArray? = null
+            for (quality in qualities) {
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                val candidate = baos.toByteArray()
+                if (candidate.isNotEmpty() && candidate.size <= maxBytes) {
+                    jpegBytes = candidate
+                    break
+                }
+                if (quality == qualities.last() && candidate.isNotEmpty()) {
+                    jpegBytes = candidate
+                }
+            }
+            val finalBytes = jpegBytes ?: return null
+            tempFile = File(outFile.parentFile, "${outFile.name}.tmp")
+            FileOutputStream(tempFile).use { it.write(finalBytes) }
+            if (!tempFile.renameTo(outFile)) {
+                tempFile.copyTo(outFile, overwrite = true)
+                tempFile.delete()
+            }
+            tempFile = null
+            Pair(scaled.width, scaled.height)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Failed to capture video thumbnail for $source", e)
+            try {
+                tempFile?.delete()
+            } catch (_: Throwable) {
+            }
+            null
+        } finally {
+            try {
+                bitmap?.recycle()
+            } catch (_: Throwable) {
+            }
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onPostCreate(savedInstanceState: Bundle?) {

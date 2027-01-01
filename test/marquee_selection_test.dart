@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:ferrogram/models/drive_item.dart';
 import 'package:ferrogram/models/transfer_task.dart';
 import 'package:ferrogram/screens/drive_home_screen.dart';
+import 'package:ferrogram/screens/settings_screen.dart';
 import 'package:ferrogram/screens/transfers_sheet.dart';
 import 'package:ferrogram/state/drive_controller.dart';
 import 'package:ferrogram/theme/app_theme.dart';
@@ -53,6 +54,19 @@ class _FakeDriveController extends DriveController {
   Future<void> removeFromContinueWatching(String itemId) async {
     mockContinueWatchingItems.removeWhere((item) => item.id == itemId);
     notifyListeners();
+  }
+}
+
+class _MoveRecordingController extends _FakeDriveController {
+  _MoveRecordingController(super.mockItems);
+
+  List<String> lastMovedIds = const [];
+  String? lastMoveParentId;
+
+  @override
+  Future<void> moveItems(List<DriveItem> items, String? newParentId) async {
+    lastMovedIds = items.map((e) => e.id).toList();
+    lastMoveParentId = newParentId;
   }
 }
 
@@ -129,7 +143,165 @@ void main() {
   );
 
   testWidgets(
-    'mouse drag selects multiple items and empty click clears selection',
+    'Sync conflicts option is in Settings and not in Drive sidebar',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final controller = _FakeDriveController(const []);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<DriveController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const DriveHomeScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Sync conflicts'), findsNothing);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<DriveController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const SettingsScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Sync conflicts'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('internal long-press drag moves item into a target folder tile',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final now = DateTime.now().toUtc();
+      final folder = DriveItem(
+        id: 'folder_1',
+        name: 'TargetFolder',
+        type: DriveItemType.folder,
+        size: 0,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final file = DriveItem(
+        id: 'file_1',
+        name: 'Notes.txt',
+        type: DriveItemType.file,
+        size: 512,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final controller = _MoveRecordingController([folder, file]);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<DriveController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const DriveHomeScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final fileCenter = tester.getCenter(find.text('Notes.txt'));
+      final folderCenter = tester.getCenter(find.text('TargetFolder'));
+
+      final gesture = await tester.startGesture(
+        fileCenter,
+        kind: PointerDeviceKind.touch,
+      );
+      await tester.pump(const Duration(milliseconds: 600));
+      await gesture.moveTo(folderCenter);
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(controller.lastMovedIds, equals(['file_1']));
+      expect(controller.lastMoveParentId, equals('folder_1'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'mouse marquee keeps Continue Watching visible so grid does not jump',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final now = DateTime.now().toUtc();
+      final video = DriveItem(
+        id: 'cw-video',
+        name: 'Lecture.mp4',
+        type: DriveItemType.file,
+        mimeType: 'video/mp4',
+        chunks: const [FileChunk(index: 0, messageId: 1, size: 10)],
+        playbackPositionMs: 20_000,
+        playbackDurationMs: 100_000,
+        lastWatchedAtMs: now.millisecondsSinceEpoch,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final controller = _FakeDriveController(
+        buildMockItems(4),
+        mockContinueWatchingItems: [video],
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        ChangeNotifierProvider<DriveController>.value(
+          value: controller,
+          child: MaterialApp(
+            theme: AppTheme.dark(),
+            home: const DriveHomeScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final beforeRect = tester.getRect(find.text('Document_1.docx'));
+      final gesture = await tester.startGesture(
+        Offset(beforeRect.left - 24, beforeRect.top),
+        kind: PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      await gesture.moveTo(Offset(beforeRect.right + 40, beforeRect.bottom + 8));
+      await tester.pump();
+
+      expect(find.text('1 selected'), findsOneWidget);
+      expect(find.text('Continue Watching'), findsOneWidget);
+      expect(tester.getRect(find.text('Document_1.docx')).top, beforeRect.top);
+
+      await gesture.up();
+      await tester.pumpAndSettle(const Duration(milliseconds: 100));
+      expect(find.text('Continue Watching'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('mouse drag selects multiple items and empty click clears selection',
     (tester) async {
       tester.view.physicalSize = const Size(1200, 800);
       tester.view.devicePixelRatio = 1.0;

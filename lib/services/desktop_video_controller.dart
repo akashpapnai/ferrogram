@@ -79,6 +79,22 @@ class DesktopVideoController extends ChangeNotifier {
       if (controller.videoWidth == 0 || controller.videoHeight == 0) {
         return false;
       }
+      // Skip likely black intro frames on videos longer than 2 seconds.
+      if (controller.duration > const Duration(seconds: 2)) {
+        try {
+          await controller.seekTo(const Duration(seconds: 1));
+          final seekDeadline = DateTime.now().add(const Duration(seconds: 3));
+          while (controller.position < const Duration(milliseconds: 500) &&
+              controller.error == null &&
+              DateTime.now().isBefore(seekDeadline)) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            await controller._pollState();
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 150));
+        } catch (_) {
+          // Fall back to the initial decoded frame if seeking is unsupported.
+        }
+      }
       return await _channel.invokeMethod<bool>('saveThumbnail', {
             'playerId': controller.playerId,
             'path': outputPath,

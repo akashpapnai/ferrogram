@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/drive_item.dart';
 import '../models/storage_breakdown.dart';
@@ -263,6 +264,10 @@ class DriveItemTile extends StatefulWidget {
     this.onToggleSelect,
     this.onLongPress,
     this.onSecondaryTap,
+    this.enableInternalDrag = false,
+    this.dragItemsBuilder,
+    this.onDropItems,
+    this.onInternalDragChanged,
   });
 
   final DriveItem item;
@@ -276,6 +281,10 @@ class DriveItemTile extends StatefulWidget {
   final VoidCallback? onToggleSelect;
   final VoidCallback? onLongPress;
   final void Function(Offset globalPosition)? onSecondaryTap;
+  final bool enableInternalDrag;
+  final List<DriveItem> Function()? dragItemsBuilder;
+  final void Function(List<DriveItem> items)? onDropItems;
+  final void Function(bool active)? onInternalDragChanged;
 
   @override
   State<DriveItemTile> createState() => _DriveItemTileState();
@@ -283,6 +292,148 @@ class DriveItemTile extends StatefulWidget {
 
 class _DriveItemTileState extends State<DriveItemTile> {
   bool _hovered = false;
+  bool _dragMoved = false;
+  Offset? _dragStartPosition;
+  static const double _dragSelectThreshold = 18.0;
+
+  bool get _canDragInternally => widget.enableInternalDrag && !widget.inTrash;
+
+  bool get _canAcceptInternalDrop =>
+      widget.item.isFolder && !widget.inTrash && widget.onDropItems != null;
+
+  List<DriveItem> _resolveDragPayload() {
+    final builder = widget.dragItemsBuilder;
+    if (builder != null) {
+      final list = builder();
+      if (list.isNotEmpty) return list;
+    }
+    return [widget.item];
+  }
+
+  Widget _buildDragFeedback(
+    BuildContext context,
+    List<DriveItem> payload,
+    IconData icon,
+    Color iconColor,
+  ) {
+    final theme = Theme.of(context);
+    final label = payload.length == 1
+        ? payload.first.name
+        : '${payload.length} items';
+    return Material(
+      color: Colors.transparent,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 240),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.surface.withValues(alpha: 0.96),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: theme.colorScheme.primary,
+            width: 1.6,
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.28),
+              blurRadius: 16,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, color: iconColor, size: 22),
+            const SizedBox(width: 10),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _wrapDragAndDrop({
+    required BuildContext context,
+    required Widget Function(bool isDropTarget) builder,
+    required IconData icon,
+    required Color iconColor,
+  }) {
+    Widget wrapDraggable(Widget child) {
+      if (!_canDragInternally) return child;
+      final payload = _resolveDragPayload();
+      return Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (e) {
+          _dragStartPosition = e.position;
+          _dragMoved = false;
+        },
+        onPointerMove: (e) {
+          final start = _dragStartPosition;
+          if (!_dragMoved &&
+              start != null &&
+              (e.position - start).distance > _dragSelectThreshold) {
+            _dragMoved = true;
+          }
+        },
+        child: LongPressDraggable<List<DriveItem>>(
+          data: payload,
+          dragAnchorStrategy: pointerDragAnchorStrategy,
+          onDragStarted: () {
+            HapticFeedback.mediumImpact();
+            widget.onInternalDragChanged?.call(true);
+          },
+          onDragEnd: (details) {
+            widget.onInternalDragChanged?.call(false);
+            final shouldToggleSelect = !details.wasAccepted && !_dragMoved;
+            _dragStartPosition = null;
+            _dragMoved = false;
+            if (shouldToggleSelect) {
+              widget.onLongPress?.call();
+            }
+          },
+          feedback: Transform.translate(
+            offset: const Offset(-24, -56),
+            child: _buildDragFeedback(context, payload, icon, iconColor),
+          ),
+          childWhenDragging: Opacity(
+            opacity: 0.38,
+            child: child,
+          ),
+          child: child,
+        ),
+      );
+    }
+
+    if (!_canAcceptInternalDrop) {
+      return wrapDraggable(builder(false));
+    }
+
+    return DragTarget<List<DriveItem>>(
+      onWillAcceptWithDetails: (details) {
+        final data = details.data;
+        if (data.isEmpty) return false;
+        if (data.any((d) => d.id == widget.item.id)) return false;
+        if (data.every((d) => d.parentId == widget.item.id)) return false;
+        return true;
+      },
+      onAcceptWithDetails: (details) {
+        widget.onDropItems?.call(details.data);
+      },
+      builder: (context, candidateData, _) {
+        final isDropTarget = candidateData.isNotEmpty;
+        return wrapDraggable(builder(isDropTarget));
+      },
+    );
+  }
 
   bool get _isVideo =>
       widget.item.isFile &&
@@ -435,41 +586,59 @@ class _DriveItemTileState extends State<DriveItemTile> {
             : theme.colorScheme.surface);
 
     if (widget.gridMode) {
-      return MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          onSecondaryTapUp: (details) => _onRightClick(context, details),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            decoration: BoxDecoration(
-              color: cardBg,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(
-                color: borderColor,
-                width: selected ? 1.8 : 1,
-              ),
-              boxShadow: _hovered || selected
-                  ? [
-                      BoxShadow(
-                        color: selected
-                            ? theme.colorScheme.primary.withValues(alpha: 0.2)
-                            : Colors.black.withValues(
-                                alpha: isDark ? 0.35 : 0.08,
-                              ),
-                        blurRadius: 18,
-                        offset: const Offset(0, 6),
-                      ),
-                    ]
-                  : const [],
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: widget.onTap,
-                onLongPress: widget.onLongPress,
-                child: thumb != null
+      return _wrapDragAndDrop(
+        context: context,
+        icon: icon,
+        iconColor: iconColor,
+        builder: (isDropTarget) {
+          final effectiveBorderColor = isDropTarget
+              ? theme.colorScheme.primary
+              : borderColor;
+          final effectiveCardBg = isDropTarget
+              ? Color.alphaBlend(
+                  theme.colorScheme.primary.withValues(
+                    alpha: isDark ? 0.28 : 0.14,
+                  ),
+                  theme.colorScheme.surface,
+                )
+              : cardBg;
+          return MouseRegion(
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
+            child: GestureDetector(
+              onSecondaryTapUp: (details) => _onRightClick(context, details),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 140),
+                decoration: BoxDecoration(
+                  color: effectiveCardBg,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: effectiveBorderColor,
+                    width: isDropTarget ? 2.2 : (selected ? 1.8 : 1),
+                  ),
+                  boxShadow: _hovered || selected || isDropTarget
+                      ? [
+                          BoxShadow(
+                            color: selected || isDropTarget
+                                ? theme.colorScheme.primary.withValues(
+                                    alpha: isDropTarget ? 0.34 : 0.2,
+                                  )
+                                : Colors.black.withValues(
+                                    alpha: isDark ? 0.35 : 0.08,
+                                  ),
+                            blurRadius: 18,
+                            offset: const Offset(0, 6),
+                          ),
+                        ]
+                      : const [],
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    onTap: widget.onTap,
+                    onLongPress: _canDragInternally ? null : widget.onLongPress,
+                    child: thumb != null
                     ? Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -754,6 +923,8 @@ class _DriveItemTileState extends State<DriveItemTile> {
           ),
         ),
       );
+        },
+      );
     }
 
     Widget leadingWidget;
@@ -852,124 +1023,145 @@ class _DriveItemTileState extends State<DriveItemTile> {
           : baseIcon;
     }
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        onSecondaryTapUp: (details) => _onRightClick(context, details),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          margin: const EdgeInsets.symmetric(vertical: 4),
-          decoration: BoxDecoration(
-            color: cardBg,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: borderColor,
-              width: selected ? 1.8 : 1,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Material(
-            color: Colors.transparent,
-            child: ListTile(
-              onTap: widget.onTap,
-              onLongPress: widget.onLongPress,
-              contentPadding: const EdgeInsets.fromLTRB(14, 4, 6, 4),
-              leading: leadingWidget,
-              title: Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      item.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyLarge?.copyWith(
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  if (item.starred) ...[
-                    const SizedBox(width: 6),
-                    const Tooltip(
-                      message: 'Starred',
-                      child: Icon(
-                        Icons.star_rounded,
-                        size: 17,
-                        color: Color(0xFFF5B301),
-                      ),
-                    ),
-                  ],
-                  if (item.pinnedOffline) ...[
-                    const SizedBox(width: 6),
-                    const Tooltip(
-                      message: 'Available offline',
-                      child: Icon(
-                        Icons.offline_pin_rounded,
-                        size: 16,
-                        color: Color(0xFF2AB7A9),
-                      ),
-                    ),
-                  ],
-                  if (item.encrypted) ...[
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color:
-                            theme.colorScheme.secondary.withValues(alpha: 0.14),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.lock_rounded,
-                            size: 12,
-                            color: theme.colorScheme.secondary,
+    return _wrapDragAndDrop(
+      context: context,
+      icon: icon,
+      iconColor: iconColor,
+      builder: (isDropTarget) {
+        final effectiveBorderColor = isDropTarget
+            ? theme.colorScheme.primary
+            : borderColor;
+        final effectiveCardBg = isDropTarget
+            ? Color.alphaBlend(
+                theme.colorScheme.primary.withValues(
+                  alpha: isDark ? 0.28 : 0.14,
+                ),
+                theme.colorScheme.surface,
+              )
+            : cardBg;
+        return MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            onSecondaryTapUp: (details) => _onRightClick(context, details),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 120),
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              decoration: BoxDecoration(
+                color: effectiveCardBg,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: effectiveBorderColor,
+                  width: isDropTarget ? 2.2 : (selected ? 1.8 : 1),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: Material(
+                color: Colors.transparent,
+                child: ListTile(
+                  onTap: widget.onTap,
+                  onLongPress: _canDragInternally ? null : widget.onLongPress,
+                  contentPadding: const EdgeInsets.fromLTRB(14, 4, 6, 4),
+                  leading: leadingWidget,
+                  title: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          item.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyLarge?.copyWith(
+                            fontWeight: selected
+                                ? FontWeight.w600
+                                : FontWeight.w500,
                           ),
-                          const SizedBox(width: 3),
-                          Text(
-                            'ENC',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: theme.colorScheme.secondary,
+                        ),
+                      ),
+                      if (item.starred) ...[
+                        const SizedBox(width: 6),
+                        const Tooltip(
+                          message: 'Starred',
+                          child: Icon(
+                            Icons.star_rounded,
+                            size: 17,
+                            color: Color(0xFFF5B301),
+                          ),
+                        ),
+                      ],
+                      if (item.pinnedOffline) ...[
+                        const SizedBox(width: 6),
+                        const Tooltip(
+                          message: 'Available offline',
+                          child: Icon(
+                            Icons.offline_pin_rounded,
+                            size: 16,
+                            color: Color(0xFF2AB7A9),
+                          ),
+                        ),
+                      ],
+                      if (item.encrypted) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: theme.colorScheme.secondary.withValues(
+                              alpha: 0.14,
                             ),
+                            borderRadius: BorderRadius.circular(6),
                           ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-              subtitle: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    item.isFolder
-                        ? 'Folder · ${FormatUtils.formatDate(item.updatedAt)}'
-                        : '${FormatUtils.formatBytes(item.size)}'
-                            '${item.chunks.length > 1 ? ' · ${item.chunks.length} chunks' : ''}'
-                            ' · ${FormatUtils.formatDate(item.updatedAt)}',
-                    style: theme.textTheme.bodySmall,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.lock_rounded,
+                                size: 12,
+                                color: theme.colorScheme.secondary,
+                              ),
+                              const SizedBox(width: 3),
+                              Text(
+                                'ENC',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: theme.colorScheme.secondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                  if (item.tags.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    _tagChipsRow(theme, item.tags, maxVisible: 3),
-                  ],
-                ],
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        item.isFolder
+                            ? 'Folder · ${FormatUtils.formatDate(item.updatedAt)}'
+                            : '${FormatUtils.formatBytes(item.size)}'
+                                  '${item.chunks.length > 1 ? ' · ${item.chunks.length} chunks' : ''}'
+                                  ' · ${FormatUtils.formatDate(item.updatedAt)}',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                      if (item.tags.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        _tagChipsRow(theme, item.tags, maxVisible: 3),
+                      ],
+                    ],
+                  ),
+                  trailing: widget.selectionMode
+                      ? const SizedBox(width: 46, height: 46)
+                      : _menuButton(context),
+                ),
               ),
-              trailing: widget.selectionMode
-                  ? const SizedBox(width: 12)
-                  : _menuButton(context),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 

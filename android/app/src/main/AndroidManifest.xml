@@ -40,9 +40,16 @@
                 <data android:mimeType="*/*"/>
             </intent-filter>
         </activity>
+        <activity
+            android:name=".LauncherActivity"
+            android:exported="false"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.NoDisplay" />
         <activity-alias
             android:name=".MainActivityAmber"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="true"
             android:exported="true"
             android:icon="@drawable/ic_launcher_amber"
@@ -54,7 +61,7 @@
         </activity-alias>
         <activity-alias
             android:name=".MainActivityOcean"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="false"
             android:exported="true"
             android:icon="@drawable/ic_launcher_ocean"
@@ -66,7 +73,7 @@
         </activity-alias>
         <activity-alias
             android:name=".MainActivityEmerald"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="false"
             android:exported="true"
             android:icon="@drawable/ic_launcher_emerald"
@@ -78,7 +85,7 @@
         </activity-alias>
         <activity-alias
             android:name=".MainActivityViolet"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="false"
             android:exported="true"
             android:icon="@drawable/ic_launcher_violet"
@@ -90,7 +97,7 @@
         </activity-alias>
         <activity-alias
             android:name=".MainActivityRose"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="false"
             android:exported="true"
             android:icon="@drawable/ic_launcher_rose"
@@ -102,7 +109,7 @@
         </activity-alias>
         <activity-alias
             android:name=".MainActivityTeal"
-            android:targetActivity=".MainActivity"
+            android:targetActivity=".LauncherActivity"
             android:enabled="false"
             android:exported="true"
             android:icon="@drawable/ic_launcher_teal"

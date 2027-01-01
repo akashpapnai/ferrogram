@@ -57,6 +57,27 @@ flutter pub get
 flutter run
 ```
 
+#### Android Emulator
+```bash
+# List available AVDs
+~/Android/Sdk/emulator/emulator -list-avds
+
+# Start the emulator (on hybrid AMD/NVIDIA Linux laptops, pin Vulkan to AMD
+# to avoid a cross-GPU Vulkan/OpenGL ES segfault)
+rm -f ~/.android/avd/*.avd/*.lock /run/user/$(id -u)/avd/running/pid_*.ini
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json \
+  ~/Android/Sdk/emulator/emulator -avd Medium_Phone_API_37.0 -no-snapshot-load &
+
+# Run with hot reload
+~/develop/flutter/bin/flutter run -d emulator-5554
+
+# Or build & install the debug APK
+~/develop/flutter/bin/flutter build apk --debug && \
+~/Android/Sdk/platform-tools/adb -s emulator-5554 install -r build/app/outputs/flutter-apk/app-debug.apk
+```
+
+> If `emulator-5554` stays `offline` due to an interrupted `/data` encryption boot, launch the emulator once with `-wipe-data`.
+
 ### 4. Build Release Artifacts
 ```bash
 # Linux desktop

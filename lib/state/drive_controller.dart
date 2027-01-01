@@ -246,6 +246,8 @@ class DriveController extends ChangeNotifier {
   // Thumbnail cache (in-memory lookup + disk cache for images and video thumbs).
   final Map<String, File?> _thumbnailCache = {};
   final Set<String> _thumbnailChecked = {};
+  final Map<String, int> _thumbnailRetryCounts = {};
+  static const int _maxThumbnailRetries = 2;
   final List<({DriveItem item, bool allowOffscreenFolder})> _thumbnailQueue =
       [];
   int _activeThumbFetches = 0;
@@ -489,6 +491,7 @@ class DriveController extends ChangeNotifier {
       }
       _session = await _prefs.loadSession();
       unawaited(AppIconService.applyAccentTheme(_accentTheme));
+      unawaited(_pruneStaleTempFiles());
 
       if (_session != null && _session!.isAuthorized) {
         if (TelegramService.isLegacyMtprotoSession(_session)) {
@@ -1549,6 +1552,7 @@ class DriveController extends ChangeNotifier {
       await _db.clearAll();
       _thumbnailCache.clear();
       _thumbnailChecked.clear();
+      _thumbnailRetryCounts.clear();
       _thumbnailQueue.clear();
       _cacheInFlight.clear();
       _session = null;
@@ -2715,12 +2719,17 @@ class DriveController extends ChangeNotifier {
         fileName: effectiveName,
       );
 
-      // Generate a small (~15 KB) JPEG thumbnail once for unencrypted images so
-      // Telegram stores it server-side and grids load instantly on all devices.
+      // Generate a small (~15 KB) JPEG thumbnail once for unencrypted images
+      // and videos so Telegram stores it server-side and grids load instantly
+      // on all devices.
       GeneratedThumbnail? generatedThumb;
       File? stagedThumbFile;
-      if (!shouldEncrypt && uploadedCat == StorageCategory.images) {
-        generatedThumb = await ThumbnailService.generateJpegFromFile(filePath);
+      if (!shouldEncrypt &&
+          (uploadedCat == StorageCategory.images ||
+              uploadedCat == StorageCategory.videos)) {
+        generatedThumb = uploadedCat == StorageCategory.images
+            ? await ThumbnailService.generateJpegFromFile(filePath)
+            : await ThumbnailService.generateVideoThumbnailJpeg(filePath);
         if (generatedThumb != null) {
           try {
             final tempDir = await getTemporaryDirectory();
@@ -3314,6 +3323,8 @@ class DriveController extends ChangeNotifier {
   /// preserving the full folder hierarchy in the local SQLite index.
   Future<void> uploadLocalFolder(
     String folderPath, {
+    String? parentId,
+    bool useCurrentFolder = true,
     DuplicateConflictResolver? onConflict,
   }) async {
     final channel = _session?.channel;
@@ -3333,7 +3344,7 @@ class DriveController extends ChangeNotifier {
     final originalRootName = p.basename(p.normalize(folderPath));
     var effectiveRootName = originalRootName;
     final normalizedRoot = p.normalize(rootDir.path);
-    final startParentId = _currentFolderId;
+    final startParentId = useCurrentFolder ? _currentFolderId : parentId;
 
     final existingRoot = await _db.findChildByName(
       startParentId,
@@ -4408,6 +4419,22 @@ class DriveController extends ChangeNotifier {
         _thumbnailCache[item.id] = cached;
         notifyListeners();
       } else if (cat == StorageCategory.videos && !item.encrypted) {
+        // Fast path: if the full video is already cached locally on Android,
+        // extract a frame directly with zero network traffic.
+        if (Platform.isAndroid && await mediaFile.exists()) {
+          await thumbDir.create(recursive: true);
+          final captured = await ThumbnailService.captureVideoThumbnailToFile(
+            source: mediaFile.path,
+            outputPath: thumbFile.path,
+          );
+          if (_disposed || gen != _sessionGeneration) return;
+          if (captured != null) {
+            _thumbnailCache[item.id] = thumbFile;
+            notifyListeners();
+            return;
+          }
+        }
+
         final bytes = await _telegram.downloadDocumentThumbnail(
           channel: channel,
           messageId: item.chunks.first.messageId,
@@ -4430,18 +4457,75 @@ class DriveController extends ChangeNotifier {
             _thumbnailCache[item.id] = null;
             return;
           }
+        } else if (Platform.isAndroid) {
+          if (_viewerActiveCount > 0 || activeTransferCount > 0) {
+            _thumbnailChecked.remove(item.id);
+            return;
+          }
+          final streamUri = await getVideoStreamUri(item);
+          final captured = await ThumbnailService.captureVideoThumbnailToFile(
+            source: streamUri.toString(),
+            outputPath: thumbFile.path,
+          );
+          _streamServer.abortStreamsFor(item.id);
+          if (captured == null) {
+            _thumbnailCache[item.id] = null;
+            return;
+          }
         } else {
           _thumbnailCache[item.id] = null;
           return;
         }
         if (_disposed || gen != _sessionGeneration) return;
         _thumbnailCache[item.id] = thumbFile;
+        _thumbnailRetryCounts.remove(item.id);
         notifyListeners();
       } else {
         _thumbnailCache[item.id] = null;
       }
-    } catch (_) {
-      _thumbnailCache[item.id] = null;
+    } catch (e) {
+      debugPrint('[FerroGram] Thumbnail fetch failed for "${item.name}": $e');
+      final attempts = (_thumbnailRetryCounts[item.id] ?? 0) + 1;
+      _thumbnailRetryCounts[item.id] = attempts;
+      if (attempts <= _maxThumbnailRetries) {
+        // Allow retry on transient network/stream errors instead of caching null forever.
+        _thumbnailChecked.remove(item.id);
+      } else {
+        _thumbnailCache[item.id] = null;
+      }
+    }
+  }
+
+  /// Removes orphaned temp files left behind by cancelled/interrupted shares,
+  /// drops, or thumbnail staging runs older than 24 hours.
+  Future<void> _pruneStaleTempFiles() async {
+    try {
+      final tempDir = await getTemporaryDirectory();
+      final cutoff = DateTime.now().subtract(const Duration(hours: 24));
+      for (final folderName in const [
+        'ferrogram_shares',
+        'ferrogram_drops',
+        'ferrogram_tdlib_staging',
+      ]) {
+        final dir = Directory(p.join(tempDir.path, folderName));
+        if (!await dir.exists()) continue;
+        try {
+          await for (final entity in dir.list(followLinks: false)) {
+            try {
+              final stat = await entity.stat();
+              if (stat.modified.isBefore(cutoff)) {
+                await entity.delete(recursive: true);
+              }
+            } catch (e) {
+              debugPrint('[FerroGram] Failed to delete stale temp entry: $e');
+            }
+          }
+        } catch (e) {
+          debugPrint('[FerroGram] Failed to scan temp dir "$folderName": $e');
+        }
+      }
+    } catch (e) {
+      debugPrint('[FerroGram] Stale temp cleanup skipped: $e');
     }
   }
 

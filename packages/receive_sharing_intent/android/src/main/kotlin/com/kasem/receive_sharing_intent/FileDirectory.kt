@@ -83,33 +83,89 @@ object FileDirectory {
     private fun copyContentUriToCache(context: Context, uri: Uri): String? {
         var targetFile: File? = null
         try {
-            val fileName = context.contentResolver.query(
-                uri,
-                arrayOf("_display_name"),
-                null,
-                null,
-                null
-            )?.use { result ->
-                if (result.moveToFirst()) {
-                    val columnIndex = result.getColumnIndex("_display_name")
-                    if (columnIndex >= 0) result.getString(columnIndex) else null
-                } else {
+            val fileName = try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf("_display_name"),
+                    null,
+                    null,
                     null
+                )?.use { result ->
+                    if (result.moveToFirst()) {
+                        val columnIndex = result.getColumnIndex("_display_name")
+                        if (columnIndex >= 0) result.getString(columnIndex) else null
+                    } else {
+                        null
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            val rawName = fileName
+                ?.let { File(it).name }
+                ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
+                ?.trim()
+                ?.takeUnless { it.isBlank() || it == "." || it == ".." }
+                ?: run {
+                    val mime = try {
+                        context.contentResolver.getType(uri)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+                    if (!ext.isNullOrBlank()) "shared_${System.currentTimeMillis()}.$ext"
+                    else "shared_${System.currentTimeMillis()}"
+                }
+            val shareDir = File(context.cacheDir, "ferrogram_shares/${UUID.randomUUID()}")
+            if (!shareDir.exists() && !shareDir.mkdirs()) {
+                return null
+            }
+            targetFile = File(shareDir, rawName)
+
+            val directStream = try {
+                context.contentResolver.openInputStream(uri)
+            } catch (e: Throwable) {
+                Log.w("FileDirectory", "openInputStream failed for $uri, trying typed asset fd", e)
+                null
+            }
+
+            if (directStream != null) {
+                directStream.use { source ->
+                    FileOutputStream(targetFile).use { output -> source.copyTo(output) }
+                }
+                return targetFile.path
+            }
+
+            // Fallback for virtual documents (e.g. cloud storage providers).
+            val streamTypes = try {
+                context.contentResolver.getStreamTypes(uri, "*/*")
+            } catch (_: Throwable) {
+                null
+            }
+            val streamType = streamTypes?.firstOrNull() ?: run {
+                targetFile.delete()
+                shareDir.delete()
+                return null
+            }
+            val afd = context.contentResolver.openTypedAssetFileDescriptor(uri, streamType, null)
+                ?: run {
+                    targetFile.delete()
+                    shareDir.delete()
+                    return null
+                }
+            afd.use { descriptor ->
+                descriptor.createInputStream().use { source ->
+                    FileOutputStream(targetFile).use { output -> source.copyTo(output) }
                 }
             }
-            val safeName = fileName
-                ?.let { File(it).name }
-                ?.takeUnless { it.isBlank() || it == "." || it == ".." }
-                ?: "shared-file"
-            val input = context.contentResolver.openInputStream(uri) ?: return null
-            targetFile = File(context.cacheDir, "${UUID.randomUUID()}_$safeName")
-            input.use { source ->
-                FileOutputStream(targetFile).use { output -> source.copyTo(output) }
-            }
             return targetFile.path
-        } catch (exception: Exception) {
-            targetFile?.delete()
-            Log.e("FileDirectory", "Could not copy shared content URI", exception)
+        } catch (throwable: Throwable) {
+            try {
+                targetFile?.delete()
+                targetFile?.parentFile?.delete()
+            } catch (_: Throwable) {
+            }
+            Log.e("FileDirectory", "Could not copy shared content URI", throwable)
             return null
         }
     }

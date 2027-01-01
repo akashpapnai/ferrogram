@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_lock_screen.dart';
 import '../widgets/ferro_dropdown.dart';
 import '../widgets/ferrogram_logo.dart';
+import '../widgets/sync_conflict_review_sheet.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -984,6 +985,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onTap: controller.busy
                     ? null
                     : controller.pullIndexFromTelegram,
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: Icon(
+                  Icons.sync_problem_rounded,
+                  color: controller.syncConflicts.isNotEmpty
+                      ? theme.colorScheme.error
+                      : null,
+                ),
+                title: const Text('Sync conflicts'),
+                subtitle: Text(
+                  controller.syncConflicts.isEmpty
+                      ? 'No conflicting edits waiting for review.'
+                      : '${controller.syncConflicts.length} '
+                            '${controller.syncConflicts.length == 1 ? 'file needs' : 'files need'} '
+                            'review before syncing resumes.',
+                ),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (controller.syncConflicts.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.error.withValues(
+                            alpha: 0.16,
+                          ),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          '${controller.syncConflicts.length}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.error,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.chevron_right_rounded),
+                  ],
+                ),
+                onTap: () => showSyncConflictReviewSheet(context, controller),
               ),
               const Divider(height: 1),
               ListTile(

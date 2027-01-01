@@ -2,6 +2,73 @@
 
 ## Unreleased
 
+## 1.2.6 - 2027-01-01
+
+### Added
+
+- Added internal long-press drag-and-drop on Android to move single or multiple
+  selected files and folders into folder tiles or ancestor breadcrumbs, with
+  drop-target highlights and edge auto-scrolling.
+- Added a navigable hierarchical folder picker for incoming Android shares,
+  supporting nested folders, breadcrumbs, subfolder counts, **Upload here**,
+  and **New folder** creation inside the currently browsed folder.
+- Added native Android video thumbnail extraction (`MediaMetadataRetriever` on
+  a bounded background thread pool) and upload-time JPEG video thumbnail
+  generation on Android and Linux so Telegram stores server-side thumbnails for
+  all devices.
+- Added **All / Photos / Videos** filter chips, progressive pagination (120
+  items per batch), and multi-select with Move to Trash to the **Photos &
+  videos** timeline.
+
+### Fixed
+
+- Fixed Android crashing when changing the accent theme in Settings by
+  deferring launcher `<activity-alias>` updates until `onStop()`, enabling the
+  target alias before disabling others, and skipping redundant updates.
+- Fixed Android crashing with a TDLib `SIGABRT` when reopening the app after a
+  theme change and minimize by routing all launcher aliases through a zero-UI
+  `LauncherActivity` trampoline to a single `MainActivity` task.
+- Fixed Android crashing or ANRing when sharing files into an already-open
+  FerroGram by copying content URIs and extracting video metadata off the main
+  thread, handling `ClipData` and virtual documents, preserving clean filenames
+  under `ferrogram_shares/`, catching `Throwable` across API levels, queuing
+  overlapping shares instead of dropping them, and preserving shares received
+  while App Lock is active.
+- Fixed video thumbnails not showing in **Photos & videos** on Android, added
+  Android frame-capture fallback (local cache first, then stream URI), and
+  avoided black intro-frame thumbnails on Linux by seeking to ~1 second when
+  capturing frames.
+- Fixed severe mouse marquee selection glitching/oscillation by keeping
+  **Continue Watching** visible during selection, matching selection app bar
+  height to the normal app bar, keeping list-row trailing width constant,
+  isolating marquee overlay repaints via `ValueNotifier`, and locking scroll
+  physics while dragging.
+- Fixed stale temp files left behind by cancelled or interrupted shares, drops,
+  and thumbnail staging by always cleaning share temp files on completion or
+  cancellation and sweeping entries older than 24 hours on startup.
+
+### Improved
+
+- Moved **Sync conflicts** from the Drive sidebar/drawer to **Settings →
+  Multi-device Sync & Backups** using a shared `SyncConflictReviewSheet`, while
+  keeping a subtle conflict count badge on **Settings** when conflicts exist.
+- Added bounded retry (up to 2 attempts) and `debugPrint` diagnostics for
+  transient thumbnail fetch failures instead of permanently caching `null`.
+- Updated `MediaTimelineScreen` to trigger thumbnail fetches post-frame,
+  removed synchronous `existsSync()` checks from `build()`, and added
+  `cacheWidth`, `gaplessPlayback`, and `errorBuilder`.
+- Removed the stale `applicationId` template `TODO` comment in
+  `android/app/build.gradle.kts`.
+
+### Documentation
+
+- Added Android emulator launch and build commands (including AMD Vulkan
+  pinning for hybrid AMD/NVIDIA Linux systems) to `README.md`.
+
+### Packaging
+
+- Updated application, Snap, and MSIX versions to 1.2.6.
+
 ## 1.2.5 - 2027-01-01
 
 ### Added

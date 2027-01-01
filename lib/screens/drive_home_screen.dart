@@ -68,6 +68,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   String? _selectionAnchorId;
   bool _isDragging = false;
   bool _handlingShare = false;
+  final List<List<SharedMediaFile>> _pendingShares = [];
+  bool _internalDragActive = false;
+  Offset? _internalDragGlobalPos;
+  Timer? _internalDragAutoScrollTimer;
   DriveController? _shortcutController;
   int? _publishedShortcutStarCount;
   StreamSubscription<List<SharedMediaFile>>? _shareSub;
@@ -77,7 +81,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   Offset? _marqueeDownLocal;
   Offset? _marqueeStartContent;
   Offset? _marqueeCurrentLocal;
-  Rect? _marqueeRect;
+  final ValueNotifier<Rect?> _marqueeRectNotifier = ValueNotifier<Rect?>(null);
   bool _marqueeActive = false;
   bool _marqueeSuppressTap = false;
   bool _marqueeAdditive = false;
@@ -420,8 +424,30 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
   }
 
   Future<void> _handleIncomingSharedFiles(List<SharedMediaFile> shared) async {
-    if (!mounted || shared.isEmpty || _handlingShare) return;
+    if (!mounted || shared.isEmpty) return;
+    if (_handlingShare) {
+      // Queue incoming shares instead of dropping them while the picker is open.
+      _pendingShares.add(List<SharedMediaFile>.from(shared));
+      return;
+    }
 
+    _handlingShare = true;
+    final queue = <List<SharedMediaFile>>[shared];
+    try {
+      while (mounted && queue.isNotEmpty) {
+        final batch = queue.removeAt(0);
+        await _processSingleShareBatch(batch);
+        if (_pendingShares.isNotEmpty) {
+          queue.addAll(_pendingShares);
+          _pendingShares.clear();
+        }
+      }
+    } finally {
+      _handlingShare = false;
+    }
+  }
+
+  Future<void> _processSingleShareBatch(List<SharedMediaFile> shared) async {
     final filePaths = shared
         .where(
           (s) =>
@@ -434,18 +460,17 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         .toList();
 
     if (filePaths.isEmpty) {
-      await ReceiveSharingIntent.instance.reset();
+      await ReceiveSharingIntent.instance.reset().catchError((Object _) {});
       return;
     }
 
-    _handlingShare = true;
     try {
       final controller = context.read<DriveController>();
       final destination = await _promptShareDestinationFolder(
         controller,
         filePaths,
       );
-      await ReceiveSharingIntent.instance.reset();
+      await ReceiveSharingIntent.instance.reset().catchError((Object _) {});
       if (!mounted || destination == null || !destination.confirmed) return;
 
       final looseFiles = <String>[];
@@ -454,6 +479,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         if (type == FileSystemEntityType.directory) {
           await controller.uploadLocalFolder(
             filePath,
+            parentId: destination.folderId,
+            useCurrentFolder: false,
             onConflict: _promptDuplicateConflict,
           );
         } else if (type == FileSystemEntityType.file) {
@@ -468,8 +495,33 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
           onConflict: _promptDuplicateConflict,
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not upload shared file: $e')),
+        );
+      }
     } finally {
-      _handlingShare = false;
+      // Always clean up copied share temp files (both completed and cancelled).
+      await _cleanupSharedTempFiles(filePaths);
+    }
+  }
+
+  Future<void> _cleanupSharedTempFiles(List<String> paths) async {
+    final marker =
+        '${Platform.pathSeparator}ferrogram_shares${Platform.pathSeparator}';
+    for (final filePath in paths) {
+      try {
+        if (!filePath.contains(marker)) continue;
+        final file = File(filePath);
+        final parent = file.parent;
+        if (await file.exists()) {
+          await file.delete();
+        }
+        if (await parent.exists() && parent.path.contains(marker)) {
+          await parent.delete();
+        }
+      } catch (_) {}
     }
   }
 
@@ -477,110 +529,274 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     DriveController controller,
     List<String> filePaths,
   ) async {
-    final folders = await controller.listAllFolders();
+    var folders = await controller.listAllFolders();
     if (!mounted) return null;
 
     final titleText = filePaths.length == 1
         ? 'Upload "${p.basename(filePaths.first)}"'
         : 'Upload ${filePaths.length} shared files';
 
+    final byId = <String, DriveItem>{for (final f in folders) f.id: f};
+    final childrenByParent = <String?, List<DriveItem>>{};
+    void rebuildIndex(List<DriveItem> source) {
+      byId
+        ..clear()
+        ..addEntries(source.map((f) => MapEntry(f.id, f)));
+      childrenByParent.clear();
+      for (final f in source) {
+        final parentKey = byId.containsKey(f.parentId) ? f.parentId : null;
+        childrenByParent.putIfAbsent(parentKey, () => []).add(f);
+      }
+      for (final list in childrenByParent.values) {
+        list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      }
+    }
+
+    rebuildIndex(folders);
+
+    List<DriveItem> buildPath(String? folderId) {
+      final trail = <DriveItem>[];
+      final seen = <String>{};
+      var cur = folderId;
+      while (cur != null && seen.add(cur)) {
+        final node = byId[cur];
+        if (node == null) break;
+        trail.add(node);
+        cur = node.parentId;
+      }
+      return trail.reversed.toList();
+    }
+
+    String? browsedFolderId = controller.viewingTrash
+        ? null
+        : controller.currentFolderId;
+    if (browsedFolderId != null && !byId.containsKey(browsedFolderId)) {
+      browsedFolderId = null;
+    }
+
     return showDialog<({bool confirmed, String? folderId})>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            Icon(
-              Icons.cloud_upload_outlined,
-              color: Theme.of(ctx).colorScheme.primary,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                titleText,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        content: SizedBox(
-          width: 360,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 340),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final theme = Theme.of(ctx);
+          final trail = buildPath(browsedFolderId);
+          final visibleFolders =
+              childrenByParent[browsedFolderId] ?? const <DriveItem>[];
+          final currentLabel = trail.isEmpty
+              ? 'My Drive (Root)'
+              : trail.last.name;
+
+          return AlertDialog(
+            title: Row(
               children: [
-                Text(
-                  'Choose destination folder in FerroGram:',
-                  style: Theme.of(ctx).textTheme.bodySmall,
+                Icon(
+                  Icons.cloud_upload_outlined,
+                  color: theme.colorScheme.primary,
                 ),
-                const SizedBox(height: 10),
-                Flexible(
-                  child: ListView(
-                    shrinkWrap: true,
-                    children: [
-                      ListTile(
-                        leading: const Icon(Icons.home_outlined),
-                        title: const Text('My Drive (Root)'),
-                        onTap: () => Navigator.pop(ctx, (
-                          confirmed: true,
-                          folderId: null,
-                        )),
-                      ),
-                      for (final folder in folders)
-                        ListTile(
-                          leading: Icon(
-                            Icons.folder_rounded,
-                            color: Theme.of(ctx).colorScheme.primary,
-                          ),
-                          title: Text(
-                            folder.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          onTap: () => Navigator.pop(ctx, (
-                            confirmed: true,
-                            folderId: folder.id,
-                          )),
-                        ),
-                    ],
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    titleText,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
               ],
             ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          OutlinedButton.icon(
-            onPressed: () async {
-              final newName = await showFerroTextInputDialog(
-                context: ctx,
-                title: 'New folder',
-                labelText: 'Folder name',
-                hintText: 'e.g. Shared',
-                confirmLabel: 'Create & upload',
-              );
-              if (newName != null && newName.trim().isNotEmpty) {
-                final created = await controller.createFolder(
-                  newName,
-                  parentId: null,
-                  useCurrentFolder: false,
-                );
-                if (created != null && ctx.mounted) {
-                  Navigator.pop(ctx, (confirmed: true, folderId: created.id));
-                }
-              }
-            },
-            icon: const Icon(Icons.create_new_folder_outlined),
-            label: const Text('New folder'),
-          ),
-        ],
+            content: SizedBox(
+              width: 380,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 380),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        if (browsedFolderId != null)
+                          IconButton(
+                            tooltip: 'Up one folder',
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                            onPressed: () {
+                              final parent = byId[browsedFolderId]?.parentId;
+                              setDialogState(() {
+                                browsedFolderId =
+                                    byId.containsKey(parent) ? parent : null;
+                              });
+                            },
+                          ),
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: browsedFolderId == null
+                                      ? null
+                                      : () => setDialogState(
+                                            () => browsedFolderId = null,
+                                          ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 4,
+                                    ),
+                                    child: Text(
+                                      'My Drive',
+                                      style: theme.textTheme.labelMedium
+                                          ?.copyWith(
+                                            color: browsedFolderId == null
+                                                ? theme.colorScheme.primary
+                                                : theme.colorScheme.onSurface
+                                                      .withValues(alpha: 0.7),
+                                            fontWeight: browsedFolderId == null
+                                                ? FontWeight.w700
+                                                : FontWeight.w500,
+                                          ),
+                                    ),
+                                  ),
+                                ),
+                                for (var i = 0; i < trail.length; i++) ...[
+                                  Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 16,
+                                    color: theme.colorScheme.onSurface
+                                        .withValues(alpha: 0.45),
+                                  ),
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(8),
+                                    onTap: i == trail.length - 1
+                                        ? null
+                                        : () => setDialogState(
+                                              () =>
+                                                  browsedFolderId = trail[i].id,
+                                            ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 4,
+                                      ),
+                                      child: Text(
+                                        trail[i].name,
+                                        style: theme.textTheme.labelMedium
+                                            ?.copyWith(
+                                              color: i == trail.length - 1
+                                                  ? theme.colorScheme.primary
+                                                  : theme.colorScheme.onSurface
+                                                        .withValues(alpha: 0.7),
+                                              fontWeight: i == trail.length - 1
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500,
+                                            ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const Divider(height: 12),
+                    Flexible(
+                      child: visibleFolders.isEmpty
+                          ? Padding(
+                              padding: const EdgeInsets.symmetric(
+                                vertical: 20,
+                                horizontal: 8,
+                              ),
+                              child: Text(
+                                'No subfolders in "$currentLabel". Tap "Upload here" to save here.',
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            )
+                          : ListView.builder(
+                              shrinkWrap: true,
+                              itemCount: visibleFolders.length,
+                              itemBuilder: (_, index) {
+                                final folder = visibleFolders[index];
+                                final subCount =
+                                    childrenByParent[folder.id]?.length ?? 0;
+                                return ListTile(
+                                  leading: Icon(
+                                    Icons.folder_rounded,
+                                    color: theme.colorScheme.primary,
+                                  ),
+                                  title: Text(
+                                    folder.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: subCount > 0
+                                      ? Text(
+                                          '$subCount ${subCount == 1 ? 'subfolder' : 'subfolders'}',
+                                          style: theme.textTheme.bodySmall,
+                                        )
+                                      : null,
+                                  trailing: const Icon(
+                                    Icons.chevron_right_rounded,
+                                    size: 20,
+                                  ),
+                                  onTap: () => setDialogState(
+                                    () => browsedFolderId = folder.id,
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final newName = await showFerroTextInputDialog(
+                    context: ctx,
+                    title: 'New folder in $currentLabel',
+                    labelText: 'Folder name',
+                    hintText: 'e.g. Shared',
+                    confirmLabel: 'Create',
+                  );
+                  if (newName != null && newName.trim().isNotEmpty) {
+                    final created = await controller.createFolder(
+                      newName,
+                      parentId: browsedFolderId,
+                      useCurrentFolder: false,
+                    );
+                    if (created != null && ctx.mounted) {
+                      folders = [...folders, created];
+                      rebuildIndex(folders);
+                      setDialogState(() {
+                        browsedFolderId = created.id;
+                      });
+                    }
+                  }
+                },
+                icon: const Icon(Icons.create_new_folder_outlined),
+                label: const Text('New folder'),
+              ),
+              FilledButton.icon(
+                onPressed: () => Navigator.pop(ctx, (
+                  confirmed: true,
+                  folderId: browsedFolderId,
+                )),
+                icon: const Icon(Icons.upload_rounded, size: 18),
+                label: const Text('Upload here'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -600,7 +816,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
     _shareSub?.cancel();
     _marqueeAutoScrollTimer?.cancel();
+    _internalDragAutoScrollTimer?.cancel();
     _marqueeSuppressTapTimer?.cancel();
+    _marqueeRectNotifier.dispose();
     _itemsScrollCtrl.dispose();
     _searchCtrl.dispose();
     _searchFocusNode.dispose();
@@ -1600,15 +1818,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     );
   }
 
-  void _openSyncConflicts(DriveController controller) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      constraints: const BoxConstraints(maxWidth: 720),
-      builder: (_) => _SyncConflictReviewSheet(controller: controller),
-    );
-  }
-
   void _openSettings() {
     Navigator.push(
       context,
@@ -2602,13 +2811,13 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     const tealAccent = Color(0xFF2AB7A9);
 
     return PreferredSize(
-      preferredSize: const Size.fromHeight(72),
+      preferredSize: Size.fromHeight(isWide ? 68 : 72),
       child: SafeArea(
         bottom: false,
         child: Padding(
           padding: EdgeInsets.fromLTRB(
             isWide ? 18 : 12,
-            10,
+            isWide ? 8 : 10,
             isWide ? 18 : 12,
             6,
           ),
@@ -3044,16 +3253,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 ),
                 _buildNavItem(
                   theme: theme,
-                  icon: Icons.sync_problem_rounded,
-                  label: 'Sync conflicts',
-                  badgeCount: controller.syncConflicts.length,
-                  onTap: () {
-                    if (!isWide) Navigator.pop(context);
-                    _openSyncConflicts(controller);
-                  },
-                ),
-                _buildNavItem(
-                  theme: theme,
                   icon: Icons.star_rounded,
                   label: 'Starred',
                   badgeCount: controller.starredCount,
@@ -3099,6 +3298,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   theme: theme,
                   icon: Icons.settings_rounded,
                   label: 'Settings',
+                  badgeCount: controller.syncConflicts.length,
                   onTap: () {
                     if (!isWide) Navigator.pop(context);
                     _openSettings();
@@ -3668,7 +3868,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
               itemBuilder: (context, index) {
                 final crumb = crumbs[index];
                 final isLast = index == crumbs.length - 1;
-                return Center(
+                final targetFolderId = crumb.id;
+                final chip = Center(
                   child: InkWell(
                     borderRadius: BorderRadius.circular(10),
                     onTap: isLast
@@ -3701,6 +3902,45 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                       ),
                     ),
                   ),
+                );
+                if (isLast || controller.viewingTrash) return chip;
+                return DragTarget<List<DriveItem>>(
+                  onWillAcceptWithDetails: (details) {
+                    final data = details.data;
+                    if (data.isEmpty) return false;
+                    if (targetFolderId != null &&
+                        data.any((d) => d.id == targetFolderId)) {
+                      return false;
+                    }
+                    if (data.every((d) => d.parentId == targetFolderId)) {
+                      return false;
+                    }
+                    return true;
+                  },
+                  onAcceptWithDetails: (details) {
+                    unawaited(
+                      controller.moveItems(details.data, targetFolderId),
+                    );
+                    if (_selectionMode) _clearSelection();
+                  },
+                  builder: (context, candidateData, _) {
+                    final hovering = candidateData.isNotEmpty;
+                    if (!hovering) return chip;
+                    return Container(
+                      margin: const EdgeInsets.symmetric(vertical: 6),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primary.withValues(
+                          alpha: 0.16,
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: theme.colorScheme.primary,
+                          width: 1.5,
+                        ),
+                      ),
+                      child: chip,
+                    );
+                  },
                 );
               },
             ),
@@ -3846,6 +4086,67 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     }
   }
 
+  void _stopInternalDragAutoScroll() {
+    _internalDragAutoScrollTimer?.cancel();
+    _internalDragAutoScrollTimer = null;
+  }
+
+  void _syncInternalDragAutoScroll() {
+    final globalPos = _internalDragGlobalPos;
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    if (!_internalDragActive ||
+        globalPos == null ||
+        containerBox == null ||
+        !containerBox.hasSize ||
+        !_itemsScrollCtrl.hasClients) {
+      _stopInternalDragAutoScroll();
+      return;
+    }
+    final local = containerBox.globalToLocal(globalPos);
+    const edgePx = 56.0;
+    final h = containerBox.size.height;
+    final nearEdge = local.dy < edgePx || local.dy > h - edgePx;
+    if (!nearEdge) {
+      _stopInternalDragAutoScroll();
+      return;
+    }
+    _internalDragAutoScrollTimer ??= Timer.periodic(
+      const Duration(milliseconds: 16),
+      (_) {
+        if (!mounted || !_internalDragActive || !_itemsScrollCtrl.hasClients) {
+          _stopInternalDragAutoScroll();
+          return;
+        }
+        final box =
+            _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+        final g = _internalDragGlobalPos;
+        if (box == null || !box.hasSize || g == null) return;
+        final cur = box.globalToLocal(g);
+        final height = box.size.height;
+        double delta = 0;
+        if (cur.dy < edgePx) {
+          delta = -12.0 * ((edgePx - cur.dy) / edgePx).clamp(0.15, 1.4);
+        } else if (cur.dy > height - edgePx) {
+          delta =
+              12.0 * ((cur.dy - (height - edgePx)) / edgePx).clamp(0.15, 1.4);
+        }
+        if (delta == 0) {
+          _stopInternalDragAutoScroll();
+          return;
+        }
+        final pos = _itemsScrollCtrl.position;
+        final target = (pos.pixels + delta).clamp(
+          pos.minScrollExtent,
+          pos.maxScrollExtent,
+        );
+        if (target != pos.pixels) {
+          _itemsScrollCtrl.jumpTo(target);
+        }
+      },
+    );
+  }
+
   void _stopMarqueeAutoScroll() {
     _marqueeAutoScrollTimer?.cancel();
     _marqueeAutoScrollTimer = null;
@@ -3944,17 +4245,23 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       }
     }
 
-    setState(() {
-      _marqueeRect = visualRect;
-      _selectedIds
-        ..clear()
-        ..addAll(nextSelected);
-      if (nextSelected.isNotEmpty) {
-        _selectionAnchorId ??= nextSelected.first;
-      } else {
-        _selectionAnchorId = null;
-      }
-    });
+    final selectionChanged =
+        nextSelected.length != _selectedIds.length ||
+        !nextSelected.every(_selectedIds.contains);
+
+    _marqueeRectNotifier.value = visualRect;
+    if (selectionChanged) {
+      setState(() {
+        _selectedIds
+          ..clear()
+          ..addAll(nextSelected);
+        if (nextSelected.isNotEmpty) {
+          _selectionAnchorId ??= nextSelected.first;
+        } else {
+          _selectionAnchorId = null;
+        }
+      });
+    }
   }
 
   void _syncMarqueeAutoScroll(DriveController controller) {
@@ -3976,11 +4283,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         _marqueeAdditive = false;
         _marqueeBaseSelection = <String>{};
         _marqueeItemRects.clear();
+        _marqueeRectNotifier.value = null;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && _marqueeActive) {
             setState(() {
               _marqueeActive = false;
-              _marqueeRect = null;
             });
           }
         });
@@ -4063,7 +4370,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         : <String>{};
     _marqueeItemRects.clear();
     _marqueeActive = false;
-    _marqueeRect = null;
+    _marqueeRectNotifier.value = null;
     _marqueeSuppressTap = false;
   }
 
@@ -4079,13 +4386,20 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       return;
     }
 
-    _marqueeCurrentLocal = event.localPosition;
+    final containerBox =
+        _itemsAreaKey.currentContext?.findRenderObject() as RenderBox?;
+    final localPos = (containerBox != null && containerBox.hasSize)
+        ? containerBox.globalToLocal(event.position)
+        : event.localPosition;
+    _marqueeCurrentLocal = localPos;
     if (!_marqueeActive) {
-      final distance = (event.localPosition - _marqueeDownLocal!).distance;
+      final distance = (localPos - _marqueeDownLocal!).distance;
       if (distance < _marqueeDragThreshold) return;
-      _marqueeActive = true;
+      setState(() => _marqueeActive = true);
       _marqueeSuppressTap = true;
-      _keyboardFocusNode.requestFocus();
+      if (!_keyboardFocusNode.hasFocus) {
+        _keyboardFocusNode.requestFocus();
+      }
     }
 
     _updateMarqueeSelection(controller);
@@ -4112,11 +4426,11 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     _marqueeAdditive = false;
     _marqueeBaseSelection = <String>{};
     _marqueeItemRects.clear();
+    _marqueeRectNotifier.value = null;
 
     if (wasActive) {
       setState(() {
         _marqueeActive = false;
-        _marqueeRect = null;
       });
       // Prevent trailing onTap from opening a folder or toggling an item right after dragging.
       _marqueeSuppressTapTimer?.cancel();
@@ -4190,7 +4504,9 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     ];
     final view = CustomScrollView(
       controller: _itemsScrollCtrl,
-      physics: const AlwaysScrollableScrollPhysics(),
+      physics: _marqueeActive
+          ? const NeverScrollableScrollPhysics()
+          : const AlwaysScrollableScrollPhysics(),
       slivers: slivers,
     );
 
@@ -4199,30 +4515,55 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       key: _itemsAreaKey,
       behavior: HitTestBehavior.translucent,
       onPointerDown: (e) => _handleMarqueePointerDown(controller, e),
-      onPointerMove: (e) => _handleMarqueePointerMove(controller, e),
-      onPointerUp: (e) =>
-          _handleMarqueePointerEnd(controller, e.pointer, e.localPosition),
-      onPointerCancel: (e) =>
-          _handleMarqueePointerEnd(controller, e.pointer, e.localPosition),
+      onPointerMove: (e) {
+        if (_internalDragActive) {
+          _internalDragGlobalPos = e.position;
+          _syncInternalDragAutoScroll();
+        }
+        _handleMarqueePointerMove(controller, e);
+      },
+      onPointerUp: (e) {
+        if (_internalDragActive) {
+          _internalDragActive = false;
+          _internalDragGlobalPos = null;
+          _stopInternalDragAutoScroll();
+        }
+        _handleMarqueePointerEnd(controller, e.pointer, e.localPosition);
+      },
+      onPointerCancel: (e) {
+        if (_internalDragActive) {
+          _internalDragActive = false;
+          _internalDragGlobalPos = null;
+          _stopInternalDragAutoScroll();
+        }
+        _handleMarqueePointerEnd(controller, e.pointer, e.localPosition);
+      },
       child: Stack(
         children: [
           view,
-          if (_marqueeActive && _marqueeRect != null)
-            Positioned.fromRect(
-              rect: _marqueeRect!,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: primary.withValues(alpha: 0.16),
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                      color: primary.withValues(alpha: 0.85),
-                      width: 1.5,
+          ValueListenableBuilder<Rect?>(
+            valueListenable: _marqueeRectNotifier,
+            builder: (context, rect, _) {
+              if (!_marqueeActive || rect == null) {
+                return const SizedBox.shrink();
+              }
+              return Positioned.fromRect(
+                rect: rect,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: primary.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(
+                        color: primary.withValues(alpha: 0.85),
+                        width: 1.5,
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
+          ),
         ],
       ),
     );
@@ -4234,7 +4575,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
       controller.searchQuery.isEmpty &&
       controller.activeFilter == DriveFilter.all &&
       controller.activeTag == null &&
-      !_selectionMode &&
       controller.continueWatchingItems.isNotEmpty;
 
   Widget _buildContinueWatchingSection(
@@ -5026,6 +5366,22 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         thumbnailFile: thumb,
         selected: isSelected,
         selectionMode: inSelectionMode,
+        enableInternalDrag: !controller.viewingTrash,
+        onInternalDragChanged: (active) {
+          _internalDragActive = active;
+          if (!active) {
+            _internalDragGlobalPos = null;
+            _stopInternalDragAutoScroll();
+          }
+        },
+        dragItemsBuilder: () =>
+            isSelected && selectedItems.length > 1 ? selectedItems : [item],
+        onDropItems: item.isFolder && !controller.viewingTrash
+            ? (dragged) {
+                unawaited(controller.moveItems(dragged, item.id));
+                if (_selectionMode) _clearSelection();
+              }
+            : null,
         onToggleSelect: () => _toggleSelection(
           item,
           visibleItems: controller.items,
@@ -5123,137 +5479,6 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         },
         onAction: (action) => _handleItemAction(controller, item, action),
       ),
-    );
-  }
-}
-
-class _SyncConflictReviewSheet extends StatelessWidget {
-  const _SyncConflictReviewSheet({required this.controller});
-
-  final DriveController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final conflicts = controller.syncConflicts;
-        return SafeArea(
-          child: SizedBox(
-            height: maxHeight,
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.sync_problem_rounded),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Review sync conflicts',
-                          style: theme.textTheme.titleLarge,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Close',
-                        onPressed: () => Navigator.pop(context),
-                        icon: const Icon(Icons.close_rounded),
-                      ),
-                    ],
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: Text(
-                    'Both devices changed these files independently. Choose a version, or keep both. Sync pauses until every conflict is resolved.',
-                    style: theme.textTheme.bodyMedium,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Expanded(
-                  child: conflicts.isEmpty
-                      ? const Center(
-                          child: Text('There are no sync conflicts to review.'),
-                        )
-                      : ListView(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-                          children: [
-                            for (final conflict in conflicts)
-                              Card(
-                                margin: const EdgeInsets.only(bottom: 12),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        conflict.localItem.name,
-                                        style: theme.textTheme.titleMedium
-                                            ?.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                            ),
-                                      ),
-                                      const SizedBox(height: 8),
-                                      Text(
-                                        'This device · ${FormatUtils.formatDate(conflict.localItem.updatedAt)} · ${FormatUtils.formatBytes(conflict.localItem.size)}',
-                                      ),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        'Other device · ${FormatUtils.formatDate(conflict.remoteItem.updatedAt)} · ${FormatUtils.formatBytes(conflict.remoteItem.size)}',
-                                      ),
-                                      const SizedBox(height: 12),
-                                      Wrap(
-                                        alignment: WrapAlignment.end,
-                                        spacing: 8,
-                                        runSpacing: 4,
-                                        children: [
-                                          TextButton(
-                                            onPressed: () => unawaited(
-                                              controller.resolveSyncConflict(
-                                                conflict,
-                                                SyncConflictResolution
-                                                    .keepLocal,
-                                              ),
-                                            ),
-                                            child: const Text('Keep this copy'),
-                                          ),
-                                          TextButton(
-                                            onPressed: () => unawaited(
-                                              controller.resolveSyncConflict(
-                                                conflict,
-                                                SyncConflictResolution
-                                                    .useRemote,
-                                              ),
-                                            ),
-                                            child: const Text('Use other copy'),
-                                          ),
-                                          FilledButton.tonal(
-                                            onPressed: () => unawaited(
-                                              controller.resolveSyncConflict(
-                                                conflict,
-                                                SyncConflictResolution.keepBoth,
-                                              ),
-                                            ),
-                                            child: const Text('Keep both'),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
 }

@@ -1,9 +1,13 @@
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image/image.dart' as img;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+
+import 'desktop_video_controller.dart';
 
 class GeneratedThumbnail {
   const GeneratedThumbnail({
@@ -21,9 +25,105 @@ class GeneratedThumbnail {
 /// attaching to TDLib `InputDocument` uploads so grids load instantaneously
 /// without downloading full-resolution photos.
 class ThumbnailService {
+  static const MethodChannel _mediaThumbChannel = MethodChannel(
+    'com.ferrogram.ferrogram/media_thumbnail',
+  );
   static const int maxDimension = 320;
   static const int maxBytes = 190 * 1024; // TDLib limit is 200 KB.
   static const int maxSourceBytes = 40 * 1024 * 1024;
+
+  /// Captures a scaled JPEG thumbnail from a local video file or HTTP stream
+  /// URI on Android using native `MediaMetadataRetriever` off the UI thread.
+  /// Returns `(width, height)` on success, or `null` if unavailable/failed.
+  static Future<({int width, int height})?> captureVideoThumbnailToFile({
+    required String source,
+    required String outputPath,
+    int maxSize = maxDimension,
+    int maxOutputBytes = maxBytes,
+  }) async {
+    if (!Platform.isAndroid || source.isEmpty || outputPath.isEmpty) {
+      return null;
+    }
+    try {
+      final res = await _mediaThumbChannel.invokeMapMethod<String, dynamic>(
+        'captureVideoThumbnail',
+        {
+          'source': source,
+          'outputPath': outputPath,
+          'maxSize': maxSize,
+          'maxBytes': maxOutputBytes,
+        },
+      );
+      if (res == null) return null;
+      final width = (res['width'] as num?)?.toInt() ?? 0;
+      final height = (res['height'] as num?)?.toInt() ?? 0;
+      if (width <= 0 || height <= 0) return null;
+      final outFile = File(outputPath);
+      if (!await outFile.exists() || await outFile.length() == 0) return null;
+      return (width: width, height: height);
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Generates a small JPEG thumbnail from a local video file for attaching
+  /// to TDLib uploads so all devices render video thumbnails instantaneously.
+  static Future<GeneratedThumbnail?> generateVideoThumbnailJpeg(
+    String path,
+  ) async {
+    if (!Platform.isAndroid && !Platform.isLinux) return null;
+    File? tempOut;
+    try {
+      final file = File(path);
+      if (!await file.exists()) return null;
+      final tempDir = await getTemporaryDirectory();
+      final stagingDir = Directory(
+        p.join(tempDir.path, 'ferrogram_tdlib_staging'),
+      );
+      await stagingDir.create(recursive: true);
+      tempOut = File(
+        p.join(
+          stagingDir.path,
+          'vthumb_${DateTime.now().microsecondsSinceEpoch}.jpg',
+        ),
+      );
+      var width = maxDimension;
+      var height = maxDimension;
+      if (Platform.isAndroid) {
+        final dims = await captureVideoThumbnailToFile(
+          source: path,
+          outputPath: tempOut.path,
+        );
+        if (dims == null) return null;
+        width = dims.width;
+        height = dims.height;
+      } else {
+        final captured = await DesktopVideoController.captureThumbnail(
+          Uri.file(path),
+          tempOut.path,
+        );
+        if (!captured) return null;
+      }
+      if (!await tempOut.exists()) return null;
+      final bytes = await tempOut.readAsBytes();
+      if (bytes.isEmpty || bytes.length > maxBytes) return null;
+      return GeneratedThumbnail(
+        bytes: bytes,
+        width: width,
+        height: height,
+      );
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        if (tempOut != null && await tempOut.exists()) {
+          await tempOut.delete();
+        }
+      } catch (_) {}
+    }
+  }
 
   static Future<GeneratedThumbnail?> generateJpegFromFile(String path) async {
     try {
