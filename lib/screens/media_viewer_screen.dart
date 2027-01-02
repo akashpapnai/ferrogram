@@ -13,7 +13,10 @@ import '../models/storage_breakdown.dart';
 import '../models/transfer_task.dart';
 import '../services/desktop_video_controller.dart';
 import '../services/format_utils.dart';
+import '../services/image_ocr_service.dart';
 import '../services/media_session_service.dart';
+import '../services/pdf_reading_position_service.dart';
+import '../services/pip_service.dart';
 import '../services/spreadsheet_parser.dart';
 import '../services/subtitle_parser.dart';
 import '../services/text_preview_service.dart';
@@ -145,6 +148,20 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _showPdfSearch = false;
   bool _pdfSearchCaseSensitive = false;
   List<SubtitleCue> _videoSubtitles = const [];
+  List<SubtitleTrackOption> _subtitleTracks = const [];
+  final Map<String, List<SubtitleCue>> _loadedSubtitleCues = {};
+  final Map<String, DriveItem> _sidecarSubtitleItems = {};
+  String? _activeSubtitleTrackId;
+  bool _inPipMode = false;
+  bool _ocrRunning = false;
+  OcrResult? _ocrResult;
+  bool _showOcrOverlay = false;
+  double? _ocrImageAspectRatio;
+  Timer? _ocrHoldTimer;
+  int? _ocrDownPointer;
+  Offset? _ocrDownLocalPos;
+  OcrTextBlock? _selectedOcrBlock;
+  bool _suppressNextImageTap = false;
   final FocusNode _focusNode = FocusNode();
 
   late int _currentIndex;
@@ -171,6 +188,11 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
   bool _isFullscreen = false;
   int? _pdfPage;
   int? _pdfPageCount;
+  int? _resumedPdfPage;
+  Timer? _pdfSaveTimer;
+  Timer? _pdfResumePillTimer;
+  bool _pdfResumeChecked = false;
+  bool _pdfJumpInFlight = false;
   String _stage = 'Preparing…';
   int _received = 0;
   int _total = 0;
@@ -237,6 +259,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     _zoomCtrl.addListener(_onZoomChanged);
     _driveController = context.read<DriveController>()
       ..pauseBackgroundThumbnails();
+    PipService.instance.attachAndroidListener((inPip) {
+      if (mounted && _inPipMode != inPip) {
+        setState(() {
+          _inPipMode = inPip;
+          if (inPip) _showControls = false;
+        });
+      }
+    });
     if (widget.items.isNotEmpty) {
       _loadCurrentItem();
     }
@@ -337,6 +367,9 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     if (_isAudio || _isVideo) {
       unawaited(controller.audioPlayback.pauseIfPlaying());
     }
+    if (_isVideo) {
+      unawaited(_discoverSidecarSubtitles(currentItem, token));
+    }
 
     setState(() {
       _loading = true;
@@ -347,10 +380,28 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       _binaryTextFile = false;
       _pdfPage = null;
       _pdfPageCount = null;
+      _resumedPdfPage = null;
+      _pdfResumeChecked = false;
+      _pdfJumpInFlight = false;
+      _pdfSaveTimer?.cancel();
+      _pdfResumePillTimer?.cancel();
       _showPdfSearch = false;
       _pdfFindCtrl.clear();
       _pdfSearcher.resetTextSearch();
       _videoSubtitles = const [];
+      _subtitleTracks = const [];
+      _loadedSubtitleCues.clear();
+      _sidecarSubtitleItems.clear();
+      _activeSubtitleTrackId = null;
+      _ocrRunning = false;
+      _ocrResult = null;
+      _showOcrOverlay = false;
+      _ocrImageAspectRatio = null;
+      _selectedOcrBlock = null;
+      _ocrHoldTimer?.cancel();
+      _ocrHoldTimer = null;
+      _ocrDownPointer = null;
+      _ocrDownLocalPos = null;
       _previewThumb = controller.getCachedThumbnail(currentItem);
       _total = currentItem.size;
       _stage = _canStreamDirectly
@@ -628,6 +679,220 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
   }
 
+  Future<void> _openPdfTextSheet() async {
+    if (!_pdfCtrl.isReady) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('PDF is still loading…')),
+      );
+      return;
+    }
+    final doc = _pdfCtrl.document;
+    final pageCount = doc.pages.length;
+    if (pageCount == 0) return;
+    final initialPage = (_pdfPage ?? 1).clamp(1, pageCount);
+
+    Future<String> loadPageText(int pageNumber) async {
+      try {
+        final raw = await doc.pages[pageNumber - 1].loadText();
+        return (raw?.fullText ?? '').trim();
+      } catch (_) {
+        return '';
+      }
+    }
+
+    Future<({String text, bool truncated})> loadAllPagesText() async {
+      const maxPages = 100;
+      const maxChars = 500 * 1024;
+      final limit = pageCount < maxPages ? pageCount : maxPages;
+      final buf = StringBuffer();
+      var truncated = pageCount > maxPages;
+      for (var p = 1; p <= limit; p++) {
+        final pageText = await loadPageText(p);
+        if (pageText.isNotEmpty) {
+          if (buf.isNotEmpty) buf.write('\n\n--- Page $p ---\n\n');
+          buf.write(pageText);
+        }
+        if (buf.length >= maxChars) {
+          truncated = true;
+          break;
+        }
+      }
+      final result = buf.toString();
+      return (
+        text: result.length > maxChars ? result.substring(0, maxChars) : result,
+        truncated: truncated,
+      );
+    }
+
+    if (!mounted) return;
+    var showAll = false;
+    var loadingAll = false;
+    var requestedInitial = false;
+    String? pageText;
+    String? allText;
+    var allTruncated = false;
+
+    final initialFuture = loadPageText(initialPage);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final theme = Theme.of(ctx);
+          final activeText = showAll ? (allText ?? '') : (pageText ?? '');
+          final isLoading = showAll ? loadingAll : pageText == null;
+
+          if (!requestedInitial) {
+            requestedInitial = true;
+            initialFuture.then((value) {
+              if (!ctx.mounted) return;
+              setSheetState(() => pageText = value);
+            });
+          }
+
+          return SafeArea(
+            child: DraggableScrollableSheet(
+              initialChildSize: 0.62,
+              minChildSize: 0.35,
+              maxChildSize: 0.92,
+              expand: false,
+              builder: (ctx, scrollCtrl) => Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'Copy text from PDF',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const Spacer(),
+                        FilledButton.icon(
+                          onPressed: isLoading || activeText.isEmpty
+                              ? null
+                              : () {
+                                  Clipboard.setData(
+                                    ClipboardData(text: activeText),
+                                  );
+                                  Navigator.pop(ctx);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        showAll
+                                            ? 'Copied text from PDF.'
+                                            : 'Copied page $initialPage text.',
+                                      ),
+                                    ),
+                                  );
+                                },
+                          icon: const Icon(Icons.copy_rounded, size: 16),
+                          label: Text(showAll ? 'Copy all' : 'Copy page'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        ChoiceChip(
+                          label: Text('Page $initialPage'),
+                          selected: !showAll,
+                          onSelected: (_) =>
+                              setSheetState(() => showAll = false),
+                        ),
+                        ChoiceChip(
+                          label: Text(
+                            pageCount == 1
+                                ? 'All pages'
+                                : 'All pages ($pageCount)',
+                          ),
+                          selected: showAll,
+                          onSelected: (_) async {
+                            setSheetState(() => showAll = true);
+                            if (allText == null && !loadingAll) {
+                              setSheetState(() => loadingAll = true);
+                              final res = await loadAllPagesText();
+                              if (!ctx.mounted) return;
+                              setSheetState(() {
+                                allText = res.text;
+                                allTruncated = res.truncated;
+                                loadingAll = false;
+                              });
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                    if (showAll && allTruncated) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Showing first portion of a large PDF (up to 100 pages / 500 KB).',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurface.withValues(
+                            alpha: 0.65,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: theme.colorScheme.outline.withValues(
+                              alpha: 0.25,
+                            ),
+                          ),
+                        ),
+                        child: isLoading
+                            ? const Center(
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.5,
+                                ),
+                              )
+                            : activeText.isEmpty
+                            ? Center(
+                                child: Text(
+                                  'No selectable text found on ${showAll ? 'this PDF' : 'page $initialPage'}.',
+                                  textAlign: TextAlign.center,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    color: theme.colorScheme.onSurface
+                                        .withValues(alpha: 0.65),
+                                  ),
+                                ),
+                              )
+                            : SingleChildScrollView(
+                                controller: scrollCtrl,
+                                child: SelectableText(
+                                  activeText,
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   void _onPdfSearchChanged() {
     if (mounted) setState(() {});
   }
@@ -689,7 +954,16 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
       if (path == null || path.isEmpty) return;
       final cues = await SubtitleParser.parseFile(File(path));
       if (!mounted) return;
-      setState(() => _videoSubtitles = cues);
+      final trackId = 'local:${files.first.name}';
+      setState(() {
+        _loadedSubtitleCues[trackId] = cues;
+        _subtitleTracks = [
+          ..._subtitleTracks.where((t) => t.id != trackId),
+          SubtitleTrackOption(id: trackId, label: files.first.name),
+        ];
+        _activeSubtitleTrackId = trackId;
+        _videoSubtitles = cues;
+      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -705,6 +979,410 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         context,
       ).showSnackBar(SnackBar(content: Text('Could not load subtitles: $e')));
     }
+  }
+
+  Future<void> _discoverSidecarSubtitles(DriveItem video, int token) async {
+    final controller = _driveController;
+    if (controller == null) return;
+    try {
+      final siblings = await controller.listSiblingItems(video.parentId);
+      if (!mounted || token != _loadToken) return;
+      final videoStem = SubtitleParser.stemOf(video.name);
+      final matches = <DriveItem>[];
+      for (final sibling in siblings) {
+        if (!sibling.isFile || sibling.id == video.id) continue;
+        if (!SubtitleParser.isSubtitleFileName(sibling.name)) continue;
+        final subStem = SubtitleParser.stemOf(sibling.name);
+        if (subStem == videoStem || subStem.startsWith('$videoStem.')) {
+          matches.add(sibling);
+        }
+      }
+      if (matches.isEmpty) return;
+
+      // Prefer exact match (movie.srt), then alphabetical language variants.
+      matches.sort((a, b) {
+        final aExact = SubtitleParser.stemOf(a.name) == videoStem ? 0 : 1;
+        final bExact = SubtitleParser.stemOf(b.name) == videoStem ? 0 : 1;
+        if (aExact != bExact) return aExact.compareTo(bExact);
+        return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      });
+
+      final tracks = <SubtitleTrackOption>[];
+      for (final sub in matches) {
+        final subStem = SubtitleParser.stemOf(sub.name);
+        final suffix = subStem.length > videoStem.length + 1
+            ? subStem.substring(videoStem.length + 1).toUpperCase()
+            : 'Default';
+        final ext = sub.name.contains('.')
+            ? sub.name.split('.').last.toUpperCase()
+            : 'SUB';
+        final id = 'drive:${sub.id}';
+        _sidecarSubtitleItems[id] = sub;
+        tracks.add(SubtitleTrackOption(id: id, label: '$suffix ($ext)'));
+      }
+
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _subtitleTracks = [
+          ...tracks,
+          ..._subtitleTracks.where((t) => t.id.startsWith('local:')),
+        ];
+      });
+
+      // Automatically load the best matching sidecar track in the background.
+      if (_activeSubtitleTrackId == null && tracks.isNotEmpty) {
+        await _selectSubtitleTrack(tracks.first.id, token: token);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _selectSubtitleTrack(String? trackId, {int? token}) async {
+    final activeToken = token ?? _loadToken;
+    if (trackId == null) {
+      if (mounted && activeToken == _loadToken) {
+        setState(() {
+          _activeSubtitleTrackId = null;
+          _videoSubtitles = const [];
+        });
+      }
+      return;
+    }
+
+    final cached = _loadedSubtitleCues[trackId];
+    if (cached != null) {
+      if (mounted && activeToken == _loadToken) {
+        setState(() {
+          _activeSubtitleTrackId = trackId;
+          _videoSubtitles = cached;
+        });
+      }
+      return;
+    }
+
+    final subItem = _sidecarSubtitleItems[trackId];
+    final controller = _driveController;
+    if (subItem == null || controller == null) return;
+    try {
+      final file = await controller.downloadItemToCache(subItem);
+      final cues = await SubtitleParser.parseFile(file);
+      if (!mounted || activeToken != _loadToken) return;
+      setState(() {
+        _loadedSubtitleCues[trackId] = cues;
+        _activeSubtitleTrackId = trackId;
+        _videoSubtitles = cues;
+      });
+    } catch (e) {
+      if (!mounted || activeToken != _loadToken) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not load subtitle "${subItem.name}": $e')),
+      );
+    }
+  }
+
+  void _cancelOcrHoldTimer() {
+    _ocrHoldTimer?.cancel();
+    _ocrHoldTimer = null;
+    _ocrDownPointer = null;
+    _ocrDownLocalPos = null;
+  }
+
+  void _onImagePointerDown(
+    PointerDownEvent event,
+    Size viewportSize,
+  ) {
+    if (_isVideo || _isAudio || _isStandaloneDoc || _ocrRunning) return;
+    if (_ocrDownPointer != null) {
+      // Multi-touch (pinch zoom) cancels long-press OCR immediately.
+      _cancelOcrHoldTimer();
+      return;
+    }
+    if (event.buttons != 0 && (event.buttons & 1) == 0) return;
+
+    _ocrDownPointer = event.pointer;
+    _ocrDownLocalPos = event.localPosition;
+    _ocrHoldTimer?.cancel();
+    _ocrHoldTimer = Timer(const Duration(milliseconds: 750), () {
+      if (!mounted || _ocrDownPointer != event.pointer) return;
+      final pressPos = _ocrDownLocalPos;
+      _ocrDownPointer = null;
+      _ocrDownLocalPos = null;
+      _suppressNextImageTap = true;
+      unawaited(HapticFeedback.mediumImpact());
+      unawaited(
+        _runLongPressOcrAt(pressPos, viewportSize),
+      );
+    });
+  }
+
+  void _onImagePointerMove(PointerMoveEvent event) {
+    if (event.pointer != _ocrDownPointer || _ocrDownLocalPos == null) return;
+    if ((event.localPosition - _ocrDownLocalPos!).distance > 14.0) {
+      _cancelOcrHoldTimer();
+    }
+  }
+
+  void _onImagePointerUpOrCancel(PointerEvent event) {
+    if (event.pointer == _ocrDownPointer) {
+      _cancelOcrHoldTimer();
+    }
+  }
+
+  Offset? _normalizedPointOnImage(
+    Offset viewportPoint,
+    Size viewportSize,
+    double aspectRatio,
+  ) {
+    if (viewportSize.width <= 0 ||
+        viewportSize.height <= 0 ||
+        aspectRatio <= 0) {
+      return null;
+    }
+    // Invert the InteractiveViewer transform first.
+    final inverted = Matrix4.tryInvert(_zoomCtrl.value);
+    final scenePoint = inverted == null
+        ? viewportPoint
+        : MatrixUtils.transformPoint(inverted, viewportPoint);
+
+    // Compute the BoxFit.contain destination rect inside the viewport.
+    final viewportRatio = viewportSize.width / viewportSize.height;
+    final double imgW;
+    final double imgH;
+    if (aspectRatio > viewportRatio) {
+      imgW = viewportSize.width;
+      imgH = imgW / aspectRatio;
+    } else {
+      imgH = viewportSize.height;
+      imgW = imgH * aspectRatio;
+    }
+    final left = (viewportSize.width - imgW) / 2;
+    final top = (viewportSize.height - imgH) / 2;
+    final nx = (scenePoint.dx - left) / imgW;
+    final ny = (scenePoint.dy - top) / imgH;
+    if (nx < -0.05 || nx > 1.05 || ny < -0.05 || ny > 1.05) return null;
+    return Offset(nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0));
+  }
+
+  OcrTextBlock? _findBlockNear(List<OcrTextBlock> blocks, Offset? normalized) {
+    if (normalized == null || blocks.isEmpty) return null;
+    // Exact hit first.
+    for (final block in blocks) {
+      if (block.normalizedRect.contains(normalized)) return block;
+    }
+    // Slightly forgiving hit margin for finger/touch accuracy.
+    const pad = 0.035;
+    OcrTextBlock? closest;
+    var bestDist = double.infinity;
+    for (final block in blocks) {
+      final inflated = Rect.fromLTRB(
+        block.normalizedRect.left - pad,
+        block.normalizedRect.top - pad,
+        block.normalizedRect.right + pad,
+        block.normalizedRect.bottom + pad,
+      );
+      if (inflated.contains(normalized)) {
+        final d = (block.normalizedRect.center - normalized).distance;
+        if (d < bestDist) {
+          bestDist = d;
+          closest = block;
+        }
+      }
+    }
+    return closest;
+  }
+
+  Future<void> _runLongPressOcrAt(
+    Offset? viewportPoint,
+    Size viewportSize,
+  ) async {
+    final file = _cachedFile;
+    if (_ocrRunning ||
+        file == null ||
+        _isVideo ||
+        _isAudio ||
+        _isStandaloneDoc) {
+      return;
+    }
+
+    OcrResult? result = _ocrResult;
+    double? ratio = _ocrImageAspectRatio;
+
+    if (result == null) {
+      setState(() => _ocrRunning = true);
+      try {
+        if (ratio == null) {
+          try {
+            final bytes = await file.readAsBytes();
+            final decoded = await decodeImageFromList(bytes);
+            if (decoded.height > 0) {
+              ratio = decoded.width / decoded.height;
+            }
+            decoded.dispose();
+          } catch (_) {}
+        }
+        result = await ImageOcrService.recognizeFile(file);
+        if (!mounted) return;
+        if (result.isUnavailable) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(result.unavailableMessage!)),
+          );
+          return;
+        }
+        if (!result.hasText) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No text detected in this image.')),
+          );
+          return;
+        }
+      } finally {
+        if (mounted) setState(() => _ocrRunning = false);
+      }
+    }
+
+    if (!mounted) return;
+    final normPt = (viewportPoint != null && ratio != null)
+        ? _normalizedPointOnImage(viewportPoint, viewportSize, ratio)
+        : null;
+    final hitBlock = _findBlockNear(result.blocks, normPt);
+
+    setState(() {
+      _ocrResult = result;
+      _ocrImageAspectRatio = ratio;
+      _showOcrOverlay = true;
+      _selectedOcrBlock = hitBlock;
+    });
+
+    if (hitBlock == null) {
+      _showExtractedTextSheet(result);
+    }
+  }
+
+  void _showExtractedTextSheet(OcrResult result) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final theme = Theme.of(ctx);
+          return SafeArea(
+            child: DraggableScrollableSheet(
+              initialChildSize: 0.45,
+              minChildSize: 0.28,
+              maxChildSize: 0.85,
+              expand: false,
+              builder: (ctx, scrollCtrl) => Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          'Extracted text',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (result.blocks.isNotEmpty)
+                          IconButton(
+                            tooltip: _showOcrOverlay
+                                ? 'Hide highlights on image'
+                                : 'Highlight text on image',
+                            icon: Icon(
+                              _showOcrOverlay
+                                  ? Icons.visibility_rounded
+                                  : Icons.visibility_off_outlined,
+                              size: 20,
+                            ),
+                            onPressed: () {
+                              setState(
+                                () => _showOcrOverlay = !_showOcrOverlay,
+                              );
+                              setSheetState(() {});
+                            },
+                          ),
+                        FilledButton.icon(
+                          onPressed: () {
+                            Clipboard.setData(
+                              ClipboardData(text: result.fullText),
+                            );
+                            Navigator.pop(ctx);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Copied text from image.'),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.copy_rounded, size: 16),
+                          label: const Text('Copy all'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Select any text below, or tap highlighted lines directly on the image.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurface.withValues(
+                          alpha: 0.65,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Expanded(
+                      child: Container(
+                        padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest
+                              .withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: theme.colorScheme.outline.withValues(
+                              alpha: 0.25,
+                            ),
+                          ),
+                        ),
+                        child: SingleChildScrollView(
+                          controller: scrollCtrl,
+                          child: SelectableText(
+                            result.fullText,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              height: 1.5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _togglePip() async {
+    double ratio = 16 / 9;
+    final dvc = _desktopVideoCtrl;
+    final vp = _videoCtrl;
+    if (dvc != null && dvc.aspectRatio > 0) {
+      ratio = dvc.aspectRatio;
+    } else if (vp != null && vp.value.isInitialized && vp.value.aspectRatio > 0) {
+      ratio = vp.value.aspectRatio;
+    }
+    await PipService.instance.toggle(
+      aspectRatio: ratio,
+      onDesktopPipChanged: (inPip) {
+        if (mounted) {
+          setState(() {
+            _inPipMode = inPip;
+            _showControls = !inPip;
+          });
+        }
+      },
+    );
   }
 
   Future<void> _playAudioInMiniPlayer() async {
@@ -866,8 +1544,66 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
     }
   }
 
+  void _scheduleSavePdfPage(int page, int pageCount) {
+    final itemId = _item.id;
+    _pdfSaveTimer?.cancel();
+    _pdfSaveTimer = Timer(const Duration(milliseconds: 450), () {
+      unawaited(
+        PdfReadingPositionService.instance.savePage(
+          itemId: itemId,
+          page: page,
+          pageCount: pageCount,
+        ),
+      );
+    });
+  }
+
+  Future<void> _maybeRestorePdfPage(int pageCount) async {
+    if (_pdfResumeChecked || pageCount < 2) return;
+    _pdfResumeChecked = true;
+    final itemId = _item.id;
+    final saved = await PdfReadingPositionService.instance.getPage(
+      itemId,
+      pageCount: pageCount,
+    );
+    if (!mounted || saved == null || _item.id != itemId || !_pdfCtrl.isReady) {
+      return;
+    }
+    _pdfJumpInFlight = true;
+    try {
+      await _pdfCtrl.goToPage(pageNumber: saved);
+      if (!mounted) return;
+      setState(() {
+        _pdfPage = saved;
+        _resumedPdfPage = saved;
+      });
+      _pdfResumePillTimer?.cancel();
+      _pdfResumePillTimer = Timer(const Duration(seconds: 5), () {
+        if (mounted && _resumedPdfPage == saved) {
+          setState(() => _resumedPdfPage = null);
+        }
+      });
+    } finally {
+      _pdfJumpInFlight = false;
+    }
+  }
+
   @override
   void dispose() {
+    _cancelOcrHoldTimer();
+    _pdfSaveTimer?.cancel();
+    _pdfResumePillTimer?.cancel();
+    if (_isPdf && _pdfPage != null && _pdfPageCount != null) {
+      unawaited(
+        PdfReadingPositionService.instance.savePage(
+          itemId: _item.id,
+          page: _pdfPage!,
+          pageCount: _pdfPageCount!,
+        ),
+      );
+    }
+    PipService.instance.detachAndroidListener();
+    unawaited(PipService.instance.exitDesktopIfActive());
     unawaited(MediaSessionService.instance.clear(_videoSessionOwner));
     if (_isFullscreen && (Platform.isAndroid || Platform.isIOS)) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
@@ -940,51 +1676,79 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           backgroundColor: const Color(0xFF090C10),
           extendBodyBehindAppBar:
               !_loading && _error == null && !_isStandaloneDoc,
-          appBar:
-              (_isFullscreen ||
-                  (_isVideo && !_loading && _error == null && !_showControls))
+          appBar: (_isFullscreen || _inPipMode)
               ? null
-              : AppBar(
-                  backgroundColor: const Color(0xB8090C10),
-                  foregroundColor: Colors.white,
-                  iconTheme: const IconThemeData(color: Colors.white),
-                  title: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        item.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white,
+              : PreferredSize(
+                  preferredSize: const Size.fromHeight(kToolbarHeight),
+                  child: Builder(
+                    builder: (context) {
+                      final visible =
+                          _isAudio ||
+                          _isStandaloneDoc ||
+                          _loading ||
+                          _error != null ||
+                          _showControls;
+                      return IgnorePointer(
+                        ignoring: !visible,
+                        child: AnimatedSlide(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          offset: visible ? Offset.zero : const Offset(0, -0.2),
+                          child: AnimatedOpacity(
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            opacity: visible ? 1.0 : 0.0,
+                            child: AppBar(
+                              backgroundColor: const Color(0xB8090C10),
+                              foregroundColor: Colors.white,
+                              iconTheme: const IconThemeData(
+                                color: Colors.white,
+                              ),
+                              title: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    item.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                  Text(
+                                    '$countText${FormatUtils.formatBytes(item.size)}'
+                                    '${_isStreaming ? ' · Streaming' : ''}'
+                                    '${item.encrypted ? ' · AES-256-GCM' : ''}',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: Colors.white.withValues(
+                                        alpha: 0.68,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              actions: [
+                                IconButton(
+                                  tooltip: 'Save to device',
+                                  onPressed: () => widget.onDownload(item),
+                                  icon: const Icon(Icons.download_rounded),
+                                ),
+                                IconButton(
+                                  tooltip: 'Details',
+                                  onPressed: () => widget.onShowDetails(item),
+                                  icon: const Icon(Icons.info_outline_rounded),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                            ),
+                          ),
                         ),
-                      ),
-                      Text(
-                        '$countText${FormatUtils.formatBytes(item.size)}'
-                        '${_isStreaming ? ' · Streaming' : ''}'
-                        '${item.encrypted ? ' · AES-256-GCM' : ''}',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: Colors.white.withValues(alpha: 0.68),
-                        ),
-                      ),
-                    ],
+                      );
+                    },
                   ),
-                  actions: [
-                    IconButton(
-                      tooltip: 'Save to device',
-                      onPressed: () => widget.onDownload(item),
-                      icon: const Icon(Icons.download_rounded),
-                    ),
-                    IconButton(
-                      tooltip: 'Details',
-                      onPressed: () => widget.onShowDetails(item),
-                      icon: const Icon(Icons.info_outline_rounded),
-                    ),
-                    const SizedBox(width: 4),
-                  ],
                 ),
           body: GestureDetector(
             behavior: HitTestBehavior.translucent,
@@ -1106,36 +1870,42 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
                           ),
                         ),
                 ),
-                if (_hasPrev && !_isFullscreen)
+                if (_hasPrev && !_isFullscreen && !_inPipMode)
                   Positioned(
                     left: 12,
                     top: 0,
                     bottom: 0,
                     child: Center(
-                      child: AnimatedOpacity(
-                        opacity: _showControls ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 180),
-                        child: _navButton(
-                          icon: Icons.chevron_left_rounded,
-                          tooltip: 'Previous',
-                          onPressed: () => _goToIndex(_currentIndex - 1),
+                      child: IgnorePointer(
+                        ignoring: !_showControls,
+                        child: AnimatedOpacity(
+                          opacity: _showControls ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 180),
+                          child: _navButton(
+                            icon: Icons.chevron_left_rounded,
+                            tooltip: 'Previous',
+                            onPressed: () => _goToIndex(_currentIndex - 1),
+                          ),
                         ),
                       ),
                     ),
                   ),
-                if (_hasNext && !_isFullscreen)
+                if (_hasNext && !_isFullscreen && !_inPipMode)
                   Positioned(
                     right: 12,
                     top: 0,
                     bottom: 0,
                     child: Center(
-                      child: AnimatedOpacity(
-                        opacity: _showControls ? 1.0 : 0.0,
-                        duration: const Duration(milliseconds: 180),
-                        child: _navButton(
-                          icon: Icons.chevron_right_rounded,
-                          tooltip: 'Next',
-                          onPressed: () => _goToIndex(_currentIndex + 1),
+                      child: IgnorePointer(
+                        ignoring: !_showControls,
+                        child: AnimatedOpacity(
+                          opacity: _showControls ? 1.0 : 0.0,
+                          duration: const Duration(milliseconds: 180),
+                          child: _navButton(
+                            icon: Icons.chevron_right_rounded,
+                            tooltip: 'Next',
+                            onPressed: () => _goToIndex(_currentIndex + 1),
+                          ),
                         ),
                       ),
                     ),
@@ -1487,15 +2257,21 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         },
         onViewerReady: (doc, _) {
           if (mounted) {
+            final count = doc.pages.length;
             setState(() {
-              _pdfPageCount = doc.pages.length;
+              _pdfPageCount = count;
               _pdfPage = 1;
             });
+            unawaited(_maybeRestorePdfPage(count));
           }
         },
         onPageChanged: (pageNumber) {
           if (mounted && pageNumber != null) {
             setState(() => _pdfPage = pageNumber);
+            final count = _pdfPageCount;
+            if (!_pdfJumpInFlight && count != null && count >= 2) {
+              _scheduleSavePdfPage(pageNumber, count);
+            }
           }
         },
       );
@@ -1561,11 +2337,85 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
             Positioned(
               top: 12,
               right: 12,
-              child: FloatingActionButton.small(
-                heroTag: 'pdf_search_fab',
-                tooltip: 'Search PDF',
-                onPressed: () => setState(() => _showPdfSearch = true),
-                child: const Icon(Icons.search_rounded),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  FloatingActionButton.small(
+                    heroTag: 'pdf_search_fab',
+                    tooltip: 'Search PDF',
+                    onPressed: () => setState(() => _showPdfSearch = true),
+                    child: const Icon(Icons.search_rounded),
+                  ),
+                  const SizedBox(height: 8),
+                  FloatingActionButton.small(
+                    heroTag: 'pdf_copy_text_fab',
+                    tooltip: 'Copy text from PDF',
+                    onPressed: _openPdfTextSheet,
+                    child: const Icon(Icons.text_snippet_outlined),
+                  ),
+                ],
+              ),
+            ),
+          if (_resumedPdfPage != null)
+            Positioned(
+              bottom: 66,
+              left: 0,
+              right: 0,
+              child: Center(
+                child: Material(
+                  color: const Color(0xEC131720),
+                  borderRadius: BorderRadius.circular(20),
+                  elevation: 6,
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(14, 6, 8, 6),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.bookmark_rounded,
+                          size: 16,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Resumed on page $_resumedPdfPage',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        TextButton(
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            foregroundColor: Theme.of(
+                              context,
+                            ).colorScheme.primary,
+                          ),
+                          onPressed: () {
+                            _pdfResumePillTimer?.cancel();
+                            setState(() => _resumedPdfPage = null);
+                            unawaited(
+                              PdfReadingPositionService.instance.clearPage(
+                                _item.id,
+                              ),
+                            );
+                            if (_pdfCtrl.isReady) {
+                              unawaited(_pdfCtrl.goToPage(pageNumber: 1));
+                            }
+                          },
+                          child: const Text('Start over'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ),
           if (_pdfPage != null && _pdfPageCount != null)
@@ -1613,98 +2463,359 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
           ),
         );
       }
-      return GestureDetector(
-        onTap: () => setState(() => _showControls = !_showControls),
-        onDoubleTap: _toggleZoom,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            InteractiveViewer(
-              transformationController: _zoomCtrl,
-              panEnabled: _isZoomed,
-              minScale: 0.6,
-              maxScale: 5.0,
-              child: Center(
-                child: Image.file(
-                  file,
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
-                  cacheWidth: Platform.isAndroid ? 1600 : 2560,
-                  errorBuilder: (_, error, _) => Text(
-                    'Failed to render image: $error',
-                    style: const TextStyle(color: Colors.redAccent),
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              right: 16,
-              bottom: 16 + MediaQuery.of(context).viewPadding.bottom,
-              child: AnimatedOpacity(
-                opacity: _showControls ? 1 : 0,
-                duration: const Duration(milliseconds: 180),
-                child: IgnorePointer(
-                  ignoring: !_showControls,
-                  child: ValueListenableBuilder<Matrix4>(
-                    valueListenable: _zoomCtrl,
-                    builder: (context, transform, _) {
-                      final scale = transform.getMaxScaleOnAxis();
-                      return Container(
-                        decoration: BoxDecoration(
-                          color: const Color(0xE610141A),
-                          borderRadius: BorderRadius.circular(24),
-                          border: Border.all(color: Colors.white24),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              tooltip: 'Zoom out',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: scale > 0.6
-                                  ? () => _adjustImageZoom(0.8)
-                                  : null,
-                              icon: const Icon(Icons.remove_rounded),
-                            ),
-                            Tooltip(
-                              message: 'Reset zoom',
-                              child: InkWell(
-                                borderRadius: BorderRadius.circular(16),
-                                onTap: _resetImageZoom,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 10,
-                                  ),
-                                  child: Text(
-                                    '${(scale * 100).round()}%',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
+      return LayoutBuilder(
+        builder: (context, viewportConstraints) {
+          final viewportSize = Size(
+            viewportConstraints.maxWidth,
+            viewportConstraints.maxHeight,
+          );
+          return Listener(
+            behavior: HitTestBehavior.translucent,
+            onPointerDown: (e) => _onImagePointerDown(e, viewportSize),
+            onPointerMove: _onImagePointerMove,
+            onPointerUp: _onImagePointerUpOrCancel,
+            onPointerCancel: _onImagePointerUpOrCancel,
+            child: GestureDetector(
+              onTap: () {
+                if (_suppressNextImageTap) {
+                  _suppressNextImageTap = false;
+                  return;
+                }
+                if (_selectedOcrBlock != null || _showOcrOverlay) {
+                  setState(() {
+                    _selectedOcrBlock = null;
+                    _showOcrOverlay = false;
+                  });
+                  return;
+                }
+                setState(() => _showControls = !_showControls);
+              },
+              onDoubleTap: _toggleZoom,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  InteractiveViewer(
+                    transformationController: _zoomCtrl,
+                    panEnabled: _isZoomed,
+                    minScale: 0.6,
+                    maxScale: 5.0,
+                    child: Center(
+                      child:
+                          (_showOcrOverlay &&
+                              _ocrResult != null &&
+                              _ocrResult!.blocks.isNotEmpty &&
+                              _ocrImageAspectRatio != null)
+                          ? AspectRatio(
+                              aspectRatio: _ocrImageAspectRatio!,
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final w = constraints.maxWidth;
+                                  final h = constraints.maxHeight;
+                                  final accent = Theme.of(
+                                    context,
+                                  ).colorScheme.primary;
+                                  return Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Image.file(
+                                        file,
+                                        fit: BoxFit.fill,
+                                        gaplessPlayback: true,
+                                        cacheWidth: Platform.isAndroid
+                                            ? 1600
+                                            : 2560,
+                                        errorBuilder: (_, error, _) => Text(
+                                          'Failed to render image: $error',
+                                          style: const TextStyle(
+                                            color: Colors.redAccent,
+                                          ),
+                                        ),
+                                      ),
+                                      for (final block in _ocrResult!.blocks)
+                                        Positioned(
+                                          left: block.normalizedRect.left * w,
+                                          top: block.normalizedRect.top * h,
+                                          width:
+                                              (block.normalizedRect.width * w)
+                                                  .clamp(8.0, w),
+                                          height:
+                                              (block.normalizedRect.height * h)
+                                                  .clamp(8.0, h),
+                                          child: GestureDetector(
+                                            onTap: () {
+                                              setState(
+                                                () => _selectedOcrBlock = block,
+                                              );
+                                            },
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                color: accent.withValues(
+                                                  alpha:
+                                                      _selectedOcrBlock == block
+                                                      ? 0.36
+                                                      : 0.16,
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(4),
+                                                border: Border.all(
+                                                  color: accent.withValues(
+                                                    alpha:
+                                                        _selectedOcrBlock ==
+                                                            block
+                                                        ? 0.95
+                                                        : 0.55,
+                                                  ),
+                                                  width:
+                                                      _selectedOcrBlock == block
+                                                      ? 1.5
+                                                      : 1,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                },
+                              ),
+                            )
+                          : Image.file(
+                              file,
+                              fit: BoxFit.contain,
+                              gaplessPlayback: true,
+                              cacheWidth: Platform.isAndroid ? 1600 : 2560,
+                              errorBuilder: (_, error, _) => Text(
+                                'Failed to render image: $error',
+                                style: const TextStyle(color: Colors.redAccent),
                               ),
                             ),
-                            IconButton(
-                              tooltip: 'Zoom in',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: scale < 5
-                                  ? () => _adjustImageZoom(1.25)
-                                  : null,
-                              icon: const Icon(Icons.add_rounded),
-                            ),
-                          ],
-                        ),
-                      );
-                    },
+                    ),
                   ),
-                ),
+                  if (_ocrRunning)
+                    Positioned(
+                      top:
+                          MediaQuery.of(context).padding.top +
+                          kToolbarHeight +
+                          12,
+                      left: 0,
+                      right: 0,
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xE610141A),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(color: Colors.white24),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              SizedBox(width: 8),
+                              Text(
+                                'Reading text…',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_selectedOcrBlock != null && _ocrResult != null)
+                    Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: 76 + MediaQuery.of(context).viewPadding.bottom,
+                      child: Center(
+                        child: Material(
+                          color: const Color(0xF0151A22),
+                          borderRadius: BorderRadius.circular(18),
+                          elevation: 8,
+                          child: Container(
+                            constraints: const BoxConstraints(maxWidth: 460),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(color: Colors.white24),
+                            ),
+                            child: Wrap(
+                              alignment: WrapAlignment.center,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 4,
+                              children: [
+                                TextButton.icon(
+                                  onPressed: () {
+                                    final text = _selectedOcrBlock!.text;
+                                    Clipboard.setData(
+                                      ClipboardData(text: text),
+                                    );
+                                    setState(() {
+                                      _selectedOcrBlock = null;
+                                      _showOcrOverlay = false;
+                                    });
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text('Copied: "$text"'),
+                                        duration: const Duration(seconds: 2),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.copy_rounded,
+                                    size: 16,
+                                    color: Colors.white,
+                                  ),
+                                  label: const Text(
+                                    'Copy',
+                                    style: TextStyle(color: Colors.white),
+                                  ),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () {
+                                    final all = _ocrResult!.fullText;
+                                    Clipboard.setData(ClipboardData(text: all));
+                                    setState(() {
+                                      _selectedOcrBlock = null;
+                                      _showOcrOverlay = false;
+                                    });
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Copied all text from image.',
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                  icon: const Icon(
+                                    Icons.select_all_rounded,
+                                    size: 16,
+                                    color: Colors.white,
+                                  ),
+                                  label: const Text(
+                                    'Copy all',
+                                    style: TextStyle(color: Colors.white),
+                                  ),
+                                ),
+                                TextButton.icon(
+                                  onPressed: () =>
+                                      _showExtractedTextSheet(_ocrResult!),
+                                  icon: const Icon(
+                                    Icons.text_fields_rounded,
+                                    size: 16,
+                                    color: Colors.white,
+                                  ),
+                                  label: const Text(
+                                    'Select',
+                                    style: TextStyle(color: Colors.white),
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Dismiss',
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: () => setState(() {
+                                    _selectedOcrBlock = null;
+                                    _showOcrOverlay = false;
+                                  }),
+                                  icon: const Icon(
+                                    Icons.close_rounded,
+                                    size: 18,
+                                    color: Colors.white70,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  Positioned(
+                    right: 16,
+                    bottom: 16 + MediaQuery.of(context).viewPadding.bottom,
+                    child: AnimatedOpacity(
+                      opacity: _showControls ? 1 : 0,
+                      duration: const Duration(milliseconds: 180),
+                      child: IgnorePointer(
+                        ignoring: !_showControls,
+                        child: ValueListenableBuilder<Matrix4>(
+                          valueListenable: _zoomCtrl,
+                          builder: (context, transform, _) {
+                            final scale = transform.getMaxScaleOnAxis();
+                            return Container(
+                              decoration: BoxDecoration(
+                                color: const Color(0xE610141A),
+                                borderRadius: BorderRadius.circular(24),
+                                border: Border.all(color: Colors.white24),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    tooltip: 'Zoom out',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: scale > 0.6
+                                        ? () => _adjustImageZoom(0.8)
+                                        : null,
+                                    icon: const Icon(Icons.remove_rounded),
+                                  ),
+                                  Tooltip(
+                                    message: 'Reset zoom',
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(16),
+                                      onTap: _resetImageZoom,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                          vertical: 10,
+                                        ),
+                                        child: Text(
+                                          '${(scale * 100).round()}%',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Zoom in',
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: scale < 5
+                                        ? () => _adjustImageZoom(1.25)
+                                        : null,
+                                    icon: const Icon(Icons.add_rounded),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ],
-        ),
+          );
+        },
       );
     }
 
@@ -1719,8 +2830,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         onToggleFullscreen: _toggleFullscreen,
         onPlaybackPositionChanged: _savePlaybackPosition,
         subtitles: _videoSubtitles,
+        subtitleTracks: _subtitleTracks,
+        activeSubtitleTrackId: _activeSubtitleTrackId,
+        onSelectSubtitleTrack: (id) => _selectSubtitleTrack(id),
         onLoadSubtitle: _loadSubtitleFromPicker,
         onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,
+        nextVideoTitle: nextIdx != null ? widget.items[nextIdx].name : null,
+        onTogglePip: PipService.instance.isSupported ? _togglePip : null,
+        inPipMode: _inPipMode,
         onControlsVisibilityChanged: (v) {
           if (mounted && _showControls != v) setState(() => _showControls = v);
         },
@@ -1739,8 +2856,14 @@ class _MediaViewerScreenState extends State<MediaViewerScreen> {
         onToggleFullscreen: _toggleFullscreen,
         onPlaybackPositionChanged: _savePlaybackPosition,
         subtitles: _videoSubtitles,
+        subtitleTracks: _subtitleTracks,
+        activeSubtitleTrackId: _activeSubtitleTrackId,
+        onSelectSubtitleTrack: (id) => _selectSubtitleTrack(id),
         onLoadSubtitle: _loadSubtitleFromPicker,
         onNextVideo: nextIdx != null ? () => _goToIndex(nextIdx) : null,
+        nextVideoTitle: nextIdx != null ? widget.items[nextIdx].name : null,
+        onTogglePip: PipService.instance.isSupported ? _togglePip : null,
+        inPipMode: _inPipMode,
         onControlsVisibilityChanged: (v) {
           if (mounted && _showControls != v) setState(() => _showControls = v);
         },

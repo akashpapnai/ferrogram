@@ -3,9 +3,11 @@ package com.ferrogram.ferrogram
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -13,6 +15,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.drawable.Icon
 import android.hardware.biometrics.BiometricManager
@@ -25,6 +28,7 @@ import android.os.CancellationSignal
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.util.Log
+import android.util.Rational
 import android.view.DragEvent
 import android.view.View
 import android.view.ViewGroup
@@ -58,6 +62,8 @@ class MainActivity : FlutterActivity() {
         private const val MEDIA_THUMB_CHANNEL = "com.ferrogram.ferrogram/media_thumbnail"
         private const val SCREEN_LOCK_CHANNEL = "com.ferrogram.ferrogram/screen_lock"
         private const val SHORTCUT_CHANNEL = "com.ferrogram.ferrogram/launcher_shortcuts"
+        private const val CLIPBOARD_IMAGE_CHANNEL = "com.ferrogram.ferrogram/clipboard_image"
+        private const val PIP_CHANNEL = "com.ferrogram.ferrogram/pip"
         private val ACCENT_NAMES = listOf(
             "amber",
             "ocean",
@@ -86,6 +92,7 @@ class MainActivity : FlutterActivity() {
     private var mediaSession: MediaSessionCompat? = null
     private var mediaChannel: MethodChannel? = null
     private var screenLockChannel: MethodChannel? = null
+    private var pipChannel: MethodChannel? = null
     private var shortcutChannel: MethodChannel? = null
     private var shortcutChannelReady = false
     private var pendingShortcut: Map<String, String>? = null
@@ -492,6 +499,84 @@ class MainActivity : FlutterActivity() {
             }
         }
         registerScreenOffReceiver()
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            CLIPBOARD_IMAGE_CHANNEL
+        ).setMethodCallHandler { call, result ->
+            if (call.method == "readImage") {
+                result.success(readClipboardImage())
+            } else {
+                result.notImplemented()
+            }
+        }
+
+        pipChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            PIP_CHANNEL
+        ).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "enterPip" -> {
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                            !packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+                        ) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        try {
+                            val num = (call.argument<Int>("numerator") ?: 16).coerceAtLeast(1)
+                            val den = (call.argument<Int>("denominator") ?: 9).coerceAtLeast(1)
+                            val params = PictureInPictureParams.Builder()
+                                .setAspectRatio(Rational(num, den))
+                                .build()
+                            result.success(enterPictureInPictureMode(params))
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+    }
+
+    private fun readClipboardImage(): Map<String, Any>? {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return null
+            val clip = clipboard.primaryClip ?: return null
+            if (clip.itemCount <= 0) return null
+            val uri = clip.getItemAt(0).uri ?: return null
+            val mime = contentResolver.getType(uri) ?: return null
+            if (!mime.startsWith("image/")) return null
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > 20 * 1024 * 1024) return null
+                    out.write(buf, 0, read)
+                }
+                val bytes = out.toByteArray()
+                if (bytes.isEmpty()) null else mapOf("bytes" to bytes, "mimeType" to mime)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        runOnUiThread {
+            pipChannel?.invokeMethod("onPipModeChanged", isInPictureInPictureMode)
+        }
     }
 
     private fun updateLauncherShortcuts(call: MethodCall, result: MethodChannel.Result) {

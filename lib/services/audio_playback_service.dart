@@ -82,6 +82,7 @@ class AudioPlaybackService extends ChangeNotifier {
   Duration _duration = Duration.zero;
   bool _loading = false;
   bool _muted = false;
+  double _volume = 1.0;
   double _rate = 1.0;
   bool _shuffle = false;
   AudioRepeatMode _repeat = AudioRepeatMode.off;
@@ -99,6 +100,7 @@ class AudioPlaybackService extends ChangeNotifier {
   Duration get position => _position;
   Duration get duration => _duration;
   bool get muted => _muted;
+  double get volume => _volume;
   double get playbackRate => _rate;
   bool get shuffle => _shuffle;
   AudioRepeatMode get repeatMode => _repeat;
@@ -369,7 +371,33 @@ class AudioPlaybackService extends ChangeNotifier {
 
   Future<void> toggleMute() async {
     _muted = !_muted;
-    await _player.setVolume(_muted ? 0.0 : 1.0);
+    await _player.setVolume(_muted ? 0.0 : _volume);
+    notifyListeners();
+  }
+
+  Future<void> setVolume(double next) async {
+    _volume = next.clamp(0.0, 1.0);
+    _muted = _volume <= 0.001;
+    await _player.setVolume(_volume);
+    notifyListeners();
+  }
+
+  Future<void> adjustVolume(double delta) => setVolume(_volume + delta);
+
+  Future<void> stepSpeed(int delta) async {
+    const speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+    var bestIdx = 0;
+    var bestDiff = double.infinity;
+    for (var i = 0; i < speeds.length; i++) {
+      final diff = (speeds[i] - _rate).abs();
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    final nextIdx = (bestIdx + delta).clamp(0, speeds.length - 1);
+    _rate = speeds[nextIdx];
+    await _player.setPlaybackRate(_rate);
     notifyListeners();
   }
 

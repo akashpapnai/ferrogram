@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -174,6 +175,14 @@ class DesktopVideoBackend extends FerroVideoBackend {
   Future<void> setPlaybackRate(double rate) => controller.setPlaybackRate(rate);
 }
 
+/// Selectable subtitle track descriptor shown inside `VideoPlayerView`.
+class SubtitleTrackOption {
+  const SubtitleTrackOption({required this.id, required this.label});
+
+  final String id;
+  final String label;
+}
+
 class VideoPlayerView extends StatefulWidget {
   const VideoPlayerView({
     super.key,
@@ -187,9 +196,14 @@ class VideoPlayerView extends StatefulWidget {
     this.positionService,
     this.onPlaybackPositionChanged,
     this.subtitles = const [],
+    this.subtitleTracks = const [],
+    this.activeSubtitleTrackId,
+    this.onSelectSubtitleTrack,
     this.onLoadSubtitle,
     this.onNextVideo,
+    this.nextVideoTitle,
     this.onTogglePip,
+    this.inPipMode = false,
   });
 
   final DriveItem item;
@@ -207,9 +221,14 @@ class VideoPlayerView extends StatefulWidget {
     bool syncNow,
   )? onPlaybackPositionChanged;
   final List<SubtitleCue> subtitles;
+  final List<SubtitleTrackOption> subtitleTracks;
+  final String? activeSubtitleTrackId;
+  final ValueChanged<String?>? onSelectSubtitleTrack;
   final VoidCallback? onLoadSubtitle;
   final VoidCallback? onNextVideo;
+  final String? nextVideoTitle;
   final VoidCallback? onTogglePip;
+  final bool inPipMode;
 
   static const List<double> speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -220,16 +239,20 @@ class VideoPlayerView extends StatefulWidget {
 class _VideoPlayerViewState extends State<VideoPlayerView> {
   final FocusNode _focusNode = FocusNode();
   final GlobalKey _volumeButtonKey = GlobalKey();
+  final GlobalKey _speedButtonKey = GlobalKey();
+  final GlobalKey _moreButtonKey = GlobalKey();
   late final PlaybackPositionService _positions =
       widget.positionService ?? PlaybackPositionService();
 
   OverlayEntry? _volumeOverlayEntry;
+  OverlayEntry? _popoverEntry;
   Timer? _hideTimer;
   Timer? _saveTimer;
   Timer? _toastTimer;
   Timer? _seekIndicatorTimer;
   Timer? _resumeHideTimer;
   Timer? _volumeHideTimer;
+  Timer? _autoPlayTimer;
 
   bool _controlsVisible = true;
   bool _hoveringControls = false;
@@ -239,6 +262,12 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   bool _loop = false;
   bool _showInfo = false;
   bool _captionsEnabled = true;
+  double _subtitleOffsetSec = 0.0;
+  double _subtitleFontSize = 16.0;
+  double _subtitleBgOpacity = 0.72;
+  bool _autoPlayNext = true;
+  int? _autoPlayCountdown;
+  bool _autoPlayCancelledForItem = false;
   VideoFitMode _fitMode = VideoFitMode.fit;
   double _lastNonZeroVolume = 1.0;
 
@@ -317,6 +346,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     if (!mounted) return;
     _volumeOverlayEntry?.markNeedsBuild();
     if (_loop && _b.isCompleted && !_handlingLoop) {
+      _cancelAutoPlayCountdown();
       _handlingLoop = true;
       unawaited(() async {
         try {
@@ -326,11 +356,207 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
           _handlingLoop = false;
         }
       }());
+    } else if (_b.isCompleted &&
+        !_loop &&
+        _autoPlayNext &&
+        widget.onNextVideo != null &&
+        !_autoPlayCancelledForItem &&
+        _autoPlayCountdown == null) {
+      _startAutoPlayCountdown();
+    } else if (!_b.isCompleted && _autoPlayCountdown != null) {
+      _cancelAutoPlayCountdown();
     }
     if (!_b.isPlaying && !_controlsVisible) {
       _setControlsVisible(true);
     }
     setState(() {});
+  }
+
+  void _startAutoPlayCountdown() {
+    _autoPlayTimer?.cancel();
+    _autoPlayCountdown = 5;
+    _autoPlayTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      final current = _autoPlayCountdown;
+      if (current == null || current <= 1) {
+        timer.cancel();
+        setState(() => _autoPlayCountdown = null);
+        widget.onNextVideo?.call();
+      } else {
+        setState(() => _autoPlayCountdown = current - 1);
+      }
+    });
+  }
+
+  void _cancelAutoPlayCountdown({bool forCurrentItem = false}) {
+    _autoPlayTimer?.cancel();
+    _autoPlayTimer = null;
+    if (_autoPlayCountdown != null || forCurrentItem) {
+      setState(() {
+        _autoPlayCountdown = null;
+        if (forCurrentItem) _autoPlayCancelledForItem = true;
+      });
+    }
+  }
+
+  void _openSubtitleSettingsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final theme = Theme.of(ctx);
+          final offsetLabel = _subtitleOffsetSec == 0
+              ? '0.00s'
+              : '${_subtitleOffsetSec > 0 ? '+' : ''}${_subtitleOffsetSec.toStringAsFixed(2)}s';
+          return SafeArea(
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+              children: [
+                Text(
+                  'Subtitles',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (widget.subtitleTracks.isNotEmpty ||
+                    widget.onSelectSubtitleTrack != null) ...[
+                  Text('TRACK', style: theme.textTheme.labelSmall),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('Off'),
+                        selected:
+                            !_captionsEnabled ||
+                            widget.activeSubtitleTrackId == null,
+                        onSelected: (_) {
+                          setState(() => _captionsEnabled = false);
+                          widget.onSelectSubtitleTrack?.call(null);
+                          setSheetState(() {});
+                        },
+                      ),
+                      for (final track in widget.subtitleTracks)
+                        ChoiceChip(
+                          label: Text(track.label),
+                          selected:
+                              _captionsEnabled &&
+                              widget.activeSubtitleTrackId == track.id,
+                          onSelected: (_) {
+                            setState(() => _captionsEnabled = true);
+                            widget.onSelectSubtitleTrack?.call(track.id);
+                            setSheetState(() {});
+                          },
+                        ),
+                      if (widget.onLoadSubtitle != null)
+                        ActionChip(
+                          avatar: const Icon(Icons.upload_file_rounded, size: 16),
+                          label: const Text('Load file…'),
+                          onPressed: () {
+                            Navigator.pop(ctx);
+                            widget.onLoadSubtitle?.call();
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                ] else if (widget.onLoadSubtitle != null) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        widget.onLoadSubtitle?.call();
+                      },
+                      icon: const Icon(Icons.subtitles_outlined, size: 18),
+                      label: const Text('Load .srt / .vtt file…'),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
+                Row(
+                  children: [
+                    Text('Timing offset: $offsetLabel'),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: 'Earlier (-0.25s)',
+                      icon: const Icon(Icons.remove_rounded, size: 18),
+                      onPressed: () {
+                        setState(
+                          () => _subtitleOffsetSec =
+                              (_subtitleOffsetSec - 0.25).clamp(-5.0, 5.0),
+                        );
+                        setSheetState(() {});
+                      },
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        setState(() => _subtitleOffsetSec = 0.0);
+                        setSheetState(() {});
+                      },
+                      child: const Text('Reset'),
+                    ),
+                    IconButton(
+                      tooltip: 'Later (+0.25s)',
+                      icon: const Icon(Icons.add_rounded, size: 18),
+                      onPressed: () {
+                        setState(
+                          () => _subtitleOffsetSec =
+                              (_subtitleOffsetSec + 0.25).clamp(-5.0, 5.0),
+                        );
+                        setSheetState(() {});
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Text('Size (${_subtitleFontSize.round()} px)'),
+                    Expanded(
+                      child: Slider(
+                        min: 12,
+                        max: 30,
+                        divisions: 18,
+                        value: _subtitleFontSize,
+                        onChanged: (v) {
+                          setState(() => _subtitleFontSize = v);
+                          setSheetState(() {});
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    Text('Background (${(_subtitleBgOpacity * 100).round()}%)'),
+                    Expanded(
+                      child: Slider(
+                        min: 0.0,
+                        max: 0.95,
+                        divisions: 19,
+                        value: _subtitleBgOpacity,
+                        onChanged: (v) {
+                          setState(() => _subtitleBgOpacity = v);
+                          setSheetState(() {});
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
   }
 
   void _setControlsVisible(bool visible) {
@@ -660,6 +886,12 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       widget.onNextVideo!();
       return KeyEventResult.handled;
     }
+    if (k == LogicalKeyboardKey.keyP &&
+        widget.onTogglePip != null &&
+        MediaQuery.of(context).size.width < 960) {
+      widget.onTogglePip!();
+      return KeyEventResult.handled;
+    }
     return KeyEventResult.ignored;
   }
 
@@ -676,12 +908,11 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     } else if (action == 'fit') {
       _cycleFitMode();
     } else if (action == 'captions') {
-      if (widget.subtitles.isNotEmpty) {
-        setState(() => _captionsEnabled = !_captionsEnabled);
-        _showToast(_captionsEnabled ? 'Captions: On' : 'Captions: Off');
-      } else {
-        widget.onLoadSubtitle?.call();
-      }
+      _openSubtitleSettingsSheet();
+    } else if (action == 'autoplay') {
+      setState(() => _autoPlayNext = !_autoPlayNext);
+      if (!_autoPlayNext) _cancelAutoPlayCountdown();
+      _showToast(_autoPlayNext ? 'Auto-play next: On' : 'Auto-play next: Off');
     } else if (action == 'next') {
       widget.onNextVideo?.call();
     } else if (action == 'pip') {
@@ -695,45 +926,494 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _scheduleHide();
   }
 
-  Widget _buildCompactOptionsMenu() {
-    return PopupMenuButton<String>(
-      tooltip: 'More playback options',
-      onSelected: _selectMoreAction,
-      itemBuilder: (_) => [
-        PopupMenuItem(
-          value: 'loop',
-          child: Text(_loop ? 'Turn loop off' : 'Loop video'),
-        ),
-        PopupMenuItem(
-          value: 'fit',
-          child: Text('Aspect ratio: ${_fitMode.label}'),
-        ),
-        if (widget.subtitles.isNotEmpty || widget.onLoadSubtitle != null)
-          PopupMenuItem(
-            value: 'captions',
-            child: Text(
-              widget.subtitles.isEmpty
-                  ? 'Load subtitles'
-                  : (_captionsEnabled ? 'Hide captions' : 'Show captions'),
+  void _dismissPopover() {
+    final entry = _popoverEntry;
+    if (entry == null) return;
+    _popoverEntry = null;
+    entry.remove();
+    if (mounted) _scheduleHide();
+  }
+
+  void _showAnchoredPopover({
+    required GlobalKey anchorKey,
+    required double width,
+    required WidgetBuilder contentBuilder,
+  }) {
+    _hideTimer?.cancel();
+    _hideVolumeSlider();
+    if (_popoverEntry != null) {
+      _dismissPopover();
+    }
+
+    final anchorObj = anchorKey.currentContext?.findRenderObject();
+    final overlay = Overlay.maybeOf(context);
+    if (anchorObj is! RenderBox || overlay == null) return;
+
+    final overlayBox = overlay.context.findRenderObject() as RenderBox?;
+    if (overlayBox == null) return;
+
+    final anchorPos = anchorObj.localToGlobal(
+      Offset.zero,
+      ancestor: overlayBox,
+    );
+    final screenSize = overlayBox.size;
+    final desiredRight = screenSize.width - (anchorPos.dx + anchorObj.size.width);
+    final right = desiredRight.clamp(
+      12.0,
+      (screenSize.width - width - 12.0).clamp(12.0, double.infinity),
+    );
+    final bottom = (screenSize.height - anchorPos.dy + 12.0).clamp(
+      12.0,
+      (screenSize.height - 60.0).clamp(12.0, double.infinity),
+    );
+
+    late final OverlayEntry entry;
+    entry = OverlayEntry(
+      builder: (ctx) => Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _dismissPopover,
             ),
           ),
-        if (widget.onNextVideo != null)
-          const PopupMenuItem(value: 'next', child: Text('Next video')),
-        if (widget.onTogglePip != null)
-          const PopupMenuItem(value: 'pip', child: Text('Picture-in-Picture')),
-        PopupMenuItem(
-          value: 'info',
-          child: Text(_showInfo ? 'Hide video info' : 'Video info'),
-        ),
-        if (widget.onOpenExternal != null)
-          const PopupMenuItem(
-            value: 'external',
-            child: Text('Open in system player'),
+          Positioned(
+            right: right,
+            bottom: bottom,
+            width: width,
+            child: TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0.0, end: 1.0),
+              duration: const Duration(milliseconds: 160),
+              curve: Curves.easeOutCubic,
+              builder: (ctx, t, child) => Opacity(
+                opacity: t,
+                child: Transform.translate(
+                  offset: Offset(0, 8 * (1 - t)),
+                  child: Transform.scale(
+                    scale: 0.96 + 0.04 * t,
+                    alignment: Alignment.bottomRight,
+                    child: child,
+                  ),
+                ),
+              ),
+              child: Material(
+                color: Colors.transparent,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(18),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xEC131720),
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.14),
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.48),
+                            blurRadius: 24,
+                            offset: const Offset(0, 8),
+                          ),
+                        ],
+                      ),
+                      child: contentBuilder(ctx),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-      ],
-      child: const Padding(
-        padding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-        child: Icon(Icons.more_vert_rounded),
+        ],
+      ),
+    );
+    _popoverEntry = entry;
+    overlay.insert(entry);
+  }
+
+  Widget _buildCompactOptionsMenu() {
+    return IconButton(
+      key: _moreButtonKey,
+      tooltip: 'More playback options',
+      visualDensity: VisualDensity.compact,
+      icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
+      onPressed: _openCompactOptionsPopover,
+    );
+  }
+
+  void _openCompactOptionsPopover() {
+    _showAnchoredPopover(
+      anchorKey: _moreButtonKey,
+      width: 248,
+      contentBuilder: (ctx) {
+        final accent = Theme.of(ctx).colorScheme.primary;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _popoverOptionTile(
+                icon: _loop
+                    ? Icons.repeat_one_rounded
+                    : Icons.repeat_rounded,
+                iconColor: _loop ? accent : Colors.white70,
+                label: _loop ? 'Turn loop off' : 'Loop video',
+                trailing: _loop ? 'On' : 'Off',
+                trailingActive: _loop,
+                accent: accent,
+                onTap: () {
+                  _dismissPopover();
+                  _selectMoreAction('loop');
+                },
+              ),
+              _popoverOptionTile(
+                icon: Icons.aspect_ratio_rounded,
+                iconColor: _fitMode == VideoFitMode.fit
+                    ? Colors.white70
+                    : accent,
+                label: 'Aspect ratio: ${_fitMode.label}',
+                trailingActive: _fitMode != VideoFitMode.fit,
+                accent: accent,
+                onTap: () {
+                  _dismissPopover();
+                  _selectMoreAction('fit');
+                },
+              ),
+              if (widget.subtitles.isNotEmpty ||
+                  widget.subtitleTracks.isNotEmpty ||
+                  widget.onLoadSubtitle != null)
+                _popoverOptionTile(
+                  icon: widget.subtitles.isNotEmpty && _captionsEnabled
+                      ? Icons.closed_caption_rounded
+                      : Icons.closed_caption_off_rounded,
+                  iconColor: widget.subtitles.isNotEmpty && _captionsEnabled
+                      ? accent
+                      : Colors.white70,
+                  label: 'Subtitles & style…',
+                  trailing: widget.subtitles.isNotEmpty && _captionsEnabled
+                      ? 'On'
+                      : null,
+                  trailingActive:
+                      widget.subtitles.isNotEmpty && _captionsEnabled,
+                  accent: accent,
+                  onTap: () {
+                    _dismissPopover();
+                    _selectMoreAction('captions');
+                  },
+                ),
+              if (widget.onNextVideo != null)
+                _popoverOptionTile(
+                  icon: Icons.playlist_play_rounded,
+                  iconColor: _autoPlayNext ? accent : Colors.white70,
+                  label: _autoPlayNext
+                      ? 'Auto-play next: On'
+                      : 'Auto-play next: Off',
+                  trailingActive: _autoPlayNext,
+                  accent: accent,
+                  onTap: () {
+                    _dismissPopover();
+                    _selectMoreAction('autoplay');
+                  },
+                ),
+              if (widget.onNextVideo != null)
+                _popoverOptionTile(
+                  icon: Icons.skip_next_rounded,
+                  label: 'Next video',
+                  accent: accent,
+                  onTap: () {
+                    _dismissPopover();
+                    _selectMoreAction('next');
+                  },
+                ),
+              if (widget.onTogglePip != null)
+                _popoverOptionTile(
+                  icon: Icons.picture_in_picture_alt_rounded,
+                  label: 'Picture-in-Picture',
+                  accent: accent,
+                  onTap: () {
+                    _dismissPopover();
+                    _selectMoreAction('pip');
+                  },
+                ),
+              Divider(
+                height: 10,
+                indent: 14,
+                endIndent: 14,
+                color: Colors.white.withValues(alpha: 0.1),
+              ),
+              _popoverOptionTile(
+                icon: Icons.tune_rounded,
+                iconColor: _showInfo ? accent : Colors.white70,
+                label: _showInfo ? 'Hide video info' : 'Video info',
+                accent: accent,
+                onTap: () {
+                  _dismissPopover();
+                  _selectMoreAction('info');
+                },
+              ),
+              if (widget.onOpenExternal != null)
+                _popoverOptionTile(
+                  icon: Icons.open_in_new_rounded,
+                  label: 'Open in system player',
+                  accent: accent,
+                  onTap: () {
+                    _dismissPopover();
+                    _selectMoreAction('external');
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _popoverOptionTile({
+    required IconData icon,
+    Color? iconColor,
+    required String label,
+    String? trailing,
+    bool trailingActive = false,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        child: Row(
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(icon, size: 17, color: iconColor ?? Colors.white70),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            if (trailing != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: trailingActive
+                      ? accent.withValues(alpha: 0.22)
+                      : Colors.white.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  trailing,
+                  style: TextStyle(
+                    color: trailingActive ? accent : Colors.white60,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openSpeedPopover() {
+    _showAnchoredPopover(
+      anchorKey: _speedButtonKey,
+      width: 240,
+      contentBuilder: (ctx) => StatefulBuilder(
+        builder: (ctx, setPopoverState) {
+          final accent = Theme.of(ctx).colorScheme.primary;
+          final current = _b.playbackRate;
+          final isCustom = (current - 1.0).abs() > 0.01;
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const Text(
+                      'Speed',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isCustom
+                            ? accent.withValues(alpha: 0.22)
+                            : Colors.white.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        _formatSpeed(current),
+                        style: TextStyle(
+                          color: isCustom ? accent : Colors.white,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    if (isCustom)
+                      GestureDetector(
+                        onTap: () {
+                          unawaited(_setSpeed(1.0));
+                          setPopoverState(() {});
+                        },
+                        child: Text(
+                          'Reset',
+                          style: TextStyle(
+                            color: accent,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    _miniStepBtn(
+                      icon: Icons.remove_rounded,
+                      onTap: () {
+                        unawaited(_stepSpeed(-1));
+                        setPopoverState(() {});
+                      },
+                    ),
+                    Expanded(
+                      child: SliderTheme(
+                        data: SliderTheme.of(ctx).copyWith(
+                          trackHeight: 3.5,
+                          activeTrackColor: accent,
+                          inactiveTrackColor: Colors.white.withValues(
+                            alpha: 0.16,
+                          ),
+                          thumbColor: Colors.white,
+                          thumbShape: const RoundSliderThumbShape(
+                            enabledThumbRadius: 6,
+                          ),
+                          overlayShape: const RoundSliderOverlayShape(
+                            overlayRadius: 12,
+                          ),
+                        ),
+                        child: Slider(
+                          min: 0.5,
+                          max: 2.0,
+                          divisions: 6,
+                          value: current.clamp(0.5, 2.0),
+                          onChanged: (v) {
+                            unawaited(_setSpeed(v));
+                            setPopoverState(() {});
+                          },
+                        ),
+                      ),
+                    ),
+                    _miniStepBtn(
+                      icon: Icons.add_rounded,
+                      onTap: () {
+                        unawaited(_stepSpeed(1));
+                        setPopoverState(() {});
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final s in VideoPlayerView.speeds)
+                      Builder(
+                        builder: (_) {
+                          final active = (s - current).abs() < 0.01;
+                          return Material(
+                            color: active
+                                ? accent.withValues(alpha: 0.24)
+                                : Colors.white.withValues(alpha: 0.07),
+                            borderRadius: BorderRadius.circular(9),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(9),
+                              onTap: () {
+                                unawaited(_setSpeed(s));
+                                _dismissPopover();
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(
+                                    color: active
+                                        ? accent.withValues(alpha: 0.65)
+                                        : Colors.white.withValues(alpha: 0.1),
+                                  ),
+                                ),
+                                child: Text(
+                                  _formatSpeed(s),
+                                  style: TextStyle(
+                                    color: active ? accent : Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: active
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _miniStepBtn({required IconData icon, required VoidCallback onTap}) {
+    return Material(
+      color: Colors.white.withValues(alpha: 0.09),
+      shape: const CircleBorder(),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: onTap,
+        child: SizedBox(
+          width: 26,
+          height: 26,
+          child: Icon(icon, size: 15, color: Colors.white),
+        ),
       ),
     );
   }
@@ -785,10 +1465,13 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _seekIndicatorTimer?.cancel();
     _resumeHideTimer?.cancel();
     _volumeHideTimer?.cancel();
+    _autoPlayTimer?.cancel();
     _volumeOverlayEntry
       ?..remove()
       ..dispose();
     _volumeOverlayEntry = null;
+    _popoverEntry?.remove();
+    _popoverEntry = null;
     _b.listenable.removeListener(_onBackendChanged);
     _focusNode.dispose();
     super.dispose();
@@ -875,21 +1558,26 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                 child: Center(child: CircularProgressIndicator(strokeWidth: 3)),
               ),
 
-            // Timed subtitle/caption overlay (.srt / .vtt).
+            // Timed subtitle/caption overlay (.srt / .vtt) with offset & styling.
             if (_captionsEnabled && widget.subtitles.isNotEmpty)
               Builder(
                 builder: (context) {
+                  final offsetMs = (_subtitleOffsetSec * 1000).round();
+                  final adjustedPos =
+                      _b.position - Duration(milliseconds: offsetMs);
                   final activeCue = SubtitleParser.cueAt(
                     widget.subtitles,
-                    _b.position,
+                    adjustedPos.isNegative ? Duration.zero : adjustedPos,
                   );
                   if (activeCue == null || activeCue.isEmpty) {
                     return const SizedBox.shrink();
                   }
                   return Positioned(
-                    left: 24,
-                    right: 24,
-                    bottom: _controlsVisible ? 112 : 34,
+                    left: widget.inPipMode ? 8 : 24,
+                    right: widget.inPipMode ? 8 : 24,
+                    bottom: widget.inPipMode
+                        ? 10
+                        : (_controlsVisible ? 112 : 34),
                     child: IgnorePointer(
                       child: Center(
                         child: Container(
@@ -898,18 +1586,22 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                             vertical: 6,
                           ),
                           decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.72),
+                            color: Colors.black.withValues(
+                              alpha: _subtitleBgOpacity,
+                            ),
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Text(
                             activeCue,
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
+                            style: TextStyle(
                               color: Colors.white,
-                              fontSize: 16,
+                              fontSize: widget.inPipMode
+                                  ? (_subtitleFontSize * 0.72).clamp(10.0, 16.0)
+                                  : _subtitleFontSize,
                               height: 1.35,
                               fontWeight: FontWeight.w600,
-                              shadows: [
+                              shadows: const [
                                 Shadow(color: Colors.black, blurRadius: 4),
                               ],
                             ),
@@ -921,15 +1613,78 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                 },
               ),
 
-            // Auto-play next video button when playback finishes.
-            if (_b.isCompleted && widget.onNextVideo != null && !_loop)
+            // Auto-play next video countdown overlay when playback finishes.
+            if (!widget.inPipMode &&
+                _b.isCompleted &&
+                widget.onNextVideo != null &&
+                !_loop)
               Positioned(
                 right: 24,
                 bottom: _controlsVisible ? 118 : 36,
-                child: FilledButton.icon(
-                  onPressed: widget.onNextVideo,
-                  icon: const Icon(Icons.skip_next_rounded),
-                  label: const Text('Play next video'),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.84),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.14),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_autoPlayCountdown != null) ...[
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Up next in ${_autoPlayCountdown}s',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 13,
+                              ),
+                            ),
+                            if (widget.nextVideoTitle != null)
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 210),
+                                child: Text(
+                                  widget.nextVideoTitle!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.75),
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(width: 10),
+                        TextButton(
+                          onPressed: () =>
+                              _cancelAutoPlayCountdown(forCurrentItem: true),
+                          child: const Text(
+                            'Cancel',
+                            style: TextStyle(color: Colors.white70),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                      FilledButton.icon(
+                        onPressed: () {
+                          _cancelAutoPlayCountdown();
+                          widget.onNextVideo?.call();
+                        },
+                        icon: const Icon(Icons.skip_next_rounded),
+                        label: const Text('Play next'),
+                      ),
+                    ],
+                  ),
                 ),
               ),
 
@@ -1128,395 +1883,555 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
                 ),
               ),
 
-            // Center transport cluster.
-            if (_controlsVisible)
-              Center(
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _roundTransportBtn(
-                      icon: Icons.replay_10_rounded,
-                      size: 28,
-                      tooltip: 'Back 10s (J / ←)',
-                      onPressed: () => _seekBy(-10),
-                    ),
-                    const SizedBox(width: 20),
-                    Material(
-                      color: Colors.black.withValues(alpha: 0.58),
-                      shape: const CircleBorder(
-                        side: BorderSide(color: Colors.white24),
-                      ),
-                      child: IconButton(
-                        tooltip: _b.isPlaying
-                            ? 'Pause (Space)'
-                            : 'Play (Space)',
-                        iconSize: 48,
-                        padding: const EdgeInsets.all(10),
-                        color: Colors.white,
-                        icon: Icon(
-                          _b.isPlaying
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                        ),
-                        onPressed: _togglePlayPause,
+            // Soft top & bottom cinematic gradient scrims.
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              height: 110,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  opacity: (_controlsVisible && !widget.inPipMode) ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 220),
+                  child: const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0x99000000), Colors.transparent],
                       ),
                     ),
-                    const SizedBox(width: 20),
-                    _roundTransportBtn(
-                      icon: Icons.forward_10_rounded,
-                      size: 28,
-                      tooltip: 'Forward 10s (L / →)',
-                      onPressed: () => _seekBy(10),
-                    ),
-                  ],
+                  ),
                 ),
               ),
-
-            // Bottom control bar.
+            ),
             Positioned(
-              left: 14,
-              right: 14,
-              bottom: 18,
-              child: SafeArea(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: 170,
+              child: IgnorePointer(
                 child: AnimatedOpacity(
-                  opacity: _controlsVisible ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 180),
-                  child: IgnorePointer(
-                    ignoring: !_controlsVisible,
-                    child: MouseRegion(
-                      onEnter: (_) {
-                        _hoveringControls = true;
-                        _hideTimer?.cancel();
-                      },
-                      onExit: (_) {
-                        _hoveringControls = false;
-                        _scheduleHide();
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 6),
-                        decoration: BoxDecoration(
-                          color: const Color(0xCC0D1117),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.1),
+                  opacity: (_controlsVisible && !widget.inPipMode) ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 220),
+                  child: const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.bottomCenter,
+                        end: Alignment.topCenter,
+                        colors: [
+                          Color(0xDC05070B),
+                          Color(0x8805070B),
+                          Colors.transparent,
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+            // Center glassmorphic transport cluster.
+            Positioned.fill(
+              child: IgnorePointer(
+                ignoring: !_controlsVisible || widget.inPipMode,
+                child: AnimatedOpacity(
+                  opacity: (_controlsVisible && !widget.inPipMode) ? 1.0 : 0.0,
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedScale(
+                    scale: (_controlsVisible && !widget.inPipMode) ? 1.0 : 0.92,
+                    duration: const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    child: Center(
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _roundTransportBtn(
+                            icon: Icons.replay_10_rounded,
+                            size: 26,
+                            diameter: 48,
+                            tooltip: 'Back 10s (J / ←)',
+                            onPressed: () => _seekBy(-10),
                           ),
-                        ),
+                          const SizedBox(width: 22),
+                          ClipOval(
+                            child: BackdropFilter(
+                              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                              child: Material(
+                                color: const Color(0x940A0D12),
+                                shape: CircleBorder(
+                                  side: BorderSide(
+                                    color: Colors.white.withValues(alpha: 0.3),
+                                    width: 1.2,
+                                  ),
+                                ),
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: _togglePlayPause,
+                                  child: Tooltip(
+                                    message: _b.isPlaying
+                                        ? 'Pause (Space)'
+                                        : 'Play (Space)',
+                                    child: SizedBox(
+                                      width: 68,
+                                      height: 68,
+                                      child: Icon(
+                                        _b.isPlaying
+                                            ? Icons.pause_rounded
+                                            : Icons.play_arrow_rounded,
+                                        size: 40,
+                                        color: Colors.white,
+                                        shadows: const [
+                                          Shadow(
+                                            color: Colors.black54,
+                                            blurRadius: 6,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 22),
+                          _roundTransportBtn(
+                            icon: Icons.forward_10_rounded,
+                            size: 26,
+                            diameter: 48,
+                            tooltip: 'Forward 10s (L / →)',
+                            onPressed: () => _seekBy(10),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+            // Modern bottom scrubber + frosted-glass control capsule.
+            Positioned(
+              left: isWide ? 24 : 12,
+              right: isWide ? 24 : 12,
+              bottom: isWide ? 20 : 14,
+              child: SafeArea(
+                child: AnimatedSlide(
+                  offset: (_controlsVisible && !widget.inPipMode)
+                      ? Offset.zero
+                      : const Offset(0, 0.16),
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedOpacity(
+                    opacity: (_controlsVisible && !widget.inPipMode)
+                        ? 1.0
+                        : 0.0,
+                    duration: const Duration(milliseconds: 200),
+                    child: IgnorePointer(
+                      ignoring: !_controlsVisible || widget.inPipMode,
+                      child: MouseRegion(
+                        onEnter: (_) {
+                          _hoveringControls = true;
+                          _hideTimer?.cancel();
+                        },
+                        onExit: (_) {
+                          _hoveringControls = false;
+                          _scheduleHide();
+                        },
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            // Scrubber with buffered bar + drag time tooltip.
-                            Stack(
-                              alignment: Alignment.centerLeft,
-                              children: [
-                                Positioned.fill(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                    ),
-                                    child: Center(
-                                      child: ClipRRect(
-                                        borderRadius: BorderRadius.circular(4),
-                                        child: SizedBox(
-                                          height: 4,
-                                          child: LinearProgressIndicator(
-                                            value: bufferedFraction,
-                                            backgroundColor: Colors.white
-                                                .withValues(alpha: 0.14),
-                                            valueColor:
-                                                AlwaysStoppedAnimation<Color>(
-                                                  Colors.white.withValues(
-                                                    alpha: 0.34,
+                            // Edge-to-edge slim scrubber with buffered bar.
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                              ),
+                              child: Stack(
+                                alignment: Alignment.centerLeft,
+                                children: [
+                                  Positioned.fill(
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                      ),
+                                      child: Center(
+                                        child: ClipRRect(
+                                          borderRadius:
+                                              BorderRadius.circular(4),
+                                          child: SizedBox(
+                                            height: _draggingScrubber ? 6 : 4,
+                                            child: LinearProgressIndicator(
+                                              value: bufferedFraction,
+                                              backgroundColor: Colors.white
+                                                  .withValues(alpha: 0.18),
+                                              valueColor:
+                                                  AlwaysStoppedAnimation<Color>(
+                                                    Colors.white.withValues(
+                                                      alpha: 0.38,
+                                                    ),
                                                   ),
-                                                ),
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
-                                SliderTheme(
-                                  data: SliderTheme.of(context).copyWith(
-                                    trackHeight: 4,
-                                    activeTrackColor: accent,
-                                    inactiveTrackColor: Colors.transparent,
-                                    thumbColor: accent,
-                                    thumbShape: const RoundSliderThumbShape(
-                                      enabledThumbRadius: 7,
-                                    ),
-                                    overlayShape: const RoundSliderOverlayShape(
-                                      overlayRadius: 14,
-                                    ),
-                                    showValueIndicator:
-                                        ShowValueIndicator.onDrag,
-                                    valueIndicatorColor: accent,
-                                    valueIndicatorTextStyle: const TextStyle(
-                                      color: Colors.black,
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                  child: Slider(
-                                    value: progress,
-                                    label: _formatDuration(displayPos),
-                                    onChangeStart: hasDuration
-                                        ? (v) {
-                                            _hideTimer?.cancel();
-                                            setState(() {
-                                              _draggingScrubber = true;
-                                              _scrubFraction = v;
-                                            });
-                                          }
-                                        : null,
-                                    onChanged: hasDuration
-                                        ? (v) =>
-                                              setState(() => _scrubFraction = v)
-                                        : null,
-                                    onChangeEnd: hasDuration
-                                        ? (v) async {
-                                            final target = Duration(
-                                              milliseconds:
-                                                  (duration.inMilliseconds * v)
-                                                      .round(),
-                                            );
-                                            setState(
-                                              () => _draggingScrubber = false,
-                                            );
-                                            await _b.seekTo(target);
-                                            _scheduleHide();
-                                          }
-                                        : null,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            Row(
-                              children: [
-                                IconButton(
-                                  visualDensity: VisualDensity.compact,
-                                  color: Colors.white,
-                                  icon: Icon(
-                                    _b.isPlaying
-                                        ? Icons.pause_rounded
-                                        : Icons.play_arrow_rounded,
-                                  ),
-                                  onPressed: _togglePlayPause,
-                                ),
-                                if (isWide)
-                                  Text(
-                                    '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  )
-                                else
-                                  Expanded(
-                                    child: Text(
-                                      '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Colors.white,
+                                  SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      trackHeight: _draggingScrubber ? 6 : 4,
+                                      activeTrackColor: accent,
+                                      inactiveTrackColor: Colors.transparent,
+                                      thumbColor: Colors.white,
+                                      overlayColor: accent.withValues(
+                                        alpha: 0.22,
+                                      ),
+                                      thumbShape: RoundSliderThumbShape(
+                                        enabledThumbRadius: _draggingScrubber
+                                            ? 8.5
+                                            : 6.5,
+                                        elevation: 3,
+                                      ),
+                                      overlayShape:
+                                          const RoundSliderOverlayShape(
+                                            overlayRadius: 15,
+                                          ),
+                                      showValueIndicator:
+                                          ShowValueIndicator.onDrag,
+                                      valueIndicatorShape:
+                                          const PaddleSliderValueIndicatorShape(),
+                                      valueIndicatorColor: accent,
+                                      valueIndicatorTextStyle: const TextStyle(
+                                        color: Colors.black,
+                                        fontWeight: FontWeight.w800,
                                         fontSize: 12,
-                                        fontWeight: FontWeight.w500,
+                                        fontFeatures: [
+                                          FontFeature.tabularFigures(),
+                                        ],
                                       ),
                                     ),
+                                    child: Slider(
+                                      value: progress,
+                                      label: _formatDuration(displayPos),
+                                      onChangeStart: hasDuration
+                                          ? (v) {
+                                              _hideTimer?.cancel();
+                                              setState(() {
+                                                _draggingScrubber = true;
+                                                _scrubFraction = v;
+                                              });
+                                            }
+                                          : null,
+                                      onChanged: hasDuration
+                                          ? (v) => setState(
+                                              () => _scrubFraction = v,
+                                            )
+                                          : null,
+                                      onChangeEnd: hasDuration
+                                          ? (v) async {
+                                              final target = Duration(
+                                                milliseconds:
+                                                    (duration.inMilliseconds *
+                                                            v)
+                                                        .round(),
+                                              );
+                                              setState(
+                                                () => _draggingScrubber = false,
+                                              );
+                                              await _b.seekTo(target);
+                                              _scheduleHide();
+                                            }
+                                          : null,
+                                    ),
                                   ),
-                                if (isWide) const Spacer(),
-                                _buildVolumeControl(
-                                  isMuted: isMuted,
-                                  isWide: isWide,
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            // Frosted glass pill control bar.
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(22),
+                              child: BackdropFilter(
+                                filter: ImageFilter.blur(
+                                  sigmaX: 18,
+                                  sigmaY: 18,
                                 ),
-                                // Playback speed selector.
-                                PopupMenuButton<double>(
-                                  tooltip: 'Playback speed ([ / ])',
-                                  color: const Color(0xFF1D232C),
-                                  onSelected: _setSpeed,
-                                  itemBuilder: (_) => [
-                                    for (final s in VideoPlayerView.speeds)
-                                      PopupMenuItem<double>(
-                                        value: s,
-                                        child: Row(
-                                          children: [
-                                            Icon(
-                                              Icons.check_rounded,
-                                              size: 16,
-                                              color:
-                                                  (s - _b.playbackRate).abs() <
-                                                      0.01
-                                                  ? accent
-                                                  : Colors.transparent,
+                                child: Container(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: isWide ? 10 : 6,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0x9912161E),
+                                    borderRadius: BorderRadius.circular(22),
+                                    border: Border.all(
+                                      color: Colors.white.withValues(
+                                        alpha: 0.14,
+                                      ),
+                                    ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(
+                                          alpha: 0.35,
+                                        ),
+                                        blurRadius: 20,
+                                        offset: const Offset(0, 6),
+                                      ),
+                                    ],
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        color: Colors.white,
+                                        icon: Icon(
+                                          _b.isPlaying
+                                              ? Icons.pause_rounded
+                                              : Icons.play_arrow_rounded,
+                                        ),
+                                        onPressed: _togglePlayPause,
+                                      ),
+                                      const SizedBox(width: 2),
+                                      if (isWide)
+                                        Text(
+                                          '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w600,
+                                            letterSpacing: 0.2,
+                                            fontFeatures: [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        )
+                                      else
+                                        Expanded(
+                                          child: Text(
+                                            '${_formatDuration(displayPos)} / ${hasDuration ? _formatDuration(duration) : '--:--'}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              fontFeatures: [
+                                                FontFeature.tabularFigures(),
+                                              ],
                                             ),
-                                            const SizedBox(width: 8),
-                                            Text(
-                                              _formatSpeed(s),
-                                              style: const TextStyle(
-                                                color: Colors.white,
+                                          ),
+                                        ),
+                                      if (isWide) const Spacer(),
+                                      _buildVolumeControl(
+                                        isMuted: isMuted,
+                                        isWide: isWide,
+                                      ),
+                                      // Modern pill playback speed selector.
+                                      Tooltip(
+                                        message: 'Playback speed ([ / ])',
+                                        child: Material(
+                                          key: _speedButtonKey,
+                                          color: Colors.transparent,
+                                          child: InkWell(
+                                            borderRadius:
+                                                BorderRadius.circular(10),
+                                            onTap: _openSpeedPopover,
+                                            child: Container(
+                                              margin:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 4,
+                                                  ),
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 9,
+                                                    vertical: 4,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    (_b.playbackRate - 1.0)
+                                                            .abs() >
+                                                        0.01
+                                                    ? accent.withValues(
+                                                        alpha: 0.22,
+                                                      )
+                                                    : Colors.white.withValues(
+                                                        alpha: 0.08,
+                                                      ),
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                                border: Border.all(
+                                                  color:
+                                                      (_b.playbackRate - 1.0)
+                                                              .abs() >
+                                                          0.01
+                                                      ? accent.withValues(
+                                                          alpha: 0.55,
+                                                        )
+                                                      : Colors.white.withValues(
+                                                          alpha: 0.12,
+                                                        ),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                _formatSpeed(_b.playbackRate),
+                                                style: TextStyle(
+                                                  color:
+                                                      (_b.playbackRate - 1.0)
+                                                              .abs() >
+                                                          0.01
+                                                      ? accent
+                                                      : Colors.white,
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w700,
+                                                  fontFeatures: const [
+                                                    FontFeature
+                                                        .tabularFigures(),
+                                                  ],
+                                                ),
                                               ),
                                             ),
-                                          ],
+                                          ),
                                         ),
                                       ),
-                                  ],
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 6,
-                                    ),
-                                    child: Text(
-                                      _formatSpeed(_b.playbackRate),
-                                      style: TextStyle(
-                                        color:
-                                            (_b.playbackRate - 1.0).abs() > 0.01
-                                            ? accent
-                                            : Colors.white,
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w700,
+                                      if (isWide)
+                                        IconButton(
+                                          tooltip: _loop
+                                              ? 'Loop on'
+                                              : 'Loop off',
+                                          visualDensity: VisualDensity.compact,
+                                          color: _loop
+                                              ? accent
+                                              : Colors.white.withValues(
+                                                  alpha: 0.82,
+                                                ),
+                                          icon: Icon(
+                                            _loop
+                                                ? Icons.repeat_one_rounded
+                                                : Icons.repeat_rounded,
+                                            size: 20,
+                                          ),
+                                          onPressed: () {
+                                            setState(() => _loop = !_loop);
+                                            _showToast(
+                                              _loop ? 'Loop on' : 'Loop off',
+                                            );
+                                          },
+                                        ),
+                                      if (isWide)
+                                        IconButton(
+                                          tooltip:
+                                              'Aspect ratio: ${_fitMode.label} (R)',
+                                          visualDensity: VisualDensity.compact,
+                                          color: _fitMode == VideoFitMode.fit
+                                              ? Colors.white.withValues(
+                                                  alpha: 0.82,
+                                                )
+                                              : accent,
+                                          icon: const Icon(
+                                            Icons.aspect_ratio_rounded,
+                                            size: 20,
+                                          ),
+                                          onPressed: _cycleFitMode,
+                                        ),
+                                      if (isWide &&
+                                          (widget.subtitles.isNotEmpty ||
+                                              widget
+                                                  .subtitleTracks
+                                                  .isNotEmpty ||
+                                              widget.onLoadSubtitle != null))
+                                        IconButton(
+                                          tooltip: widget.subtitles.isEmpty
+                                              ? 'Load subtitles (.srt/.vtt)'
+                                              : (_captionsEnabled
+                                                    ? 'Hide captions (C)'
+                                                    : 'Show captions (C)'),
+                                          visualDensity: VisualDensity.compact,
+                                          color:
+                                              (widget.subtitles.isNotEmpty &&
+                                                  _captionsEnabled)
+                                              ? accent
+                                              : Colors.white.withValues(
+                                                  alpha: 0.82,
+                                                ),
+                                          icon: Icon(
+                                            widget.subtitles.isNotEmpty &&
+                                                    _captionsEnabled
+                                                ? Icons.closed_caption_rounded
+                                                : Icons
+                                                      .closed_caption_off_rounded,
+                                            size: 20,
+                                          ),
+                                          onPressed: _openSubtitleSettingsSheet,
+                                        ),
+                                      if (isWide && widget.onNextVideo != null)
+                                        IconButton(
+                                          tooltip: 'Next video (N)',
+                                          visualDensity: VisualDensity.compact,
+                                          color: Colors.white.withValues(
+                                            alpha: 0.82,
+                                          ),
+                                          icon: const Icon(
+                                            Icons.skip_next_rounded,
+                                            size: 20,
+                                          ),
+                                          onPressed: widget.onNextVideo,
+                                        ),
+                                      if (isWide)
+                                        IconButton(
+                                          tooltip: 'Video info',
+                                          visualDensity: VisualDensity.compact,
+                                          color: _showInfo
+                                              ? accent
+                                              : Colors.white.withValues(
+                                                  alpha: 0.82,
+                                                ),
+                                          icon: const Icon(
+                                            Icons.tune_rounded,
+                                            size: 20,
+                                          ),
+                                          onPressed: () {
+                                            setState(
+                                              () => _showInfo = !_showInfo,
+                                            );
+                                            _scheduleHide();
+                                          },
+                                        ),
+                                      if (isWide &&
+                                          widget.onOpenExternal != null)
+                                        IconButton(
+                                          tooltip: 'Open in system player',
+                                          visualDensity: VisualDensity.compact,
+                                          color: Colors.white.withValues(
+                                            alpha: 0.82,
+                                          ),
+                                          icon: const Icon(
+                                            Icons.open_in_new_rounded,
+                                            size: 19,
+                                          ),
+                                          onPressed: widget.onOpenExternal,
+                                        ),
+                                      if (!isWide) _buildCompactOptionsMenu(),
+                                      IconButton(
+                                        tooltip: widget.isFullscreen
+                                            ? 'Exit fullscreen (F)'
+                                            : 'Fullscreen (F)',
+                                        visualDensity: VisualDensity.compact,
+                                        color: Colors.white,
+                                        icon: Icon(
+                                          widget.isFullscreen
+                                              ? Icons.fullscreen_exit_rounded
+                                              : Icons.fullscreen_rounded,
+                                          size: 22,
+                                        ),
+                                        onPressed: () {
+                                          widget.onToggleFullscreen();
+                                          _revealControls();
+                                        },
                                       ),
-                                    ),
+                                    ],
                                   ),
                                 ),
-                                // Loop toggle.
-                                if (isWide)
-                                  IconButton(
-                                    tooltip: _loop ? 'Loop on' : 'Loop off',
-                                    visualDensity: VisualDensity.compact,
-                                    color: _loop ? accent : Colors.white70,
-                                    icon: Icon(
-                                      _loop
-                                          ? Icons.repeat_one_rounded
-                                          : Icons.repeat_rounded,
-                                      size: 20,
-                                    ),
-                                    onPressed: () {
-                                      setState(() => _loop = !_loop);
-                                      _showToast(
-                                        _loop ? 'Loop on' : 'Loop off',
-                                      );
-                                    },
-                                  ),
-                                // Aspect / fit mode cycle.
-                                if (isWide)
-                                  IconButton(
-                                    tooltip:
-                                        'Aspect ratio: ${_fitMode.label} (R)',
-                                    visualDensity: VisualDensity.compact,
-                                    color: _fitMode == VideoFitMode.fit
-                                        ? Colors.white70
-                                        : accent,
-                                    icon: const Icon(
-                                      Icons.aspect_ratio_rounded,
-                                      size: 20,
-                                    ),
-                                    onPressed: _cycleFitMode,
-                                  ),
-                                if (isWide &&
-                                    (widget.subtitles.isNotEmpty ||
-                                        widget.onLoadSubtitle != null))
-                                  IconButton(
-                                    tooltip: widget.subtitles.isEmpty
-                                        ? 'Load subtitles (.srt/.vtt)'
-                                        : (_captionsEnabled
-                                              ? 'Hide captions (C)'
-                                              : 'Show captions (C)'),
-                                    visualDensity: VisualDensity.compact,
-                                    color:
-                                        (widget.subtitles.isNotEmpty &&
-                                            _captionsEnabled)
-                                        ? accent
-                                        : Colors.white70,
-                                    icon: Icon(
-                                      widget.subtitles.isNotEmpty &&
-                                              _captionsEnabled
-                                          ? Icons.closed_caption_rounded
-                                          : Icons.closed_caption_off_rounded,
-                                      size: 20,
-                                    ),
-                                    onPressed: () {
-                                      if (widget.subtitles.isNotEmpty) {
-                                        setState(
-                                          () => _captionsEnabled =
-                                              !_captionsEnabled,
-                                        );
-                                        _showToast(
-                                          _captionsEnabled
-                                              ? 'Captions: On'
-                                              : 'Captions: Off',
-                                        );
-                                      } else {
-                                        widget.onLoadSubtitle?.call();
-                                      }
-                                      _scheduleHide();
-                                    },
-                                  ),
-                                if (isWide && widget.onNextVideo != null)
-                                  IconButton(
-                                    tooltip: 'Next video (N)',
-                                    visualDensity: VisualDensity.compact,
-                                    color: Colors.white70,
-                                    icon: const Icon(
-                                      Icons.skip_next_rounded,
-                                      size: 20,
-                                    ),
-                                    onPressed: widget.onNextVideo,
-                                  ),
-                                if (isWide && widget.onTogglePip != null)
-                                  IconButton(
-                                    tooltip: 'Picture-in-Picture',
-                                    visualDensity: VisualDensity.compact,
-                                    color: Colors.white70,
-                                    icon: const Icon(
-                                      Icons.picture_in_picture_alt_rounded,
-                                      size: 19,
-                                    ),
-                                    onPressed: widget.onTogglePip,
-                                  ),
-                                // Info overlay.
-                                if (isWide)
-                                  IconButton(
-                                    tooltip: 'Video info',
-                                    visualDensity: VisualDensity.compact,
-                                    color: _showInfo ? accent : Colors.white70,
-                                    icon: const Icon(
-                                      Icons.tune_rounded,
-                                      size: 20,
-                                    ),
-                                    onPressed: () {
-                                      setState(() => _showInfo = !_showInfo);
-                                      _scheduleHide();
-                                    },
-                                  ),
-                                if (isWide && widget.onOpenExternal != null)
-                                  IconButton(
-                                    tooltip: 'Open in system player',
-                                    visualDensity: VisualDensity.compact,
-                                    color: Colors.white70,
-                                    icon: const Icon(
-                                      Icons.open_in_new_rounded,
-                                      size: 19,
-                                    ),
-                                    onPressed: widget.onOpenExternal,
-                                  ),
-                                if (!isWide) _buildCompactOptionsMenu(),
-                                IconButton(
-                                  tooltip: widget.isFullscreen
-                                      ? 'Exit fullscreen (F)'
-                                      : 'Fullscreen (F)',
-                                  visualDensity: VisualDensity.compact,
-                                  color: Colors.white,
-                                  icon: Icon(
-                                    widget.isFullscreen
-                                        ? Icons.fullscreen_exit_rounded
-                                        : Icons.fullscreen_rounded,
-                                    size: 22,
-                                  ),
-                                  onPressed: () {
-                                    widget.onToggleFullscreen();
-                                    _revealControls();
-                                  },
-                                ),
-                              ],
+                              ),
                             ),
                           ],
                         ),
@@ -1535,18 +2450,38 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   Widget _roundTransportBtn({
     required IconData icon,
     required double size,
+    double diameter = 46,
     required String tooltip,
     required VoidCallback onPressed,
   }) {
-    return Material(
-      color: Colors.black.withValues(alpha: 0.48),
-      shape: const CircleBorder(),
-      child: IconButton(
-        tooltip: tooltip,
-        iconSize: size,
-        color: Colors.white,
-        icon: Icon(icon),
-        onPressed: onPressed,
+    return ClipOval(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        child: Material(
+          color: const Color(0x8A0A0D12),
+          shape: CircleBorder(
+            side: BorderSide(color: Colors.white.withValues(alpha: 0.26)),
+          ),
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: onPressed,
+            child: Tooltip(
+              message: tooltip,
+              child: SizedBox(
+                width: diameter,
+                height: diameter,
+                child: Icon(
+                  icon,
+                  size: size,
+                  color: Colors.white,
+                  shadows: const [
+                    Shadow(color: Colors.black54, blurRadius: 5),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

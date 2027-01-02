@@ -14,6 +14,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/drive_item.dart';
+import '../models/pending_upload.dart';
 import '../models/storage_breakdown.dart';
 import '../models/telegram_session.dart';
 import '../models/transfer_task.dart';
@@ -178,6 +179,8 @@ class DriveController extends ChangeNotifier {
   List<DriveItem> _items = const [];
   List<DriveItem> _continueWatchingItems = const [];
   List<SyncConflict> _syncConflicts = const [];
+  List<PendingUpload> _pendingUploads = const [];
+  Map<String, String> _searchSnippets = const {};
   String _searchQuery = '';
   int _totalBytes = 0;
   StorageBreakdown _storageBreakdown = StorageBreakdown.empty;
@@ -332,7 +335,10 @@ class DriveController extends ChangeNotifier {
   String get searchQuery => _searchQuery;
   bool get contentSearchEnabled => _contentSearchEnabled;
   bool get contentIndexRefreshing => _contentIndexRefreshing;
+  bool get fts5SearchAvailable => _db.isFts5Available;
+  String? searchSnippetFor(String itemId) => _searchSnippets[itemId];
   List<SyncConflict> get syncConflicts => _syncConflicts;
+  List<PendingUpload> get pendingUploads => _pendingUploads;
   int get totalBytes => _totalBytes;
   StorageBreakdown get storageBreakdown => _storageBreakdown;
 
@@ -501,6 +507,7 @@ class DriveController extends ChangeNotifier {
         } else if (_session!.hasChannel) {
           _authStep = AuthStep.ready;
           await _reloadItems();
+          await _refreshPendingUploads();
           _startPeriodicSync();
           unawaited(purgeExpiredTrash());
           // Connect silently in background; user stays able to browse local index immediately.
@@ -1634,20 +1641,29 @@ class DriveController extends ChangeNotifier {
         rawItems = await _db.listPinnedOffline(query: _searchQuery);
       case DriveView.myDrive:
         if (_activeTag != null && _activeTag!.isNotEmpty) {
+          _searchSnippets = const {};
           rawItems = await _db.listByTag(_activeTag!);
         } else if (_searchQuery.trim().isNotEmpty) {
           final matches = await _db.search(_searchQuery);
           if (_contentSearchEnabled) {
             await _refreshCachedContentIndex();
             final byId = {for (final item in matches) item.id: item};
-            for (final item in await _db.searchCachedContent(_searchQuery)) {
-              byId.putIfAbsent(item.id, () => item);
+            final nextSnippets = <String, String>{};
+            final hits = await _db.searchCachedContentRanked(_searchQuery);
+            for (final hit in hits) {
+              byId.putIfAbsent(hit.item.id, () => hit.item);
+              if (hit.snippet != null && hit.snippet!.trim().isNotEmpty) {
+                nextSnippets[hit.item.id] = hit.snippet!;
+              }
             }
+            _searchSnippets = nextSnippets;
             rawItems = byId.values.toList();
           } else {
+            _searchSnippets = const {};
             rawItems = matches;
           }
         } else if (_activeFilter != DriveFilter.all) {
+          _searchSnippets = const {};
           // SQL-filtered and capped so drives with 10k–50k+ files stay instant.
           rawItems = await _db.listActiveFilesFiltered(
             filter: _activeFilter,
@@ -1656,6 +1672,7 @@ class DriveController extends ChangeNotifier {
             limit: 500,
           );
         } else {
+          _searchSnippets = const {};
           rawItems = await _db.listChildren(_currentFolderId);
         }
     }
@@ -2624,6 +2641,8 @@ class DriveController extends ChangeNotifier {
 
     await _acquireTransferSlot();
     final uploadedMessageIds = <int>[];
+    String? uploadKey;
+    var resumeHadExistingChunks = false;
 
     try {
       await _awaitTransferSchedule(task);
@@ -2714,6 +2733,31 @@ class DriveController extends ChangeNotifier {
           ? TelegramService.encryptedChunkSize
           : TelegramService.singleDocumentMaxSize;
       final totalChunks = max(1, (fileSize / chunkSize).ceil());
+
+      // Check for a saved resumable upload checkpoint for multi-chunk uploads.
+      final completedByIndex = <int, FileChunk>{};
+      if (totalChunks > 1) {
+        uploadKey = PendingUpload.buildKey(
+          channelId: channel.id,
+          filePath: filePath,
+          fileSize: fileSize,
+          chunkSize: chunkSize,
+          encrypted: shouldEncrypt,
+          sha256: contentSha256,
+        );
+        final existing = await _db.getPendingUpload(uploadKey);
+        if (existing != null &&
+            existing.totalChunks == totalChunks &&
+            existing.chunks.isNotEmpty) {
+          for (final chunk in existing.chunks) {
+            if (chunk.index >= 0 && chunk.index < totalChunks) {
+              completedByIndex[chunk.index] = chunk;
+            }
+          }
+          resumeHadExistingChunks = completedByIndex.isNotEmpty;
+        }
+      }
+
       final uploadedCat = StorageCategory.classify(
         mimeType: mimeType,
         fileName: effectiveName,
@@ -2754,11 +2798,24 @@ class DriveController extends ChangeNotifier {
       int uploadedRawTotal = 0;
 
       try {
+        if (resumeHadExistingChunks) {
+          task.detail =
+              'Resuming from chunk ${completedByIndex.length + 1}/$totalChunks…';
+          _notifyTransferProgress();
+        }
         for (var i = 0; i < totalChunks; i++) {
           await task.control.checkpoint();
 
           final remaining = fileSize - uploadedRawTotal;
           final rawLength = min(chunkSize, remaining);
+          final cachedChunk = completedByIndex[i];
+          if (cachedChunk != null) {
+            chunks.add(cachedChunk);
+            uploadedRawTotal += rawLength;
+            task.transferredBytes = uploadedRawTotal;
+            _notifyTransferProgress();
+            continue;
+          }
           final tgFileName = totalChunks == 1
               ? (shouldEncrypt ? '$effectiveName.fgem' : effectiveName)
               : '$effectiveName.part${(i + 1).toString().padLeft(3, '0')}${shouldEncrypt ? '.fgem' : ''}';
@@ -2896,14 +2953,36 @@ class DriveController extends ChangeNotifier {
 
           uploadedMessageIds.add(uploaded.messageId);
           await task.control.checkpoint();
-          chunks.add(
-            FileChunk(
-              index: i,
-              messageId: uploaded.messageId,
-              size: uploaded.size,
-              encrypted: shouldEncrypt,
-            ),
+          final fileChunk = FileChunk(
+            index: i,
+            messageId: uploaded.messageId,
+            size: uploaded.size,
+            encrypted: shouldEncrypt,
           );
+          chunks.add(fileChunk);
+          completedByIndex[i] = fileChunk;
+          if (uploadKey != null && totalChunks > 1) {
+            final checkpoint = PendingUpload(
+              uploadKey: uploadKey,
+              filePath: filePath,
+              effectiveName: effectiveName,
+              parentId: targetParentId,
+              channelId: channel.id,
+              fileSize: fileSize,
+              chunkSize: chunkSize,
+              totalChunks: totalChunks,
+              encrypted: shouldEncrypt,
+              sha256: contentSha256,
+              itemToReplaceId: itemToReplace?.id,
+              mimeType: mimeType,
+              chunks: List<FileChunk>.from(chunks),
+              updatedAt: DateTime.now().toUtc(),
+            );
+            try {
+              await _db.upsertPendingUpload(checkpoint);
+              await _refreshPendingUploads();
+            } catch (_) {}
+          }
           uploadedRawTotal += rawLength;
           task.transferredBytes = uploadedRawTotal;
           _notifyTransferProgress();
@@ -2945,6 +3024,12 @@ class DriveController extends ChangeNotifier {
         updatedAt: now,
       );
       await _db.upsert(item);
+      if (uploadKey != null) {
+        try {
+          await _db.deletePendingUpload(uploadKey);
+          await _refreshPendingUploads();
+        } catch (_) {}
+      }
 
       if (item.pinnedOffline) {
         try {
@@ -3023,12 +3108,23 @@ class DriveController extends ChangeNotifier {
       }
       return true;
     } on TransferCancelledException {
-      // Clean up any chunks already committed before cancellation.
-      if (uploadedMessageIds.isNotEmpty) {
+      // Clean up checkpoint and any chunks committed before explicit cancel.
+      final toDelete = <int>{...uploadedMessageIds};
+      if (uploadKey != null) {
+        try {
+          final existing = await _db.getPendingUpload(uploadKey);
+          if (existing != null) {
+            toDelete.addAll(existing.chunks.map((c) => c.messageId));
+          }
+          await _db.deletePendingUpload(uploadKey);
+          await _refreshPendingUploads();
+        } catch (_) {}
+      }
+      if (toDelete.isNotEmpty) {
         try {
           await _telegram.deleteChannelMessages(
             channel: channel,
-            messageIds: uploadedMessageIds,
+            messageIds: toDelete.toList(),
           );
         } catch (_) {}
       }
@@ -3286,7 +3382,9 @@ class DriveController extends ChangeNotifier {
       task.status = TransferStatus.completed;
       task.transferredBytes = fileSize;
       task.detail = existingItem != null ? 'Saved changes' : 'Created document';
-      _notifyTransferCompleted(task);
+      if (existingItem == null) {
+        _notifyTransferCompleted(task);
+      }
       _statusMessage = existingItem != null
           ? 'Saved "$effectiveName"'
           : 'Created "$effectiveName"';
@@ -5186,6 +5284,148 @@ class DriveController extends ChangeNotifier {
       _busy = false;
       notifyListeners();
     }
+  }
+
+  Future<void> _refreshPendingUploads() async {
+    try {
+      final channelId = _session?.channel?.id;
+      _pendingUploads = await _db.listPendingUploads(channelId: channelId);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  /// Resumes a persisted interrupted chunked upload from its saved checkpoint.
+  Future<bool> resumePendingUpload(PendingUpload pending) async {
+    final file = File(pending.filePath);
+    if (!await file.exists()) {
+      _error = 'Source file no longer exists: ${pending.effectiveName}';
+      notifyListeners();
+      return false;
+    }
+    DriveItem? itemToReplace;
+    if (pending.itemToReplaceId != null) {
+      itemToReplace = await _db.getById(pending.itemToReplaceId!);
+    }
+    return _uploadPreparedFile(
+      pending.filePath,
+      effectiveName: pending.effectiveName,
+      targetParentId: pending.parentId,
+      itemToReplace: itemToReplace,
+    );
+  }
+
+  /// Discards a persisted upload checkpoint and deletes its orphan Telegram chunks.
+  Future<void> discardPendingUpload(PendingUpload pending) async {
+    await _db.deletePendingUpload(pending.uploadKey);
+    await _refreshPendingUploads();
+    final channel = _session?.channel;
+    if (channel != null && pending.chunks.isNotEmpty) {
+      try {
+        await _ensureConnected();
+        final referenced = await _db.collectReferencedMessageIds();
+        final orphanIds = pending.chunks
+            .map((c) => c.messageId)
+            .where((id) => !referenced.contains(id))
+            .toList();
+        if (orphanIds.isNotEmpty) {
+          await _telegram.deleteChannelMessages(
+            channel: channel,
+            messageIds: orphanIds,
+          );
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Lists all active Drive files inside [parentId] (for sidecar subtitles, etc.).
+  Future<List<DriveItem>> listSiblingItems(String? parentId) async {
+    return _db.listChildren(parentId);
+  }
+
+  /// Lists all active Markdown notes in the drive (for wikilink resolution).
+  Future<List<DriveItem>> listAllMarkdownNotes() async {
+    final all = await _db.listActiveFiles();
+    return all.where((item) {
+      final lower = item.name.toLowerCase();
+      final mime = (item.mimeType ?? '').toLowerCase();
+      return lower.endsWith('.md') ||
+          lower.endsWith('.markdown') ||
+          lower.endsWith('.mdown') ||
+          mime == 'text/markdown';
+    }).toList();
+  }
+
+  /// Looks up a Drive item by its ID (used for `ferrogram://item/<id>` embeds).
+  Future<DriveItem?> getItemById(String id) => _db.getById(id);
+
+  /// Finds all cached Markdown notes containing a wikilink targeting [target].
+  Future<List<({DriveItem item, String excerpt})>> findMarkdownBacklinks(
+    DriveItem target,
+  ) async {
+    final candidates = await _db.loadCachedMarkdownContents();
+    final targetName = target.name.toLowerCase();
+    final targetStem = _markdownStem(target.name).toLowerCase();
+    final linkRe = RegExp(r'\[\[([^\[\]]+)\]\]');
+    final hits = <({DriveItem item, String excerpt})>[];
+    for (final entry in candidates) {
+      if (entry.item.id == target.id) continue;
+      String? matchedLine;
+      for (final match in linkRe.allMatches(entry.content)) {
+        final raw = match.group(1)?.trim() ?? '';
+        final targetPart = raw.split('|').first.split('#').first.trim();
+        final base = targetPart.contains('/')
+            ? targetPart.split('/').last.trim()
+            : targetPart;
+        final baseLower = base.toLowerCase();
+        final baseStem = _markdownStem(base).toLowerCase();
+        if (baseLower == targetName ||
+            baseLower == targetStem ||
+            baseStem == targetStem) {
+          final start = entry.content.lastIndexOf('\n', match.start);
+          final end = entry.content.indexOf('\n', match.end);
+          matchedLine = entry.content
+              .substring(
+                start < 0 ? 0 : start + 1,
+                end < 0 ? entry.content.length : end,
+              )
+              .trim();
+          break;
+        }
+      }
+      if (matchedLine != null) {
+        hits.add((item: entry.item, excerpt: matchedLine));
+      }
+    }
+    return hits;
+  }
+
+  /// Upserts a Markdown note's text into the cached content index immediately
+  /// so FTS5 search and backlinks reflect edits before the next full sweep.
+  Future<void> indexCachedTextNow({
+    required DriveItem item,
+    required String content,
+    required String cachePath,
+  }) async {
+    try {
+      await _db.upsertCachedContentIndex(
+        itemId: item.id,
+        updatedAt: item.updatedAt.millisecondsSinceEpoch,
+        modifiedAt: DateTime.now().toUtc().millisecondsSinceEpoch,
+        cachePath: cachePath,
+        content: content,
+      );
+    } catch (_) {}
+  }
+
+  static String _markdownStem(String name) {
+    final trimmed = name.trim();
+    final lower = trimmed.toLowerCase();
+    for (final ext in const ['.markdown', '.mdown', '.md']) {
+      if (lower.endsWith(ext) && trimmed.length > ext.length) {
+        return trimmed.substring(0, trimmed.length - ext.length);
+      }
+    }
+    return trimmed;
   }
 
   @override

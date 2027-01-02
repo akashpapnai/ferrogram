@@ -223,7 +223,7 @@ class MiniAudioPlayer extends StatelessWidget {
                       const SizedBox(width: 4),
                       if (!compact)
                         IconButton(
-                          tooltip: 'Previous',
+                          tooltip: 'Previous (P / Shift+←)',
                           icon: const Icon(Icons.skip_previous_rounded),
                           iconSize: 22,
                           visualDensity: VisualDensity.compact,
@@ -232,7 +232,9 @@ class MiniAudioPlayer extends StatelessWidget {
                               : null,
                         ),
                       IconButton.filledTonal(
-                        tooltip: service.isPlaying ? 'Pause' : 'Play',
+                        tooltip: service.isPlaying
+                            ? 'Pause (Space)'
+                            : 'Play (Space)',
                         style: IconButton.styleFrom(
                           minimumSize: const Size(38, 38),
                           padding: EdgeInsets.zero,
@@ -251,7 +253,7 @@ class MiniAudioPlayer extends StatelessWidget {
                       ),
                       if (!compact)
                         IconButton(
-                          tooltip: 'Next',
+                          tooltip: 'Next (N / Shift+→)',
                           icon: const Icon(Icons.skip_next_rounded),
                           iconSize: 22,
                           visualDensity: VisualDensity.compact,
@@ -588,7 +590,7 @@ class _ExpandedPlayerSheetState extends State<_ExpandedPlayerSheet> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   IconButton(
-                    tooltip: 'Shuffle',
+                    tooltip: 'Shuffle (S)',
                     color: service.shuffle ? accent : muted,
                     onPressed: service.toggleShuffle,
                     icon: const Icon(Icons.shuffle_rounded, size: 22),
@@ -637,7 +639,7 @@ class _ExpandedPlayerSheetState extends State<_ExpandedPlayerSheet> {
                   ),
                   const SizedBox(width: 8),
                   IconButton(
-                    tooltip: 'Repeat: ${service.repeatMode.name}',
+                    tooltip: 'Repeat: ${service.repeatMode.name} (R)',
                     color: service.repeatMode != AudioRepeatMode.off
                         ? accent
                         : muted,

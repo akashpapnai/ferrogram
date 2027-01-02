@@ -52,6 +52,19 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+
+  // Enforce a single window/engine/tray icon: when re-launched (e.g. from the
+  // desktop launcher or dock while hidden in the system tray), surface and
+  // focus the existing window instead of creating another instance.
+  GList* windows = gtk_application_get_windows(GTK_APPLICATION(application));
+  if (windows != nullptr) {
+    GtkWindow* existing_window = GTK_WINDOW(windows->data);
+    gtk_window_deiconify(existing_window);
+    gtk_widget_show(GTK_WIDGET(existing_window));
+    gtk_window_present(existing_window);
+    return;
+  }
+
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
@@ -199,7 +212,15 @@ MyApplication* my_application_new() {
   g_set_prgname(APPLICATION_ID);
   g_set_application_name("FerroGram");
 
+  // Run as a single-instance GTK application so re-launching FerroGram while
+  // it is hidden in the system tray activates the existing instance instead of
+  // spawning duplicate windows and tray icons.
+#if GLIB_CHECK_VERSION(2, 74, 0)
+  const GApplicationFlags app_flags = G_APPLICATION_DEFAULT_FLAGS;
+#else
+  const GApplicationFlags app_flags = G_APPLICATION_FLAGS_NONE;
+#endif
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
-                                     G_APPLICATION_NON_UNIQUE, nullptr));
+                                     app_flags, nullptr));
 }

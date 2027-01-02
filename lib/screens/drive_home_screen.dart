@@ -23,6 +23,7 @@ import '../services/zip_service.dart';
 import '../state/drive_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/context_menu.dart';
+import '../widgets/drawer_edge_peek.dart';
 import '../widgets/drive_item_tile.dart';
 import '../widgets/empty_state.dart';
 import '../widgets/ferrogram_logo.dart';
@@ -58,6 +59,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
     'com.ferrogram.ferrogram/launcher_shortcuts',
   );
 
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _searchCtrl = TextEditingController();
   final _searchFocusNode = FocusNode();
   final _keyboardFocusNode = FocusNode();
@@ -194,6 +196,73 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         } else {
           _confirmMoveMultipleToTrash(controller, selected);
         }
+        return KeyEventResult.handled;
+      }
+    }
+
+    // Mini audio player keyboard shortcuts (only when no text field is focused
+    // and no modifier key like Ctrl/Meta/Alt is held).
+    final isAltPressed = HardwareKeyboard.instance.isAltPressed;
+    final isShiftPressed = HardwareKeyboard.instance.isShiftPressed;
+    if (controller.audioPlayback.hasActiveTrack &&
+        !_isTextFieldFocused &&
+        !isCtrlOrMeta &&
+        !isAltPressed) {
+      final audio = controller.audioPlayback;
+      if (key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.keyK ||
+          key == LogicalKeyboardKey.mediaPlayPause) {
+        unawaited(audio.togglePlayPause());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaTrackNext ||
+          key == LogicalKeyboardKey.keyN ||
+          (isShiftPressed && key == LogicalKeyboardKey.arrowRight)) {
+        unawaited(audio.next());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.mediaTrackPrevious ||
+          key == LogicalKeyboardKey.keyP ||
+          (isShiftPressed && key == LogicalKeyboardKey.arrowLeft)) {
+        unawaited(audio.previous());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft ||
+          key == LogicalKeyboardKey.keyJ) {
+        unawaited(audio.seekBy(const Duration(seconds: -10)));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowRight ||
+          key == LogicalKeyboardKey.keyL) {
+        unawaited(audio.seekBy(const Duration(seconds: 10)));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        unawaited(audio.adjustVolume(0.1));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowDown) {
+        unawaited(audio.adjustVolume(-0.1));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyM) {
+        unawaited(audio.toggleMute());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyS) {
+        audio.toggleShuffle();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyR) {
+        audio.cycleRepeatMode();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.bracketLeft) {
+        unawaited(audio.stepSpeed(-1));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.bracketRight) {
+        unawaited(audio.stepSpeed(1));
         return KeyEventResult.handled;
       }
     }
@@ -1907,6 +1976,8 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         autofocus: true,
         onKeyEvent: (node, event) => _handleKeyEvent(controller, node, event),
         child: Scaffold(
+          key: _scaffoldKey,
+          drawerEdgeDragWidth: 32,
           drawer: isWide
               ? null
               : Drawer(
@@ -2018,7 +2089,10 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                   ],
                 )
               : _buildMobileSearchAppBar(controller, theme),
-          body: DropTarget(
+          body: DrawerEdgePeek(
+            enabled: !isWide && !selectionActive && !_internalDragActive,
+            onOpenDrawer: () => _scaffoldKey.currentState?.openDrawer(),
+            child: DropTarget(
             enable:
                 !controller.viewingTrash &&
                 (Platform.isLinux || Platform.isMacOS || Platform.isWindows) &&
@@ -2233,6 +2307,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
                 ),
               ],
             ),
+          ),
           ),
           bottomNavigationBar: Column(
             mainAxisSize: MainAxisSize.min,
@@ -5366,6 +5441,7 @@ class _DriveHomeScreenState extends State<DriveHomeScreen>
         thumbnailFile: thumb,
         selected: isSelected,
         selectionMode: inSelectionMode,
+        searchSnippet: controller.searchSnippetFor(item.id),
         enableInternalDrag: !controller.viewingTrash,
         onInternalDragChanged: (active) {
           _internalDragActive = active;

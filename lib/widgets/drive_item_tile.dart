@@ -268,6 +268,7 @@ class DriveItemTile extends StatefulWidget {
     this.dragItemsBuilder,
     this.onDropItems,
     this.onInternalDragChanged,
+    this.searchSnippet,
   });
 
   final DriveItem item;
@@ -285,6 +286,7 @@ class DriveItemTile extends StatefulWidget {
   final List<DriveItem> Function()? dragItemsBuilder;
   final void Function(List<DriveItem> items)? onDropItems;
   final void Function(bool active)? onInternalDragChanged;
+  final String? searchSnippet;
 
   @override
   State<DriveItemTile> createState() => _DriveItemTileState();
@@ -447,6 +449,49 @@ class _DriveItemTileState extends State<DriveItemTile> {
       widget.item.isFile &&
       ((widget.item.mimeType ?? '').toLowerCase() == 'application/pdf' ||
           widget.item.name.toLowerCase().endsWith('.pdf'));
+
+  Widget _buildSnippetText(ThemeData theme, String snippet) {
+    final baseStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurface.withValues(alpha: 0.72),
+      fontStyle: FontStyle.italic,
+      height: 1.25,
+    );
+    final matchStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.primary,
+      backgroundColor: theme.colorScheme.primary.withValues(alpha: 0.14),
+      fontWeight: FontWeight.w700,
+      fontStyle: FontStyle.normal,
+      height: 1.25,
+    );
+    final spans = <InlineSpan>[];
+    var cursor = 0;
+    while (cursor < snippet.length) {
+      final start = snippet.indexOf('«', cursor);
+      if (start < 0) {
+        spans.add(TextSpan(text: snippet.substring(cursor), style: baseStyle));
+        break;
+      }
+      if (start > cursor) {
+        spans.add(
+          TextSpan(text: snippet.substring(cursor, start), style: baseStyle),
+        );
+      }
+      final end = snippet.indexOf('»', start + 1);
+      if (end < 0) {
+        spans.add(TextSpan(text: snippet.substring(start), style: baseStyle));
+        break;
+      }
+      spans.add(
+        TextSpan(text: snippet.substring(start + 1, end), style: matchStyle),
+      );
+      cursor = end + 1;
+    }
+    return Text.rich(
+      TextSpan(children: spans),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
 
   Widget _checkCircle(BuildContext context, {bool overImage = false}) {
     final theme = Theme.of(context);
@@ -816,106 +861,159 @@ class _DriveItemTileState extends State<DriveItemTile> {
                       )
                     : Padding(
                         padding: const EdgeInsets.fromLTRB(16, 14, 6, 14),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
+                        child: LayoutBuilder(
+                          builder: (context, cardConstraints) {
+                            final maxH = cardConstraints.maxHeight;
+                            final isCompactH = maxH.isFinite && maxH < 158;
+                            final iconBoxSize = (maxH.isFinite && maxH < 140)
+                                ? 40.0
+                                : 48.0;
+                            final showTags =
+                                item.tags.isNotEmpty &&
+                                (!maxH.isFinite || maxH >= 100);
+                            final titleLines =
+                                (isCompactH && showTags) ||
+                                    (maxH.isFinite && maxH < 118)
+                                ? 1
+                                : 2;
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Container(
-                                  width: 48,
-                                  height: 48,
-                                  decoration: BoxDecoration(
-                                    color: iconColor.withValues(alpha: 0.14),
-                                    borderRadius: BorderRadius.circular(14),
-                                    border: Border.all(
-                                      color: iconColor.withValues(alpha: 0.22),
+                                Row(
+                                  children: [
+                                    Container(
+                                      width: iconBoxSize,
+                                      height: iconBoxSize,
+                                      decoration: BoxDecoration(
+                                        color: iconColor.withValues(
+                                          alpha: 0.14,
+                                        ),
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(
+                                          color: iconColor.withValues(
+                                            alpha: 0.22,
+                                          ),
+                                        ),
+                                      ),
+                                      child: Icon(
+                                        icon,
+                                        color: iconColor,
+                                        size: iconBoxSize * 0.54,
+                                      ),
+                                    ),
+                                Expanded(
+                                  child: Align(
+                                    alignment: Alignment.centerRight,
+                                    child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      alignment: Alignment.centerRight,
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (item.starred)
+                                            const Padding(
+                                              padding:
+                                                  EdgeInsets.only(right: 2),
+                                              child: Tooltip(
+                                                message: 'Starred',
+                                                child: Icon(
+                                                  Icons.star_rounded,
+                                                  size: 18,
+                                                  color: Color(0xFFF5B301),
+                                                ),
+                                              ),
+                                            ),
+                                          if (item.pinnedOffline)
+                                            const Padding(
+                                              padding:
+                                                  EdgeInsets.only(right: 2),
+                                              child: Tooltip(
+                                                message: 'Available offline',
+                                                child: Icon(
+                                                  Icons.offline_pin_rounded,
+                                                  size: 17,
+                                                  color: Color(0xFF2AB7A9),
+                                                ),
+                                              ),
+                                            ),
+                                          if (item.encrypted)
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                right: 2,
+                                              ),
+                                              child: Tooltip(
+                                                message:
+                                                    'AES-256-GCM encrypted',
+                                                child: Icon(
+                                                  Icons.lock_rounded,
+                                                  size: 17,
+                                                  color: theme
+                                                      .colorScheme.secondary,
+                                                ),
+                                              ),
+                                            ),
+                                          if (widget.selectionMode ||
+                                              (selected &&
+                                                  !widget.selectionMode))
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                right: 4,
+                                              ),
+                                              child: _checkCircle(context),
+                                            )
+                                          else ...[
+                                            if (_hovered &&
+                                                widget.onToggleSelect != null)
+                                              _checkCircle(context),
+                                            _menuButton(context),
+                                          ],
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                  child: Icon(icon, color: iconColor, size: 26),
                                 ),
-                                const Spacer(),
-                                if (item.starred)
-                                  const Padding(
-                                    padding: EdgeInsets.only(right: 2),
-                                    child: Tooltip(
-                                      message: 'Starred',
-                                      child: Icon(
-                                        Icons.star_rounded,
-                                        size: 18,
-                                        color: Color(0xFFF5B301),
-                                      ),
-                                    ),
-                                  ),
-                                if (item.pinnedOffline)
-                                  const Padding(
-                                    padding: EdgeInsets.only(right: 2),
-                                    child: Tooltip(
-                                      message: 'Available offline',
-                                      child: Icon(
-                                        Icons.offline_pin_rounded,
-                                        size: 17,
-                                        color: Color(0xFF2AB7A9),
-                                      ),
-                                    ),
-                                  ),
-                                if (item.encrypted)
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 2),
-                                    child: Tooltip(
-                                      message: 'AES-256-GCM encrypted',
-                                      child: Icon(
-                                        Icons.lock_rounded,
-                                        size: 17,
-                                        color: theme.colorScheme.secondary,
-                                      ),
-                                    ),
-                                  ),
-                                if (widget.selectionMode ||
-                                    (selected && !widget.selectionMode))
-                                  Padding(
-                                    padding: const EdgeInsets.only(right: 4),
-                                    child: _checkCircle(context),
-                                  )
-                                else ...[
-                                  if (_hovered && widget.onToggleSelect != null)
-                                    _checkCircle(context),
-                                  _menuButton(context),
-                                ],
                               ],
                             ),
-                            const Spacer(),
-                            Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: Text(
-                                item.name,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                  height: 1.25,
+                                const Spacer(),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 10),
+                                  child: Text(
+                                    item.name,
+                                    maxLines: titleLines,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium?.copyWith(
+                                      fontWeight: FontWeight.w600,
+                                      height: 1.25,
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Padding(
-                              padding: const EdgeInsets.only(right: 10),
-                              child: Text(
-                                item.isFolder
-                                    ? 'Folder'
-                                    : '${FormatUtils.formatBytes(item.size)} · ${FormatUtils.formatDate(item.updatedAt)}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall,
-                              ),
-                            ),
-                            if (item.tags.isNotEmpty) ...[
-                              const SizedBox(height: 5),
-                              Padding(
-                                padding: const EdgeInsets.only(right: 10),
-                                child: _tagChipsRow(theme, item.tags, maxVisible: 2),
-                              ),
-                            ],
-                          ],
+                                SizedBox(height: isCompactH ? 4 : 6),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 10),
+                                  child: Text(
+                                    item.isFolder
+                                        ? 'Folder'
+                                        : '${FormatUtils.formatBytes(item.size)} · ${FormatUtils.formatDate(item.updatedAt)}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall,
+                                  ),
+                                ),
+                                if (showTags) ...[
+                                  SizedBox(height: isCompactH ? 4 : 5),
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 10),
+                                    child: _tagChipsRow(
+                                      theme,
+                                      item.tags,
+                                      maxVisible: isCompactH ? 1 : 2,
+                                      singleLine: isCompactH,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            );
+                          },
                         ),
                       ),
               ),
@@ -1147,6 +1245,11 @@ class _DriveItemTileState extends State<DriveItemTile> {
                                   ' · ${FormatUtils.formatDate(item.updatedAt)}',
                         style: theme.textTheme.bodySmall,
                       ),
+                      if (widget.searchSnippet != null &&
+                          widget.searchSnippet!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        _buildSnippetText(theme, widget.searchSnippet!),
+                      ],
                       if (item.tags.isNotEmpty) ...[
                         const SizedBox(height: 4),
                         _tagChipsRow(theme, item.tags, maxVisible: 3),
@@ -1169,50 +1272,64 @@ class _DriveItemTileState extends State<DriveItemTile> {
     ThemeData theme,
     List<String> tags, {
     required int maxVisible,
+    bool singleLine = false,
   }) {
     final visible = tags.take(maxVisible).toList();
     final extra = tags.length - visible.length;
     final chipBg = theme.colorScheme.primary.withValues(alpha: 0.13);
     final chipFg = theme.colorScheme.primary;
+    final chips = <Widget>[
+      for (final t in visible)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+          decoration: BoxDecoration(
+            color: chipBg,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            '#$t',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: chipFg,
+            ),
+          ),
+        ),
+      if (extra > 0)
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(
+            '+$extra',
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
+            ),
+          ),
+        ),
+    ];
+    if (singleLine) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (chips.isNotEmpty) Flexible(child: chips.first),
+          for (var i = 1; i < chips.length; i++) ...[
+            const SizedBox(width: 4),
+            chips[i],
+          ],
+        ],
+      );
+    }
     return Wrap(
       spacing: 4,
       runSpacing: 3,
-      children: [
-        for (final t in visible)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-            decoration: BoxDecoration(
-              color: chipBg,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text(
-              '#$t',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: chipFg,
-              ),
-            ),
-          ),
-        if (extra > 0)
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-            decoration: BoxDecoration(
-              color: theme.colorScheme.onSurface.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Text(
-              '+$extra',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                color: theme.colorScheme.onSurface.withValues(alpha: 0.65),
-              ),
-            ),
-          ),
-      ],
+      children: chips,
     );
   }
 }

@@ -2,17 +2,22 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:markdown/markdown.dart' as md;
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/drive_item.dart';
 import '../models/markdown_reading_prefs.dart';
 import '../models/transfer_task.dart';
+import '../services/clipboard_image_service.dart';
 import '../services/format_utils.dart';
+import '../services/markdown_links.dart';
 import '../services/office_file_utils.dart';
 import '../state/drive_controller.dart';
 import '../widgets/find_replace_bar.dart';
@@ -712,6 +717,11 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
   String? _loadError;
   MarkdownReadingPrefs _readingPrefs = const MarkdownReadingPrefs();
   bool _readingPrefsModified = false;
+  List<DriveItem> _allNotes = const [];
+  List<({DriveItem item, String excerpt})> _backlinks = const [];
+  bool _uploadingImage = false;
+  String? _loadedCachePath;
+  final Map<String, File> _localPreviewImages = {};
 
   bool get _canEdit => !widget.readOnly;
   bool get _isEditorFocused => _editorFocus.hasFocus;
@@ -1098,10 +1108,19 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
       _suppressTextListener = true;
       _editorCtrl.value = TextEditingValue(text: text);
       _suppressTextListener = false;
+      _loadedCachePath = file.path;
       setState(() {
         _dirty = false;
         _loading = false;
       });
+      unawaited(
+        controller.indexCachedTextNow(
+          item: item,
+          content: text,
+          cachePath: file.path,
+        ),
+      );
+      unawaited(_refreshLinksAndBacklinks());
       _onDriveControllerChanged();
     } on TransferCancelledException {
       // Closed while loading.
@@ -1176,6 +1195,14 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
         _dirty = false;
         _remoteUpdateAvailable = null;
       });
+      unawaited(
+        controller.indexCachedTextNow(
+          item: saved,
+          content: _editorCtrl.text,
+          cachePath: _loadedCachePath ?? saved.id,
+        ),
+      );
+      unawaited(_refreshLinksAndBacklinks());
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('Saved "${saved.name}"')));
       return true;
@@ -1565,13 +1592,446 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
 
   Future<void> _launchLink(String? href) async {
     if (href == null || href.trim().isEmpty) return;
-    final uri = Uri.tryParse(href.trim());
+    final trimmed = href.trim();
+    if (trimmed.startsWith('ferrogram-wiki:')) {
+      final rawTarget = Uri.decodeComponent(
+        trimmed.substring('ferrogram-wiki:'.length),
+      );
+      await _openWikiLink(rawTarget);
+      return;
+    }
+    final uri = Uri.tryParse(trimmed);
     if (uri == null || !{'http', 'https', 'mailto'}.contains(uri.scheme)) {
       return;
     }
     try {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {}
+  }
+
+  Future<void> _refreshLinksAndBacklinks() async {
+    try {
+      final notes = await _driveController.listAllMarkdownNotes();
+      final current = _item;
+      final backlinks = current == null
+          ? const <({DriveItem item, String excerpt})>[]
+          : await _driveController.findMarkdownBacklinks(current);
+      if (!mounted) return;
+      setState(() {
+        _allNotes = notes;
+        _backlinks = backlinks;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _openWikiLink(String rawInner) async {
+    final parsed = MarkdownLinks.parseInner(rawInner);
+    if (parsed == null) return;
+    if (_allNotes.isEmpty) {
+      await _refreshLinksAndBacklinks();
+      if (!mounted) return;
+    }
+    final match = MarkdownLinks.resolveNote(
+      parsed.target,
+      _allNotes,
+      currentParentId: _item?.parentId,
+    );
+    if (match != null) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => MarkdownEditorScreen(
+            existingItem: match,
+            onDownload: widget.onDownload,
+          ),
+        ),
+      );
+      if (mounted) unawaited(_refreshLinksAndBacklinks());
+      return;
+    }
+
+    if (!_canEdit) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Note "${parsed.target}" was not found.')),
+      );
+      return;
+    }
+
+    final newName = MarkdownLinks.normalizeNewNoteName(parsed.target);
+    final create = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Create linked note?'),
+        content: Text('"$newName" does not exist yet. Create it now?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    if (create != true || !mounted) return;
+
+    final stem = MarkdownLinks.stemOfNote(newName);
+    final initial = Uint8List.fromList(utf8.encode('# $stem\n\n'));
+    final created = await _driveController.saveDocumentBytes(
+      fileName: newName,
+      bytes: initial,
+      mimeType: 'text/markdown',
+      parentId: _item?.parentId,
+      useCurrentFolder: _item?.parentId == null,
+    );
+    if (created == null || !mounted) return;
+    unawaited(_refreshLinksAndBacklinks());
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MarkdownEditorScreen(
+          existingItem: created,
+          onDownload: widget.onDownload,
+        ),
+      ),
+    );
+    if (mounted) unawaited(_refreshLinksAndBacklinks());
+  }
+
+  Future<void> _insertWikiLinkPicker() async {
+    await _refreshLinksAndBacklinks();
+    if (!mounted) return;
+    final notes = _allNotes
+        .where((n) => n.id != _item?.id)
+        .toList()
+      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    final filterCtrl = TextEditingController();
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final q = filterCtrl.text.trim().toLowerCase();
+          final filtered = q.isEmpty
+              ? notes
+              : notes
+                    .where((n) => n.name.toLowerCase().contains(q))
+                    .toList();
+          return AlertDialog(
+            title: const Text('Insert wikilink'),
+            content: SizedBox(
+              width: 380,
+              height: 320,
+              child: Column(
+                children: [
+                  TextField(
+                    controller: filterCtrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search_rounded),
+                      hintText: 'Search notes or type a new name…',
+                    ),
+                    onChanged: (_) => setDialogState(() {}),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        for (final note in filtered)
+                          ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.description_outlined),
+                            title: Text(MarkdownLinks.stemOfNote(note.name)),
+                            subtitle: Text(note.name),
+                            onTap: () => Navigator.pop(
+                              ctx,
+                              MarkdownLinks.stemOfNote(note.name),
+                            ),
+                          ),
+                        if (q.isNotEmpty)
+                          ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.add_link_rounded),
+                            title: Text('Link new note "${filterCtrl.text.trim()}"'),
+                            onTap: () =>
+                                Navigator.pop(ctx, filterCtrl.text.trim()),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    filterCtrl.dispose();
+    if (selected == null || selected.trim().isEmpty || !mounted) return;
+    _insertTextAtCursor('[[${selected.trim()}]]');
+  }
+
+  void _insertTextAtCursor(String snippet) {
+    final value = _editorCtrl.value;
+    final sel = value.selection;
+    final start = sel.isValid ? sel.start : value.text.length;
+    final end = sel.isValid ? sel.end : value.text.length;
+    final nextText = value.text.replaceRange(start, end, snippet);
+    _editorCtrl.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: start + snippet.length),
+    );
+    _editorFocus.requestFocus();
+  }
+
+  Future<void> _handleSmartPaste() async {
+    if (!_canEdit || !_isEditorFocused) return;
+    final img = await ClipboardImageService.readImage();
+    if (img != null && mounted) {
+      await _uploadAndInsertImageBytes(
+        bytes: img.bytes,
+        extension: img.extension,
+        mimeType: img.mimeType,
+        altLabel: 'pasted image',
+      );
+      return;
+    }
+    // Fall back cleanly to standard plain-text paste.
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text != null && text.isNotEmpty && mounted) {
+      _insertTextAtCursor(text);
+    }
+  }
+
+  Future<void> _pickAndInsertImageFromDevice() async {
+    final picked = await FilePicker.pickFiles(type: FileType.image);
+    if (picked.isEmpty || !mounted) return;
+    final filePath = picked.first.path;
+    if (filePath == null || filePath.isEmpty) return;
+    final file = File(filePath);
+    if (!await file.exists()) return;
+    final bytes = await file.readAsBytes();
+    final ext = p.extension(filePath).replaceFirst('.', '').toLowerCase();
+    final safeExt = ext.isEmpty ? 'png' : ext;
+    final mime = switch (safeExt) {
+      'jpg' || 'jpeg' => 'image/jpeg',
+      'webp' => 'image/webp',
+      'gif' => 'image/gif',
+      _ => 'image/png',
+    };
+    await _uploadAndInsertImageBytes(
+      bytes: bytes,
+      extension: safeExt,
+      mimeType: mime,
+      altLabel: p.basenameWithoutExtension(filePath),
+    );
+  }
+
+  Future<void> _uploadAndInsertImageBytes({
+    required Uint8List bytes,
+    required String extension,
+    required String mimeType,
+    required String altLabel,
+  }) async {
+    if (_uploadingImage) return;
+    setState(() => _uploadingImage = true);
+    try {
+      final now = DateTime.now();
+      String two(int n) => n.toString().padLeft(2, '0');
+      final stamp =
+          '${now.year}${two(now.month)}${two(now.day)}-${two(now.hour)}${two(now.minute)}${two(now.second)}';
+      final fileName = 'image-$stamp.$extension';
+      final saved = await _driveController.saveDocumentBytes(
+        fileName: fileName,
+        bytes: bytes,
+        mimeType: mimeType,
+        parentId: _item?.parentId,
+        useCurrentFolder: _item?.parentId == null,
+      );
+      if (saved == null || !mounted) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                _driveController.error ?? 'Could not upload image.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+      // Cache locally for instant preview rendering.
+      try {
+        final tempDir = await getTemporaryDirectory();
+        final cacheDir = Directory(p.join(tempDir.path, 'ferrogram_media_cache'));
+        await cacheDir.create(recursive: true);
+        final cachedFile = File(p.join(cacheDir.path, '${saved.id}_${saved.name}'));
+        await cachedFile.writeAsBytes(bytes, flush: true);
+        _localPreviewImages[saved.id] = cachedFile;
+      } catch (_) {}
+
+      if (!mounted) return;
+      final cleanAlt = altLabel.replaceAll(RegExp(r'[\[\]]'), '').trim();
+      _insertTextAtCursor(
+        '![${cleanAlt.isEmpty ? 'image' : cleanAlt}](ferrogram://item/${saved.id})',
+      );
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Inserted "$fileName"')),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Image insert failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _uploadingImage = false);
+    }
+  }
+
+  void _openBacklinksSheet() {
+    unawaited(_refreshLinksAndBacklinks());
+    final outgoing = MarkdownLinks.extractOutgoingLinks(_editorCtrl.text);
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: DraggableScrollableSheet(
+          initialChildSize: 0.52,
+          minChildSize: 0.3,
+          maxChildSize: 0.85,
+          expand: false,
+          builder: (ctx, scrollCtrl) {
+            final theme = Theme.of(ctx);
+            return ListView(
+              controller: scrollCtrl,
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Links & Backlinks',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    if (_canEdit)
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _insertWikiLinkPicker();
+                        },
+                        icon: const Icon(Icons.add_link_rounded, size: 18),
+                        label: const Text('Insert link'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'BACKLINKS (${_backlinks.length})',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    letterSpacing: 1.0,
+                    fontWeight: FontWeight.w700,
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                if (_backlinks.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      'No cached notes link to "${MarkdownLinks.stemOfNote(_fileName)}" yet.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  )
+                else
+                  for (final hit in _backlinks)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.call_received_rounded, size: 18),
+                      title: Text(MarkdownLinks.stemOfNote(hit.item.name)),
+                      subtitle: Text(
+                        hit.excerpt,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => MarkdownEditorScreen(
+                              existingItem: hit.item,
+                              onDownload: widget.onDownload,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                const Divider(height: 28),
+                Text(
+                  'OUTGOING WIKILINKS (${outgoing.length})',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    letterSpacing: 1.0,
+                    fontWeight: FontWeight.w700,
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                if (outgoing.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      'Use [[Note Name]] to link to other Markdown files in your Drive.',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  )
+                else
+                  for (final link in outgoing)
+                    Builder(
+                      builder: (_) {
+                        final resolved = MarkdownLinks.resolveNote(
+                          link.target,
+                          _allNotes,
+                          currentParentId: _item?.parentId,
+                        );
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            resolved != null
+                                ? Icons.call_made_rounded
+                                : Icons.add_circle_outline_rounded,
+                            size: 18,
+                            color: resolved != null
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.onSurface.withValues(
+                                    alpha: 0.5,
+                                  ),
+                          ),
+                          title: Text(link.displayLabel),
+                          subtitle: Text(
+                            resolved != null ? resolved.name : 'Not created yet',
+                          ),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _openWikiLink(link.raw);
+                          },
+                        );
+                      },
+                    ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
   }
 
   Widget _buildToolbar(ThemeData theme, MarkdownSurfacePalette palette) {
@@ -1628,6 +2088,52 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
               'Link ($mod+K)',
               _insertLink,
               color: palette.ink,
+            ),
+            _toolBtn(
+              Icons.hub_outlined,
+              'Insert wikilink ([[note]])',
+              _insertWikiLinkPicker,
+              color: palette.ink,
+            ),
+            PopupMenuButton<String>(
+              tooltip: 'Insert or paste image',
+              icon: _uploadingImage
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      Icons.image_outlined,
+                      size: 20,
+                      color: palette.ink.withValues(alpha: 0.85),
+                    ),
+              onSelected: (choice) {
+                if (choice == 'paste') _handleSmartPaste();
+                if (choice == 'device') _pickAndInsertImageFromDevice();
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 'paste',
+                  child: Row(
+                    children: [
+                      const Icon(Icons.content_paste_rounded, size: 18),
+                      const SizedBox(width: 10),
+                      Text('Paste image ($mod+V)'),
+                    ],
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: 'device',
+                  child: Row(
+                    children: [
+                      Icon(Icons.photo_library_outlined, size: 18),
+                      SizedBox(width: 10),
+                      Text('Pick image from device…'),
+                    ],
+                  ),
+                ),
+              ],
             ),
             _toolBtn(
               Icons.format_quote_rounded,
@@ -1777,8 +2283,10 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
     // Pre-validate parsing so unusual syntax can fall back cleanly to raw text
     // instead of leaving the viewer unusable.
     try {
-      md.Document(extensionSet: md.ExtensionSet.gitHubFlavored)
-          .parseLines(const LineSplitter().convert(rawText));
+      md.Document(
+        extensionSet: md.ExtensionSet.gitHubFlavored,
+        inlineSyntaxes: [_WikiLinkInlineSyntax()],
+      ).parseLines(const LineSplitter().convert(rawText));
     } catch (_) {
       return wrapSurface(
         LayoutBuilder(
@@ -1832,6 +2340,7 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
               controller: syncScroll ? _previewScrollCtrl : null,
               selectable: true,
               extensionSet: md.ExtensionSet.gitHubFlavored,
+              inlineSyntaxes: [_WikiLinkInlineSyntax()],
               builders: {
                 'pre': _MarkdownCodeBlockBuilder(
                   palette: palette,
@@ -1850,6 +2359,33 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                           _buildImagePlaceholder(theme, palette, alt),
                     ),
                   );
+                }
+                if (uri.scheme == 'data' && uri.data != null) {
+                  try {
+                    return ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Image.memory(
+                        uri.data!.contentAsBytes(),
+                        errorBuilder: (_, _, _) =>
+                            _buildImagePlaceholder(theme, palette, alt),
+                      ),
+                    );
+                  } catch (_) {
+                    return _buildImagePlaceholder(theme, palette, alt);
+                  }
+                }
+                if (uri.scheme == 'ferrogram' && uri.host == 'item') {
+                  final itemId = uri.pathSegments.isNotEmpty
+                      ? uri.pathSegments.first
+                      : '';
+                  if (itemId.isNotEmpty) {
+                    return _DriveMarkdownImage(
+                      itemId: itemId,
+                      localFile: _localPreviewImages[itemId],
+                      controller: _driveController,
+                      placeholder: _buildImagePlaceholder(theme, palette, alt),
+                    );
+                  }
                 }
                 return _buildImagePlaceholder(theme, palette, alt);
               },
@@ -1989,7 +2525,7 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
     final listPattern = RegExp(r'^(\s*(?:[-*+]|\d+[.)])\s+)(.*)$');
     final hrPattern = RegExp(r'^ {0,3}(?:[-*_]\s*){3,}$');
     final inlinePattern = RegExp(
-      r'''(`+[^`]+`+|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\[[^\]]+\]\([^)]+\)|\*[^*]+\*|_[^_]+_)''',
+      r'''(`+[^`]+`+|!?\[\[[^\[\]\n]+\]\]|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\[[^\]]+\]\([^)]+\)|\*[^*]+\*|_[^_]+_)''',
     );
 
     for (var index = 0; index < lines.length; index++) {
@@ -2157,6 +2693,21 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
       final token = match.group(0)!;
       if (token.startsWith('`')) {
         spans.add(TextSpan(text: token, style: codeStyle));
+      } else if (token.startsWith('[[') || token.startsWith('![[')) {
+        final isEmbed = token.startsWith('!');
+        final inner = token.substring(isEmbed ? 3 : 2, token.length - 2);
+        spans
+          ..add(TextSpan(text: isEmbed ? '![[' : '[[', style: dimMarker))
+          ..add(
+            TextSpan(
+              text: inner,
+              style: baseStyle.copyWith(
+                color: isEmbed ? palette.accent : palette.linkColor,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          )
+          ..add(TextSpan(text: ']]', style: dimMarker));
       } else if (token.startsWith('[')) {
         final closeBracket = token.indexOf('](');
         if (closeBracket > 0) {
@@ -2508,6 +3059,10 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                 _runIfEditorFocused(_insertLink),
             const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () =>
                 _runIfEditorFocused(_insertLink),
+            const SingleActivator(LogicalKeyboardKey.keyV, control: true): () =>
+                _runIfEditorFocused(_handleSmartPaste),
+            const SingleActivator(LogicalKeyboardKey.keyV, meta: true): () =>
+                _runIfEditorFocused(_handleSmartPaste),
             const SingleActivator(
               LogicalKeyboardKey.keyQ,
               control: true,
@@ -2787,6 +3342,15 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
                   ),
                 const SizedBox(width: 4),
                 IconButton(
+                  tooltip: 'Links & Backlinks (${_backlinks.length})',
+                  onPressed: _openBacklinksSheet,
+                  icon: Badge(
+                    isLabelVisible: _backlinks.isNotEmpty,
+                    label: Text('${_backlinks.length}'),
+                    child: const Icon(Icons.hub_outlined),
+                  ),
+                ),
+                IconButton(
                   tooltip: 'Find & Replace ($mod+F)',
                   onPressed: () {
                     setState(() => _showFindBar = !_showFindBar);
@@ -3023,6 +3587,95 @@ class _MarkdownEditorScreenState extends State<MarkdownEditorScreen> {
         ),
       ),
       ),
+    );
+  }
+}
+
+class _WikiLinkInlineSyntax extends md.InlineSyntax {
+  _WikiLinkInlineSyntax() : super(r'\[\[([^\[\]\n]+)\]\]');
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final inner = match.group(1) ?? '';
+    final parsed = MarkdownLinks.parseInner(inner);
+    if (parsed == null) return false;
+    final el = md.Element.text('a', parsed.displayLabel);
+    el.attributes['href'] = 'ferrogram-wiki:${Uri.encodeComponent(inner)}';
+    parser.addNode(el);
+    return true;
+  }
+}
+
+class _DriveMarkdownImage extends StatefulWidget {
+  const _DriveMarkdownImage({
+    required this.itemId,
+    required this.controller,
+    required this.placeholder,
+    this.localFile,
+  });
+
+  final String itemId;
+  final File? localFile;
+  final DriveController controller;
+  final Widget placeholder;
+
+  @override
+  State<_DriveMarkdownImage> createState() => _DriveMarkdownImageState();
+}
+
+class _DriveMarkdownImageState extends State<_DriveMarkdownImage> {
+  Future<File?>? _fileFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _fileFuture = _resolve();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DriveMarkdownImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.itemId != widget.itemId ||
+        oldWidget.localFile?.path != widget.localFile?.path) {
+      _fileFuture = _resolve();
+    }
+  }
+
+  Future<File?> _resolve() async {
+    final local = widget.localFile;
+    if (local != null && await local.exists()) return local;
+    final item = await widget.controller.getItemById(widget.itemId);
+    if (item == null || !item.isFile) return null;
+    try {
+      return await widget.controller.downloadItemToCache(item);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<File?>(
+      future: _fileFuture,
+      builder: (context, snapshot) {
+        final file = snapshot.data;
+        if (file != null) {
+          return ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Image.file(
+              file,
+              errorBuilder: (_, _, _) => widget.placeholder,
+            ),
+          );
+        }
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const SizedBox(
+            height: 96,
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          );
+        }
+        return widget.placeholder;
+      },
     );
   }
 }

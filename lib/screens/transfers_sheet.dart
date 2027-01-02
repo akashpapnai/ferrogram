@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../models/pending_upload.dart';
 import '../models/transfer_task.dart';
 import '../services/format_utils.dart';
 import '../state/drive_controller.dart';
@@ -43,6 +44,7 @@ class TransfersSheet extends StatelessWidget {
             return 0;
           });
         final finishedTasks = transfers.where((t) => t.isFinished).toList();
+        final pendingUploads = controller.pendingUploads;
 
         final totalActiveBytes =
             activeTasks.fold<int>(0, (sum, t) => sum + t.totalBytes);
@@ -237,7 +239,7 @@ class TransfersSheet extends StatelessWidget {
                 ),
               const Divider(height: 1),
               Expanded(
-                child: transfers.isEmpty
+                child: transfers.isEmpty && pendingUploads.isEmpty
                     ? const EmptyState(
                         icon: Icons.swap_vert_rounded,
                         title: 'No transfers yet',
@@ -249,14 +251,20 @@ class TransfersSheet extends StatelessWidget {
                           // Build a flat virtualized item list so queues with
                           // 69–500+ transfers only instantiate visible cards.
                           final rows = <Object>[];
+                          if (pendingUploads.isNotEmpty) {
+                            rows.add('RESUMABLE UPLOADS');
+                            rows.addAll(pendingUploads);
+                          }
                           if (activeTasks.isNotEmpty) {
-                            if (finishedTasks.isNotEmpty) {
+                            if (finishedTasks.isNotEmpty ||
+                                pendingUploads.isNotEmpty) {
                               rows.add('IN PROGRESS');
                             }
                             rows.addAll(activeTasks);
                           }
                           if (finishedTasks.isNotEmpty) {
-                            if (activeTasks.isNotEmpty) {
+                            if (activeTasks.isNotEmpty ||
+                                pendingUploads.isNotEmpty) {
                               rows.add('RECENT');
                             }
                             rows.addAll(finishedTasks);
@@ -274,6 +282,12 @@ class TransfersSheet extends StatelessWidget {
                                     top: index == 0 ? 0 : 6,
                                   ),
                                   child: _sectionLabel(theme, entry),
+                                );
+                              }
+                              if (entry is PendingUpload) {
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: _PendingUploadCard(pending: entry),
                                 );
                               }
                               return Padding(
@@ -307,6 +321,89 @@ class TransfersSheet extends StatelessWidget {
           fontWeight: FontWeight.w700,
           color: theme.colorScheme.onSurface.withValues(alpha: 0.45),
         ),
+      ),
+    );
+  }
+}
+
+class _PendingUploadCard extends StatelessWidget {
+  const _PendingUploadCard({required this.pending});
+
+  final PendingUpload pending;
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = context.read<DriveController>();
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final pct = (pending.progress * 100).round();
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest.withValues(
+          alpha: isDark ? 0.45 : 0.65,
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: theme.colorScheme.primary.withValues(alpha: 0.25),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.cloud_upload_outlined,
+            color: theme.colorScheme.primary,
+            size: 22,
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  pending.effectiveName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${pending.completedChunks}/${pending.totalChunks} chunks saved ($pct%) · ${FormatUtils.formatBytes(pending.uploadedRawBytes)} / ${FormatUtils.formatBytes(pending.fileSize)}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurface.withValues(alpha: 0.68),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: pending.progress,
+                    minHeight: 4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Tooltip(
+            message: 'Resume upload',
+            child: IconButton(
+              icon: const Icon(Icons.play_arrow_rounded),
+              color: theme.colorScheme.primary,
+              onPressed: () => controller.resumePendingUpload(pending),
+            ),
+          ),
+          Tooltip(
+            message: 'Discard checkpoint',
+            child: IconButton(
+              icon: const Icon(Icons.delete_outline_rounded, size: 20),
+              onPressed: () => controller.discardPendingUpload(pending),
+            ),
+          ),
+        ],
       ),
     );
   }

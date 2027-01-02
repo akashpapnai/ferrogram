@@ -13,20 +13,29 @@ class DesktopBackgroundService with WindowListener, TrayListener {
 
   static final DesktopBackgroundService _instance =
       DesktopBackgroundService._();
+  static bool _initialized = false;
 
   static bool get _isDesktop =>
       Platform.isLinux || Platform.isMacOS || Platform.isWindows;
 
   static Future<void> initialize() async {
-    if (!_isDesktop) return;
+    if (!_isDesktop || _initialized) return;
 
     await windowManager.ensureInitialized();
     try {
+      // Remove any stale tray indicator left over from a Dart hot restart.
+      try {
+        await trayManager.destroy();
+      } catch (_) {}
       await _instance._configureTray();
+      trayManager.removeListener(_instance);
+      windowManager.removeListener(_instance);
       trayManager.addListener(_instance);
       windowManager.addListener(_instance);
       await windowManager.setPreventClose(true);
+      _initialized = true;
     } catch (error, stackTrace) {
+      _initialized = false;
       trayManager.removeListener(_instance);
       windowManager.removeListener(_instance);
       try {
@@ -94,11 +103,17 @@ class DesktopBackgroundService with WindowListener, TrayListener {
   }
 
   Future<void> _quit() async {
+    _initialized = false;
+    trayManager.removeListener(this);
+    windowManager.removeListener(this);
     try {
       await trayManager.destroy();
     } catch (error, stackTrace) {
       _logFailure('remove FerroGram tray icon', error, stackTrace);
     }
+    try {
+      await windowManager.setPreventClose(false);
+    } catch (_) {}
     try {
       await windowManager.destroy();
     } catch (error, stackTrace) {

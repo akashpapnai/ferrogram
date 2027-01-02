@@ -7,20 +7,38 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../models/drive_item.dart';
+import '../models/pending_upload.dart';
+
+/// A cached-content search match with an optional highlighted snippet.
+class CachedContentHit {
+  const CachedContentHit({
+    required this.item,
+    this.snippet,
+    this.rank = 0.0,
+  });
+
+  final DriveItem item;
+  final String? snippet;
+  final double rank;
+}
 
 /// Cross-platform SQLite metadata index for FerroGram.
 /// Uses `sqflite_common_ffi` on Windows/Linux/macOS and native `sqflite` on Android/iOS.
 class DatabaseService {
-  static const int _schemaVersion = 8;
+  static const int _schemaVersion = 9;
   static const String _dbFileName = 'ferrogram_index.db';
   static const String _table = 'drive_items';
   static const String _tombstonesTable = 'index_tombstones';
   static const String _conflictsTable = 'sync_conflicts';
   static const String _cachedContentTable = 'cached_content_index';
+  static const String _cachedContentFtsTable = 'cached_content_fts';
+  static const String _pendingUploadsTable = 'pending_uploads';
   static const int maxCachedContentIndexBytes = 100 * 1024 * 1024;
 
   Database? _db;
   Future<Database>? _openFuture;
+  bool _ftsAvailable = false;
+  bool _ftsChecked = false;
   static bool _ffiInitialized = false;
 
   static void ensureInitializedForPlatform() {
@@ -108,6 +126,8 @@ class DatabaseService {
             content TEXT NOT NULL
           )
         ''');
+        await _ensurePendingUploadsTable(db);
+        await _tryCreateFtsTable(db);
         await db.execute(
           'CREATE INDEX idx_drive_items_parent ON $_table(parent_id)',
         );
@@ -217,9 +237,95 @@ class DatabaseService {
             )
           ''');
         }
+        if (oldVersion < 9) {
+          await _ensurePendingUploadsTable(db);
+          final created = await _tryCreateFtsTable(db);
+          if (created) {
+            await _backfillFtsTable(db);
+          }
+        }
+      },
+      onOpen: (db) async {
+        await _detectFtsAvailability(db);
       },
     );
   }
+
+  static Future<void> _ensurePendingUploadsTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $_pendingUploadsTable (
+        upload_key TEXT PRIMARY KEY,
+        file_path TEXT NOT NULL,
+        effective_name TEXT NOT NULL,
+        parent_id TEXT,
+        channel_id INTEGER NOT NULL,
+        file_size INTEGER NOT NULL,
+        chunk_size INTEGER NOT NULL,
+        total_chunks INTEGER NOT NULL,
+        encrypted INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT,
+        item_to_replace_id TEXT,
+        mime_type TEXT,
+        chunks_json TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_pending_uploads_channel ON $_pendingUploadsTable(channel_id, updated_at DESC)',
+    );
+  }
+
+  Future<bool> _tryCreateFtsTable(Database db) async {
+    try {
+      await db.execute('''
+        CREATE VIRTUAL TABLE IF NOT EXISTS $_cachedContentFtsTable USING fts5(
+          item_id UNINDEXED,
+          content,
+          tokenize='unicode61 remove_diacritics 2'
+        )
+      ''');
+      _ftsAvailable = true;
+      _ftsChecked = true;
+      return true;
+    } catch (e) {
+      debugPrint('SQLite FTS5 unavailable, falling back to LIKE search: $e');
+      _ftsAvailable = false;
+      _ftsChecked = true;
+      return false;
+    }
+  }
+
+  Future<void> _backfillFtsTable(Database db) async {
+    try {
+      final countRows = await db.rawQuery(
+        'SELECT COUNT(*) AS c FROM $_cachedContentFtsTable',
+      );
+      final count = (countRows.first['c'] as num?)?.toInt() ?? 0;
+      if (count > 0) return;
+      await db.execute('''
+        INSERT INTO $_cachedContentFtsTable (item_id, content)
+        SELECT item_id, content FROM $_cachedContentTable
+      ''');
+    } catch (e) {
+      debugPrint('FTS5 backfill skipped: $e');
+    }
+  }
+
+  Future<void> _detectFtsAvailability(Database db) async {
+    if (_ftsChecked) return;
+    try {
+      final rows = await db.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [_cachedContentFtsTable],
+      );
+      _ftsAvailable = rows.isNotEmpty;
+    } catch (_) {
+      _ftsAvailable = false;
+    }
+    _ftsChecked = true;
+  }
+
+  bool get isFts5Available => _ftsAvailable;
 
   @visibleForTesting
   static Future<void> ensurePlaybackColumns(Database db) async {
@@ -304,6 +410,8 @@ class DatabaseService {
               content TEXT NOT NULL
             )
           ''');
+          await _ensurePendingUploadsTable(db);
+          await _tryCreateFtsTable(db);
           await db.execute(
             'CREATE INDEX idx_drive_items_continue_watching ON $_table(last_watched_at_ms DESC) WHERE playback_position_ms > 0 AND deleted_at IS NULL',
           );
@@ -865,6 +973,17 @@ class DatabaseService {
         'cache_path': cachePath,
         'content': content,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
+      if (_ftsAvailable) {
+        await txn.delete(
+          _cachedContentFtsTable,
+          where: 'item_id = ?',
+          whereArgs: [itemId],
+        );
+        await txn.insert(_cachedContentFtsTable, {
+          'item_id': itemId,
+          'content': content,
+        });
+      }
       return true;
     });
   }
@@ -881,27 +1000,100 @@ class DatabaseService {
     final batch = db.batch();
     for (final id in staleIds) {
       batch.delete(_cachedContentTable, where: 'item_id = ?', whereArgs: [id]);
+      if (_ftsAvailable) {
+        batch.delete(
+          _cachedContentFtsTable,
+          where: 'item_id = ?',
+          whereArgs: [id],
+        );
+      }
     }
     await batch.commit(noResult: true);
   }
 
-  Future<List<DriveItem>> searchCachedContent(String query) async {
+  /// Builds a safe FTS5 MATCH query supporting quoted phrases and prefix terms.
+  @visibleForTesting
+  static String buildFtsQuery(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final phraseRe = RegExp(r'"([^"]+)"|(\S+)');
+    final parts = <String>[];
+    for (final m in phraseRe.allMatches(trimmed)) {
+      final phrase = m.group(1);
+      final token = m.group(2);
+      if (phrase != null) {
+        final cleaned = phrase.replaceAll('"', ' ').trim();
+        if (cleaned.isNotEmpty) parts.add('"$cleaned"');
+      } else if (token != null) {
+        final cleaned = token.replaceAll(RegExp(r'["*\(\):^]'), '').trim();
+        if (cleaned.isEmpty) continue;
+        // Quote non-alphanumeric terms safely; use prefix match on plain words.
+        if (RegExp(r'^[\p{L}\p{N}_]+$', unicode: true).hasMatch(cleaned)) {
+          parts.add('$cleaned*');
+        } else {
+          parts.add('"$cleaned"');
+        }
+      }
+    }
+    return parts.join(' AND ');
+  }
+
+  Future<List<CachedContentHit>> searchCachedContentRanked(
+    String query, {
+    int limit = 200,
+  }) async {
+    final db = await _database();
+    await _detectFtsAvailability(db);
+
+    if (_ftsAvailable) {
+      final ftsQuery = buildFtsQuery(query);
+      if (ftsQuery.isEmpty) return const [];
+      try {
+        final rows = await db.rawQuery(
+          '''
+          SELECT d.*,
+                 snippet($_cachedContentFtsTable, 1, '«', '»', '…', 18) AS _snippet,
+                 bm25($_cachedContentFtsTable) AS _rank
+          FROM $_cachedContentFtsTable
+          INNER JOIN $_cachedContentTable c ON c.item_id = $_cachedContentFtsTable.item_id
+          INNER JOIN $_table d ON d.id = c.item_id
+          WHERE $_cachedContentFtsTable MATCH ?
+            AND d.type = 'file'
+            AND d.deleted_at IS NULL
+            AND c.updated_at = d.updated_at
+          ORDER BY _rank ASC, d.updated_at DESC
+          LIMIT ?
+          ''',
+          [ftsQuery, limit],
+        );
+        return [
+          for (final row in rows)
+            CachedContentHit(
+              item: DriveItem.fromDbMap(row),
+              snippet: row['_snippet'] as String?,
+              rank: (row['_rank'] as num?)?.toDouble() ?? 0.0,
+            ),
+        ];
+      } catch (e) {
+        debugPrint('FTS5 query failed, falling back to LIKE: $e');
+      }
+    }
+
     final terms = query
         .trim()
         .toLowerCase()
         .split(RegExp(r'\s+'))
         .where((term) => term.isNotEmpty)
-        .map(_escapeLike)
         .toList();
     if (terms.isEmpty) return const [];
-
-    final db = await _database();
+    final escapedTerms = terms.map(_escapeLike).toList();
     final conditions = List.filled(
-      terms.length,
+      escapedTerms.length,
       r"LOWER(c.content) LIKE ? ESCAPE '\'",
     ).join(' AND ');
-    final rows = await db.rawQuery('''
-      SELECT d.*
+    final rows = await db.rawQuery(
+      '''
+      SELECT d.*, c.content AS _content
       FROM $_table d
       INNER JOIN $_cachedContentTable c ON c.item_id = d.id
       WHERE d.type = 'file'
@@ -909,9 +1101,118 @@ class DatabaseService {
         AND c.updated_at = d.updated_at
         AND $conditions
       ORDER BY d.updated_at DESC, LOWER(d.name) ASC
-      LIMIT 1000
-      ''', terms.map((term) => '%$term%').toList());
-    return rows.map(DriveItem.fromDbMap).toList();
+      LIMIT ?
+      ''',
+      [...escapedTerms.map((term) => '%$term%'), limit],
+    );
+    return [
+      for (final row in rows)
+        CachedContentHit(
+          item: DriveItem.fromDbMap(row),
+          snippet: _buildFallbackSnippet(
+            (row['_content'] as String?) ?? '',
+            terms.first,
+          ),
+        ),
+    ];
+  }
+
+  static String? _buildFallbackSnippet(String content, String firstTerm) {
+    if (content.isEmpty || firstTerm.isEmpty) return null;
+    final lower = content.toLowerCase();
+    final idx = lower.indexOf(firstTerm);
+    if (idx < 0) return null;
+    final start = (idx - 48).clamp(0, content.length);
+    final end = (idx + firstTerm.length + 72).clamp(0, content.length);
+    final raw = content.substring(start, end).replaceAll(RegExp(r'\s+'), ' ').trim();
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < content.length ? '…' : '';
+    final matchStart = raw.toLowerCase().indexOf(firstTerm);
+    if (matchStart >= 0) {
+      final matchEnd = matchStart + firstTerm.length;
+      return '$prefix${raw.substring(0, matchStart)}«${raw.substring(matchStart, matchEnd)}»${raw.substring(matchEnd)}$suffix';
+    }
+    return '$prefix$raw$suffix';
+  }
+
+  Future<List<DriveItem>> searchCachedContent(String query) async {
+    final hits = await searchCachedContentRanked(query, limit: 1000);
+    return [for (final hit in hits) hit.item];
+  }
+
+  /// Returns all indexed cached content entries for active `.md` notes
+  /// (used for wikilink backlink discovery without hitting Telegram).
+  Future<List<({DriveItem item, String content})>>
+  loadCachedMarkdownContents() async {
+    final db = await _database();
+    final rows = await db.rawQuery('''
+      SELECT d.*, c.content AS _content
+      FROM $_table d
+      INNER JOIN $_cachedContentTable c ON c.item_id = d.id
+      WHERE d.type = 'file'
+        AND d.deleted_at IS NULL
+        AND (
+          LOWER(d.name) LIKE '%.md'
+          OR LOWER(d.name) LIKE '%.markdown'
+          OR LOWER(d.name) LIKE '%.mdown'
+          OR LOWER(COALESCE(d.mime_type, '')) = 'text/markdown'
+        )
+      ORDER BY LOWER(d.name) ASC
+    ''');
+    return [
+      for (final row in rows)
+        (
+          item: DriveItem.fromDbMap(row),
+          content: (row['_content'] as String?) ?? '',
+        ),
+    ];
+  }
+
+  Future<void> upsertPendingUpload(PendingUpload upload) async {
+    final db = await _database();
+    await _ensurePendingUploadsTable(db);
+    await db.insert(
+      _pendingUploadsTable,
+      upload.toDbMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<PendingUpload?> getPendingUpload(String uploadKey) async {
+    final db = await _database();
+    await _ensurePendingUploadsTable(db);
+    final rows = await db.query(
+      _pendingUploadsTable,
+      where: 'upload_key = ?',
+      whereArgs: [uploadKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return PendingUpload.fromDbMap(rows.first);
+  }
+
+  Future<List<PendingUpload>> listPendingUploads({int? channelId}) async {
+    final db = await _database();
+    await _ensurePendingUploadsTable(db);
+    final rows = channelId == null
+        ? await db.query(_pendingUploadsTable, orderBy: 'updated_at DESC')
+        : await db.query(
+            _pendingUploadsTable,
+            where: 'channel_id = ?',
+            whereArgs: [channelId],
+            orderBy: 'updated_at DESC',
+          );
+    return rows.map(PendingUpload.fromDbMap).toList();
+  }
+
+  Future<void> deletePendingUpload(String uploadKey) async {
+    final db = await _database();
+    await _ensurePendingUploadsTable(db);
+    await db.delete(
+      _pendingUploadsTable,
+      where: 'upload_key = ?',
+      whereArgs: [uploadKey],
+    );
   }
 
   /// Returns all unique tag labels across active (non-trashed) items.
@@ -1146,6 +1447,13 @@ class DatabaseService {
     for (final id in ids) {
       batch.delete(_table, where: 'id = ?', whereArgs: [id]);
       batch.delete(_cachedContentTable, where: 'item_id = ?', whereArgs: [id]);
+      if (_ftsAvailable) {
+        batch.delete(
+          _cachedContentFtsTable,
+          where: 'item_id = ?',
+          whereArgs: [id],
+        );
+      }
       batch.delete(_conflictsTable, where: 'item_id = ?', whereArgs: [id]);
     }
     await batch.commit(noResult: true);
@@ -1214,6 +1522,10 @@ class DatabaseService {
     await db.delete(_tombstonesTable);
     await db.delete(_conflictsTable);
     await db.delete(_cachedContentTable);
+    if (_ftsAvailable) {
+      await db.delete(_cachedContentFtsTable);
+    }
+    await db.delete(_pendingUploadsTable);
   }
 
   /// Lightweight projection for storage breakdown calculations — skips
